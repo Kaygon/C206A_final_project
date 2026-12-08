@@ -156,6 +156,8 @@ def run(node, args, world, tool0):
         while rclpy.ok():
             T_world_fixture = lookup_fixture(node, world, args.fixture or goal["fixture_frame"])
             tool0_poses = place_targets(T_world_fixture, T_fixture_obj, grasp["T"], args.approach_m)
+            if args.flip:  # cover is held turned 180 deg vs. teach: turn the gripper 180 deg about its own axis
+                tool0_poses = [T @ np.diag([-1.0, -1.0, 1.0, 1.0]) for T in tool0_poses]
             tcp_world = [T @ T_tool0_tcp for T in tool0_poses]
             T_base_world = node.lookup(base, world)
             tcp_base = [T_base_world @ T for T in tcp_world]
@@ -179,7 +181,7 @@ def run(node, args, world, tool0):
                 t.transform.rotation.x, t.transform.rotation.y, t.transform.rotation.z, t.transform.rotation.w = (float(v) for v in q)
                 tfs.append(t)
             broadcaster.sendTransform(tfs)
-            summary = (grasp["source"], tuple(np.round(tcp_world[1][:3, 3] * 1000, 1)))
+            summary = (grasp["source"] + (" + FLIP 180" if args.flip else ""), tuple(np.round(tcp_world[1][:3, 3] * 1000, 1)))
             if summary != last:
                 if summary[0] != (last or (None,))[0] or not checked.get("printed"):
                     print(f"  grasp offset from {grasp['source']}; place TCP (world) {list(summary[1])} mm")
@@ -220,6 +222,8 @@ def main():
     parser.add_argument("--ik-urdf", default=os.path.join(STARTER, "urdf", "cell_robotiq.urdf"),
                         help="URDF the IK uses; defines which arm_b_tcp the waypoints are for")
     parser.add_argument("--tool0-obj-topic", default="/grasp/tool0_obj")
+    parser.add_argument("--flip", action="store_true",
+                        help="the pick grabbed the cover 180 deg turned vs. teach (wrist ~180 deg different): turn the place 180 deg")
     parser.add_argument("--check", action="store_true", help="solve IK + plan with motion_planning (read only)")
     args = parser.parse_args()
     config = cc.load_config()
