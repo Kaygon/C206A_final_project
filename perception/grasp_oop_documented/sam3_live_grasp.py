@@ -226,6 +226,11 @@ class LiveGrasp(Sam3LiveCloud):
         self.declare_parameter('min_points', 100)
         self.declare_parameter('min_table_clearance_mm', 3.0)
         self.declare_parameter('max_observation_age_s', 12.0)
+        # Optional sanity check of the segmented object's footprint (length, width in mm, PCA extents).
+        # [0.0, 0.0] = off. For the ignition cover use [98.0, 74.0]: a mask that also covers a
+        # neighbouring object, or a cover cut off at the image edge, is rejected instead of grasped.
+        self.declare_parameter('expected_size_mm', [0.0, 0.0])
+        self.declare_parameter('size_tolerance_mm', 15.0)
         self.pipeline = GraspPipeline()
         self.mesh_model = RobotiqMeshModel(self.get_parameter('urdf').value)
         self.frame_id = 'arm_b_wrist_camera_left_camera_frame'
@@ -273,6 +278,11 @@ class LiveGrasp(Sam3LiveCloud):
                                        xyz=xyz, P=P, mask=mask, stamp=np.asarray(stamp))
             if not result.candidates or result.table is None:
                 raise ValueError('No grasp or table plane')
+            size = np.sort(np.asarray(result.boundary.pca.dimensions_mm[:2], float))[::-1]
+            expected = np.sort(np.asarray(self.get_parameter('expected_size_mm').value, float))[::-1]
+            if expected[0] > 0 and np.any(np.abs(size - expected) > self.get_parameter('size_tolerance_mm').value):
+                raise ValueError(f'Object footprint {size[0]:.0f} x {size[1]:.0f} mm, expected '
+                                 f'{expected[0]:.0f} x {expected[1]:.0f} mm: clutter in the mask or object cut off')
             G = result.best.T_camera_grasp
             geometry = list(self.mesh_model.geometry(result.best.opening_mm))
             tip_z = max((v @ T[:3,:3].T + T[:3,3])[:,2].max() for _,_,_,T,v in geometry)
@@ -306,7 +316,7 @@ class LiveGrasp(Sam3LiveCloud):
             self.candidates_pub.publish(PoseArray(header=header,poses=[self.pose(c.T_camera_grasp) for c in result.candidates]))
             self.tcp_pub.publish(PoseArray(header=header,poses=[self.pose(tcp)]))
             self.last_success = time.monotonic()
-            self.get_logger().info(f'Grasp score={result.best.score:.3f} | opening={result.best.opening_mm:.2f} mm | min table clearance={min(heights):.2f} mm | planning={time.perf_counter()-start:.2f} s | age={age:.2f} s')
+            self.get_logger().info(f'Grasp score={result.best.score:.3f} | opening={result.best.opening_mm:.2f} mm | object {size[0]:.0f} x {size[1]:.0f} mm | min table clearance={min(heights):.2f} mm | planning={time.perf_counter()-start:.2f} s | age={age:.2f} s')
         except Exception as exc:
             self.clear_grasps(header)
             self.get_logger().warn(f'Grasp unavailable: {type(exc).__name__}: {exc}')
