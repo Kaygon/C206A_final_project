@@ -1,0 +1,27 @@
+
+# Credentials
+config.yaml
+.env
+*.pem
+*.key
+
+# Python
+__pycache__/
+*.pyc
+venv/
+.venv/
+
+# Model weights
+*.pt
+*.pth
+*.ckpt
+
+# Generated results
+cloud_results/
+grasp_runs/
+*.npz
+
+# ROS2
+build/
+install/
+log/

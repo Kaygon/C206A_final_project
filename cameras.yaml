@@ -1,0 +1,10 @@
+/**:
+  ros__parameters:
+    general:
+      grab_resolution: 'HD1200'
+      grab_frame_rate: 30
+    depth:
+      depth_mode: 'NEURAL_LIGHT'
+    pos_tracking:
+      publish_tf: false
+      publish_map_tf: false

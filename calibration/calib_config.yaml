@@ -1,0 +1,41 @@
+# Settings shared by the calibration scripts.
+
+# Overview camera: printed single markers taped on the table (print_table_markers.pdf).
+# Their size only matters for printing: the calibration uses touched world points + pixels.
+dictionary: DICT_4X4_50
+table_marker_ids: [0, 1, 2, 3]
+overview_marker_size_m: 0.100
+
+# Calibration board used by calib_wrist_handeye.py, calib_overview_board.py and live_view.py.
+# The big AprilGrid: 6 x 6 AprilTag 36h11 tags, IDs 0-35.
+# Measured with a ruler (2026-12-04): black_square_m = edge of one big printed BLACK square,
+#                                     gap_m = white gap between two neighbouring black squares.
+# For more accuracy, measure across the whole row (outer edge of the first black square to the
+# outer edge of the sixth) = 6 x black_square_m + 5 x gap_m, and adjust the two values to match.
+board:
+  type: aprilgrid
+  dictionary: DICT_APRILTAG_36h11
+  tag_cols: 6
+  tag_rows: 6
+  border_bits: 2        # Kalibr-style tags with a thick black border; do not change
+  black_square_m: 0.094
+  gap_m: 0.028
+
+# The small Standard Bots ChArUco board 437-00020-A, if you go back to it: rename this
+# section to "board" (and the one above to something else).
+small_charuco_board:
+  type: charuco
+  dictionary: DICT_6X6_100
+  squares_x: 5
+  squares_y: 7
+  square_size_m: 0.030
+  marker_size_m: 0.018
+
+# Point you touch with, in each arm's TCP frame (meters).
+# 0,0,0 means the origin of the TCP frame below is exactly the touching tip.
+tcp_tip_offset_m: [0.0, 0.0, 0.0]
+
+# tf frame names. {arm} and {camera} are filled in by the scripts.
+world_frame: world
+tcp_frame: "{arm}_tcp"
+camera_link_frame: "{camera}_camera_link"

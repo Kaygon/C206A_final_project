@@ -1,0 +1,9 @@
+# Touch points on the machine part, in a frame YOU choose on the part (mm).
+# Measure with the drawing or calipers. Replace these example values.
+# Use 4-8 points, spread as far apart as possible. Holes: touch the hole centre with a pin.
+frame: place_fixture
+points:
+  hole_1: [0, 0, 0]       # origin
+  hole_2: [120, 0, 0]     # defines +x
+  hole_3: [120, 80, 0]
+  hole_4: [0, 80, 0]

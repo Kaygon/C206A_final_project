@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<CycloneDDS xmlns="https://cdds.io/config">
+    <Domain id="any">
+        <General>
+            <Interfaces>
+                <NetworkInterface name="enP2p3s0" />
+            </Interfaces>
+            <AllowMulticast>false</AllowMulticast>
+            <MaxMessageSize>65500B</MaxMessageSize>
+            <FragmentSize>64000B</FragmentSize>
+        </General>
+        <Discovery>
+            <ParticipantIndex>auto</ParticipantIndex>
+            <MaxAutoParticipantIndex>50</MaxAutoParticipantIndex>
+            <Peers>
+                <Peer Address="127.0.0.1" />
+                <!-- The arm control boxes. -->
+                <Peer Address="192.168.13.146" />
+                <Peer Address="192.168.13.147" />
+            </Peers>
+        </Discovery>
+        <Internal>
+            <!-- One camera image is about 9 MB; smaller buffers drop best-effort images. -->
+            <SocketReceiveBufferSize min="64MB" />
+            <SocketSendBufferSize min="64MB" />
+        </Internal>
+    </Domain>
+</CycloneDDS>

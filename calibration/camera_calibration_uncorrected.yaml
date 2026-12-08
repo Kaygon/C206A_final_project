@@ -1,0 +1,17 @@
+arm_a_wrist_camera_handeye:
+  parent: arm_a_tcp
+  child: arm_a_wrist_camera_left_camera_frame_optical
+  translation:
+  - -0.019031
+  - -0.091941
+  - -0.083072
+  rotation_xyzw:
+  - -0.1297386
+  - 0.00361409
+  - 0.00517962
+  - 0.99152812
+  date: '2026-12-03T22:40:55'
+  method: handeye_PARK_NUMPY
+  samples: 31
+  board_spread_mm: 10.138
+  publish: false

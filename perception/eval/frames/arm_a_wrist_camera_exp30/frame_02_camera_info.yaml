@@ -1,0 +1,40 @@
+camera: arm_a_wrist_camera
+stamp:
+  sec: 1796604487
+  nanosec: 88595000
+frame_id: arm_a_wrist_camera_left_camera_frame_optical
+width: 1920
+height: 1200
+K:
+- - 733.2681274414062
+  - 0.0
+  - 991.0723876953125
+- - 0.0
+  - 733.2681274414062
+  - 626.7858276367188
+- - 0.0
+  - 0.0
+  - 1.0
+D:
+- 0.0
+- 0.0
+- 0.0
+- 0.0
+- 0.0
+distortion_model: plumb_bob
+rgb_encoding: bgra8
+depth_encoding: 32FC1
+depth_shape:
+- 1200
+- 1920
+valid_depth_fraction: 0.9527808159722222
+centre_depth_m: 0.38451966643333435
+table_plane:
+  normal:
+  - 0.3234768181360277
+  - 0.30685980437374843
+  - -0.8950976531017699
+  d: 0.3539438235958212
+  distance_m: 0.3539438235958212
+  inlier_fraction: 0.8394604987182475
+  tilt_deg: 26.47902421331262

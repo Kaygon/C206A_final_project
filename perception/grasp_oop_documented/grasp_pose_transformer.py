@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""Read-only live grasp waypoint visualization, using capture-time TF.
+
+Subscribe to the existing corrected TCP PoseArray and estimated table marker.
+Match their capture headers exactly. Publish a PoseArray in arm_b_base in
+order [pre-grasp, grasp, lift]. No controller clients or motion commands.
+"""
+import copy
+import time
+import numpy as np
+from scipy.spatial.transform import Rotation
+import rclpy
+from rclpy.node import Node
+from rclpy.time import Time
+from rclpy.duration import Duration
+from tf2_ros import Buffer, TransformListener, TransformException
+from geometry_msgs.msg import Pose, PoseArray
+from visualization_msgs.msg import Marker, MarkerArray
+from std_msgs.msg import Header
+
+
+class GraspPoseTransformer(Node):
+    """Generate diagnostic TCP waypoints using a synchronized table normal.
+
+    All translations are metres internally; rotations are active, xyzw
+    quaternions. A TF lookup target=base, source=camera maps camera points
+    into base coordinates. TCP +Z is the approach direction. The table
+    marker's +Z is the fitted unit normal toward the camera.
+    """
+    def __init__(self):
+        super().__init__('grasp_pose_transformer')
+        self.declare_parameter('base_frame', 'arm_b_base')
+        self.declare_parameter('pregrasp_mm', 50.0)
+        self.declare_parameter('lift_mm', 100.0)
+        self.declare_parameter('max_age_s', 5.0)
+        self.base = self.get_parameter('base_frame').value
+        self.pre = self.get_parameter('pregrasp_mm').value / 1000.0
+        self.lift = self.get_parameter('lift_mm').value / 1000.0
+        self.max_age = self.get_parameter('max_age_s').value
+        if not self.base or not np.all(np.isfinite([self.pre,self.lift,self.max_age])) or min(self.pre,self.lift,self.max_age) <= 0:
+            raise ValueError('Positive finite offsets and age limit required')
+        self.buffer = Buffer(cache_time=Duration(seconds=30.0))
+        self.listener = TransformListener(self.buffer, self)
+        self.pub = self.create_publisher(PoseArray, '/grasp/base_waypoints', 1)
+        self.tcp_sub = self.create_subscription(PoseArray, '/grasp/tcp_hypotheses', self.on_tcp, 5)
+        self.marker_sub = self.create_subscription(MarkerArray, '/grasp/markers', self.on_markers, 5)
+        self.tcp = None
+        self.table = None
+        self.published = None
+        self.latest_key = None
+        self.active = False
+        self.timer = self.create_timer(0.1, self.update)
+        self.get_logger().info(f'Visualization only: /grasp/base_waypoints in {self.base}')
+
+    @staticmethod
+    def key(header):
+        """Return capture time and frame identifier for exact matching."""
+        return (header.stamp.sec, header.stamp.nanosec, header.frame_id)
+
+    @staticmethod
+    def matrix(q):
+        """Convert a finite unit quaternion (xyzw) to a 3x3 rotation."""
+        a = np.array([q.x,q.y,q.z,q.w], dtype=float)
+        if not np.all(np.isfinite(a)) or not np.isclose(np.linalg.norm(a),1.0,atol=1e-3):
+            raise ValueError('Invalid quaternion')
+        return Rotation.from_quat(a).as_matrix()
+
+    @staticmethod
+    def vector(p):
+        """Convert Point or Vector3 to a finite 3-vector in metres."""
+        a = np.array([p.x,p.y,p.z],dtype=float)
+        if not np.all(np.isfinite(a)):
+            raise ValueError('Invalid position')
+        return a
+
+    @staticmethod
+    def pose(p, R):
+        """Construct ROS Pose from metre position and proper rotation."""
+        q = Rotation.from_matrix(R).as_quat()
+        msg = Pose()
+        msg.position.x,msg.position.y,msg.position.z = map(float,p)
+        msg.orientation.x,msg.orientation.y,msg.orientation.z,msg.orientation.w = map(float,q)
+        return msg
+
+    @staticmethod
+    def waypoints(R_bc, t_bc, R_cg, p_cg, n_c, pre, lift):
+        """Return (3,3) positions and common orientation in base frame.
+
+        Args:
+            R_bc, R_cg: (3,3) camera-to-base and grasp-to-camera rotations.
+            t_bc, p_cg: (3,) translation vectors in metres.
+            n_c: (3,) unit table normal in camera coordinates.
+            pre, lift: positive offsets in metres.
+        Returns:
+            Positions ordered pre-grasp, grasp, lift; rotation R_bg.
+        """
+        R_bg = R_bc @ R_cg
+        p = R_bc @ p_cg + t_bc
+        n = R_bc @ n_c
+        a = R_bg[:,2]
+        if not np.isclose(np.linalg.norm(n),1.0,atol=1e-5) or a @ n >= -0.5:
+            raise ValueError('Approach does not point toward estimated table')
+        return np.stack([p-pre*a,p,p+lift*n]), R_bg
+
+    def invalidate(self, stamp=None):
+        """Clear diagnostic output; never republish an expired waypoint."""
+        if self.active:
+            header = Header(frame_id=self.base)
+            if stamp is not None:
+                header.stamp = stamp
+            else:
+                header.stamp = self.get_clock().now().to_msg()
+            self.pub.publish(PoseArray(header=header))
+        self.active = False
+        self.published = None
+
+    def on_tcp(self, msg):
+        """Receive corrected camera-frame TCP or explicit invalidation."""
+        k = self.key(msg.header)
+        if self.latest_key is not None and k[:2] < self.latest_key[:2]:
+            return
+        self.latest_key = k
+        if len(msg.poses) != 1:
+            self.tcp = None
+            self.table = None
+            self.invalidate(msg.header.stamp)
+            return
+        self.tcp = msg
+
+    def on_markers(self, msg):
+        """Extract only the estimated_table marker, not arbitrary mesh poses."""
+        tables = [m for m in msg.markers if m.ns == 'estimated_table' and m.action == Marker.ADD and m.type == Marker.CUBE]
+        if len(tables) == 1:
+            self.table = tables[0]
+        elif any(m.action == Marker.DELETEALL for m in msg.markers):
+            self.table = None
+            self.tcp = None
+            self.invalidate()
+
+    def update(self):
+        """Retry exact-time TF without blocking the listener's executor."""
+        now = self.get_clock().now().nanoseconds
+        if self.published is not None:
+            sec, ns, _ = self.published
+            if (now-sec*10**9-ns)/1e9 > self.max_age:
+                self.invalidate()
+        if self.tcp is None or self.table is None:
+            return
+        header = self.tcp.header
+        key = self.key(header)
+        if key != self.key(self.table.header) or key == self.published:
+            return
+        stamp = Time.from_msg(header.stamp)
+        age = (now-stamp.nanoseconds)/1e9
+        if stamp.nanoseconds == 0 or not header.frame_id or not 0 <= age <= self.max_age:
+            self.invalidate()
+            self.tcp = None
+            return
+        try:
+            tr = self.buffer.lookup_transform(self.base, header.frame_id, stamp)
+        except TransformException as exc:
+            self.get_logger().warn(f'Waiting for capture-time TF: {exc}', throttle_duration_sec=2.0)
+            return
+        try:
+            R_bc = self.matrix(tr.transform.rotation)
+            t_bc = self.vector(tr.transform.translation)
+            p = self.tcp.poses[0]
+            R_cg = self.matrix(p.orientation)
+            p_cg = self.vector(p.position)
+            n_c = self.matrix(self.table.pose.orientation)[:,2]
+            positions, R_bg = self.waypoints(R_bc,t_bc,R_cg,p_cg,n_c,self.pre,self.lift)
+            out = PoseArray(header=Header(frame_id=self.base,stamp=header.stamp),poses=[self.pose(x,R_bg) for x in positions])
+            self.pub.publish(out)
+            self.published = key
+            self.active = True
+            self.get_logger().info('Base-frame TCP [pre, grasp, lift] (m): '+np.array2string(positions,precision=4)+f' | age={age:.2f} s')
+        except ValueError as exc:
+            self.invalidate(header.stamp)
+            self.tcp = None
+            self.get_logger().warn(f'Waypoint rejected: {exc}')
+
+
+def main():
+    rclpy.init()
+    node = None
+    try:
+        node = GraspPoseTransformer()
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if node is not None:
+            if rclpy.ok():
+                node.invalidate()
+            node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+if __name__ == '__main__':
+    main()

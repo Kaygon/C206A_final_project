@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""Place targets for the cover: where the arm must go to seat the cover on the engine.
+
+Poses are taught and stored for arm_b_tool0 (the flange), so they do not depend on which gripper
+URDF defines arm_b_tcp (cell_updated.urdf = 2FG7, TCP 151 mm; cell_robotiq.urdf = 2F-85, TCP 142.2 mm).
+They are converted to the TCP of the URDF the IK uses (--ik-urdf) only when published.
+
+  T_world_tool0 = T_world_fixture @ T_fixture_obj @ inv(T_tool0_obj)
+
+  T_world_fixture  tf 'place_fixture' (touch_fixture.py)
+  T_fixture_obj    where the cover sits, saved once by 'teach'
+  T_tool0_obj      cover in the gripper for THIS pick. Default: same as when taught.
+                   If pick publishes it (PoseStamped on --tool0-obj-topic, frame arm_b_tool0), it is used.
+
+1) teach (once): grasp the cover with arm_b like a normal pick, hand-guide it until it sits
+   perfectly on the rim, hold still:      python3 calibration/place_planner.py teach
+2) run (every place):                     python3 calibration/place_planner.py run [--check]
+   /place/base_waypoints  PoseArray in arm_b_base [pre, place, retreat] of the IK TCP
+                          (same format as /grasp/base_waypoints -> Chaewon's IK / trajectory code)
+   /place/{pre,target,retreat}_pose  PoseStamped in world, + tf place_pre/place_target/place_retreat
+   --check: solve IK + plan the trajectory with motion_planning (read only, nothing moves).
+"""
+import argparse
+import os
+import sys
+import time
+import xml.etree.ElementTree as ET
+
+import numpy as np
+import yaml
+
+import calib_common as cc
+
+GOAL_PATH = os.path.join(cc.FOLDER, "place_goal.yaml")
+STARTER = os.path.dirname(cc.FOLDER)
+
+
+def T_to_dict(T):
+    return {"xyz_m": [round(float(v), 6) for v in T[:3, 3]],
+            "xyzw": [round(float(v), 8) for v in cc.matrix_to_quat(T[:3, :3])]}
+
+
+def dict_to_T(d):
+    return cc.make_T(cc.quat_to_matrix(*d["xyzw"]), np.array(d["xyz_m"]))
+
+
+def urdf_chain(path, parent, child):
+    """Fixed-joint transform parent->child from a URDF file."""
+    joints = {j.find("child").get("link"): j for j in ET.parse(path).getroot().findall("joint")}
+    T, link = np.eye(4), child
+    while link != parent:
+        j = joints[link]
+        if j.get("type") != "fixed":
+            raise ValueError(f"movable joint {j.get('name')} between {parent} and {child}")
+        o, M = j.find("origin"), np.eye(4)
+        if o is not None:
+            r, p, y = np.fromstring(o.get("rpy", "0 0 0"), sep=" ")
+            cr, sr, cp, sp, cy, sy = np.cos(r), np.sin(r), np.cos(p), np.sin(p), np.cos(y), np.sin(y)
+            M[:3, :3] = [[cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
+                         [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
+                         [-sp, cp * sr, cp * cr]]
+            M[:3, 3] = np.fromstring(o.get("xyz", "0 0 0"), sep=" ")
+        T, link = M @ T, j.find("parent").get("link")
+    return T
+
+
+def place_targets(T_world_fixture, T_fixture_obj, T_tool0_obj, approach_m):
+    """(pre, place, retreat) tool0 poses in world. Approach/retreat along the fixture +z."""
+    place = T_world_fixture @ T_fixture_obj @ cc.inv_T(T_tool0_obj)
+    up = T_world_fixture[:3, 2] * approach_m
+    pre, retreat = place.copy(), place.copy()
+    pre[:3, 3] += up
+    retreat[:3, 3] += up
+    return pre, place, retreat
+
+
+def fill_pose(pose, T):
+    pose.position.x, pose.position.y, pose.position.z = (float(v) for v in T[:3, 3])
+    q = cc.matrix_to_quat(T[:3, :3])
+    pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w = (float(v) for v in q)
+    return pose
+
+
+def lookup_fixture(node, world, name):
+    try:
+        return node.lookup(world, name, timeout_s=2.0)
+    except Exception:
+        raise RuntimeError(f"no '{name}' tf. Run touch_fixture.py, then restart publish_calib.launch.py")
+
+
+def teach(node, args, world, tool0, tcp):
+    T_world_fixture = lookup_fixture(node, world, args.fixture)
+    T_world_tool0 = node.lookup_still(world, tool0)
+    T_fixture_tool0 = cc.inv_T(T_world_fixture) @ T_world_tool0
+    T_fixture_tcp = cc.inv_T(T_world_fixture) @ node.lookup(world, tcp)
+    # Object frame := tool0 at teach time, so T_fixture_obj = T_fixture_tool0 and T_tool0_obj(teach) = I.
+    data = {"fixture_frame": args.fixture, "arm": args.arm,
+            "T_fixture_obj": T_to_dict(T_fixture_tool0), "T_tool0_obj_teach": T_to_dict(np.eye(4)),
+            "tcp_at_teach_in_fixture_mm": [round(float(v) * 1000, 1) for v in T_fixture_tcp[:3, 3]],
+            "date": time.strftime("%Y-%m-%dT%H:%M:%S")}
+    with open(GOAL_PATH, "w") as f:
+        yaml.safe_dump(data, f, sort_keys=False)
+    tilt = np.degrees(np.arccos(np.clip(-T_fixture_tool0[2, 2], -1, 1)))
+    print(f"taught ({args.fixture} frame): tool0 {np.round(T_fixture_tool0[:3, 3] * 1000, 1).tolist()} mm, "
+          f"{tcp} (tf) {data['tcp_at_teach_in_fixture_mm']} mm, tool axis {tilt:.1f} deg from straight down\n"
+          f"saved {GOAL_PATH}")
+
+
+def make_checker(args):
+    """Chaewon's IK + trajectory planner (read only). Returns (model, planner) or None."""
+    sys.path.insert(0, STARTER)
+    try:
+        from motion_planning.robot_kinematics import RobotKinematics
+        from motion_planning.trajectory_planner import TrajectoryPlanner
+    except Exception as error:
+        print(f"  --check unavailable: cannot import motion_planning from {STARTER} ({error})")
+        return None
+    model = RobotKinematics(args.ik_urdf, f"{args.arm}_base", f"{args.arm}_tcp")
+    return model, TrajectoryPlanner(model)
+
+
+def run(node, args, world, tool0):
+    import rclpy
+    from geometry_msgs.msg import Pose, PoseArray, PoseStamped
+    from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
+    from sensor_msgs.msg import JointState
+    from tf2_ros import StaticTransformBroadcaster
+
+    goal = yaml.safe_load(open(GOAL_PATH))
+    T_fixture_obj = dict_to_T(goal["T_fixture_obj"])
+    grasp = {"T": dict_to_T(goal["T_tool0_obj_teach"]), "source": "teach (same grasp as taught)"}
+    T_tool0_tcp = urdf_chain(args.ik_urdf, tool0, f"{args.arm}_tcp")
+    base = f"{args.arm}_base"
+    print(f"IK URDF {os.path.basename(args.ik_urdf)}: {args.arm}_tcp is "
+          f"{np.round(T_tool0_tcp[:3, 3] * 1000, 1).tolist()} mm from {tool0}")
+
+    def on_tool0_obj(msg):
+        p, q = msg.pose.position, msg.pose.orientation
+        grasp["T"] = cc.make_T(cc.quat_to_matrix(q.x, q.y, q.z, q.w), np.array([p.x, p.y, p.z]))
+        grasp["source"] = args.tool0_obj_topic
+    node.create_subscription(PoseStamped, args.tool0_obj_topic, on_tool0_obj, 10)
+    joints = {}
+    checker = make_checker(args) if args.check else None
+    if checker:
+        node.create_subscription(JointState, "/joint_states",
+                                 lambda m: joints.update(dict(zip(m.name, m.position))), qos_profile_sensor_data)
+
+    latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+    pubs = {k: node.create_publisher(PoseStamped, f"/place/{k}_pose", latched) for k in ("pre", "target", "retreat")}
+    array_pub = node.create_publisher(PoseArray, "/place/base_waypoints", latched)
+    broadcaster = StaticTransformBroadcaster(node)
+    print("publishing /place/base_waypoints (arm_b_base, IK TCP) and /place/*_pose (world). Ctrl-C to stop.")
+    last = None
+    try:
+        while rclpy.ok():
+            T_world_fixture = lookup_fixture(node, world, args.fixture or goal["fixture_frame"])
+            tool0_poses = place_targets(T_world_fixture, T_fixture_obj, grasp["T"], args.approach_m)
+            tcp_world = [T @ T_tool0_tcp for T in tool0_poses]
+            T_base_world = node.lookup(base, world)
+            tcp_base = [T_base_world @ T for T in tcp_world]
+            stamp = node.get_clock().now().to_msg()
+            for key, T in zip(("pre", "target", "retreat"), tcp_world):
+                msg = PoseStamped()
+                msg.header.frame_id, msg.header.stamp = world, stamp
+                fill_pose(msg.pose, T)
+                pubs[key].publish(msg)
+            arr = PoseArray()
+            arr.header.frame_id, arr.header.stamp = base, stamp
+            arr.poses = [fill_pose(Pose(), T) for T in tcp_base]
+            array_pub.publish(arr)
+            from geometry_msgs.msg import TransformStamped
+            tfs = []
+            for key, T in zip(("pre", "target", "retreat"), tcp_world):
+                t = TransformStamped()
+                t.header.frame_id, t.header.stamp, t.child_frame_id = world, stamp, f"place_{key}"
+                t.transform.translation.x, t.transform.translation.y, t.transform.translation.z = (float(v) for v in T[:3, 3])
+                q = cc.matrix_to_quat(T[:3, :3])
+                t.transform.rotation.x, t.transform.rotation.y, t.transform.rotation.z, t.transform.rotation.w = (float(v) for v in q)
+                tfs.append(t)
+            broadcaster.sendTransform(tfs)
+            summary = (grasp["source"], tuple(np.round(tcp_world[1][:3, 3] * 1000, 1)))
+            if summary != last:
+                print(f"  grasp offset from {grasp['source']}; place TCP (world) {list(summary[1])} mm")
+                if checker:
+                    model, planner = checker
+                    try:
+                        q0 = np.array([joints[n] for n in model.names])
+                        plan = planner.plan(q0, tcp_base)
+                        print(f"  IK + trajectory OK: {plan.time[-1]:.1f} s, "
+                              f"place joints (deg) {np.round(np.degrees(plan.q[np.flatnonzero(plan.stage == 1)[-1]]), 1).tolist()}"
+                              "  (read only; not collision checked)")
+                    except KeyError:
+                        print("  check: no /joint_states for this arm yet")
+                    except Exception as error:
+                        print(f"  check FAILED: {error}")
+                last = summary
+            time.sleep(1.0)
+    except KeyboardInterrupt:
+        pass
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("mode", choices=["teach", "run"])
+    parser.add_argument("--arm", default="arm_b")
+    parser.add_argument("--fixture", default="place_fixture")
+    parser.add_argument("--approach-m", type=float, default=0.10)
+    parser.add_argument("--ik-urdf", default=os.path.join(STARTER, "urdf", "cell_robotiq.urdf"),
+                        help="URDF the IK uses; defines which arm_b_tcp the waypoints are for")
+    parser.add_argument("--tool0-obj-topic", default="/grasp/tool0_obj")
+    parser.add_argument("--check", action="store_true", help="solve IK + plan with motion_planning (read only)")
+    args = parser.parse_args()
+    config = cc.load_config()
+    world = config["world_frame"]
+    tool0, tcp = f"{args.arm}_tool0", config["tcp_frame"].format(arm=args.arm)
+    node = cc.make_camera_node([], f"place_planner_{args.mode}")
+    try:
+        if args.mode == "teach":
+            teach(node, args, world, tool0, tcp)
+        else:
+            run(node, args, world, tool0)
+    finally:
+        cc.shutdown(node)
+
+
+if __name__ == "__main__":
+    main()

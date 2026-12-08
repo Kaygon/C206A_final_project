@@ -1,0 +1,89 @@
+"""Single-arm pre-grasp execution adapter. No automatic motion on import/startup.
+
+Uses the starter's external-control joint protocol. Software checks are not
+safety-rated; hardware E-stop, supervised workspace review and approved robot
+safety settings are prerequisites. Never run alongside another motion client.
+"""
+import json
+import time
+import urllib.request
+import numpy as np
+from sensor_msgs.msg import JointState
+from rclpy.qos import QoSProfile, ReliabilityPolicy
+import rclpy
+from .arm_controller import ArmController
+
+NAMES=tuple(f'joint{i}' for i in range(6))
+
+class TrajectoryController:
+    """Execute a reviewed, bounded pre-grasp curve with fresh feedback.
+
+    Args: node: ROS2 node; cfg: arms entries from config.yaml; frozen: mapping
+    of URDF joint names to radians (jaw joints are unitless). Only Arm B is
+    commanded; both arms are monitored. No gripper commands are created.
+    """
+    def __init__(self,node,cfg,frozen):
+        self.node=node; self.cfg=cfg; self.frozen=frozen
+        self.arms={a:ArmController(node,cfg[a]) for a in ('arm_a','arm_b')}
+        self.active=False
+        self.pub=None
+    def request(self,endpoint,body):
+        a=self.cfg['arm_b']; req=urllib.request.Request(a['url'].rstrip('/')+'/api/v1/'+endpoint,data=json.dumps(body).encode(),method='POST',headers={'Authorization':'Bearer '+a['token'],'robot_kind':'live','Content-Type':'application/json'})
+        with urllib.request.urlopen(req,timeout=3) as response: return response.read()
+    def snapshot(self,arm):
+        a=self.arms[arm]; q=a.snapshot(.3)
+        if a.hardware[2]!=NAMES: raise RuntimeError('Unexpected hardware joint names')
+        if a.external is None or time.monotonic()-a.external[0]>.3: raise RuntimeError('Stale external joint feedback '+arm)
+        if np.max(np.abs(a.external[1]-q))>.03: raise RuntimeError('External/hardware disagreement '+arm)
+        if a.gripper is None or time.monotonic()-a.gripper[0]>.3: raise RuntimeError('Stale gripper feedback '+arm)
+        if not 0<=a.gripper[1]<=1: raise RuntimeError('Unexpected gripper feedback')
+        return q,a.gripper[1]
+    def reference(self,arm):
+        prefix='sb_shoulder45_bimanual_'+arm
+        return np.array([self.frozen[prefix+'_joint'+str(i)] for i in range(6)]),self.frozen[prefix+'_gripper_width_joint']
+    def verify(self,target=None,initial=False):
+        """Check both arms and unchanged jaw states; target is last sent q."""
+        for arm in self.arms:
+            q,g=self.snapshot(arm); ref,grip=self.reference(arm)
+            if abs(g-grip)>.01: raise RuntimeError('Gripper state changed '+arm)
+            if arm=='arm_a' or initial:
+                if np.max(np.abs(q-ref))>.003: raise RuntimeError('Frozen configuration changed '+arm)
+            elif target is not None and np.max(np.abs(q-target))>.03:
+                raise RuntimeError('Tracking error exceeds 0.03 rad')
+    def publish(self,q):
+        msg=JointState(); msg.header.stamp=self.node.get_clock().now().to_msg(); msg.name=list(NAMES); msg.position=list(map(float,q)); self.pub.publish(msg)
+    def run(self,curve,duration):
+        """Stream stage 0 only; curve accepts elapsed seconds, returns six radians.
+
+        Must be called only after operator approval. Abort on stale feedback,
+        tracking error, stationary arm movement or excessive loop delay.
+        """
+        self.verify(initial=True); q0=curve(0.); last=q0.copy()
+        self.pub=self.node.create_publisher(JointState,self.arms['arm_b'].prefix+'/external/joints',QoSProfile(depth=1,reliability=ReliabilityPolicy.RELIABLE))
+        if self.node.count_publishers(self.arms['arm_b'].prefix+'/external/joints')>1: raise RuntimeError('Another command publisher exists')
+        try:
+            self.active=True  # stop attempted even if HTTP start result is uncertain
+            self.request('external-control/start',{'controlledBy':'rosJazzy','streamType':'joints'})
+            # Drain callbacks and require fresh samples before movement.
+            start=time.monotonic(); previous=start
+            while rclpy.ok():
+                now=time.monotonic(); elapsed=now-start
+                if now-previous>.05: raise RuntimeError('Streaming loop missed 50 ms deadline')
+                previous=now
+                rclpy.spin_once(self.node,timeout_sec=0)
+                self.verify(last,initial=elapsed<1.)
+                q=curve(np.clip(elapsed-1.,0.,duration))
+                if np.max(np.abs(q-last))>.004: raise RuntimeError('Command increment too large')
+                self.publish(q); last=q
+                if elapsed>=duration+2.: break
+                time.sleep(max(0.,.005-(time.monotonic()-now)))
+            if not rclpy.ok(): raise RuntimeError('ROS shutdown during execution')
+            actual,_=self.snapshot('arm_b')
+            if np.max(np.abs(actual-curve(duration)))>.005: raise RuntimeError('Final position not reached')
+        finally:
+            if self.active:
+                try: self.request('external-control/stop',{})
+                except Exception as exc:
+                    self.node.get_logger().error('STOP REQUEST FAILED: use hardware emergency stop immediately')
+                    raise RuntimeError('Stop not confirmed') from exc
+                finally: self.active=False
