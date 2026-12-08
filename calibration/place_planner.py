@@ -151,6 +151,7 @@ def run(node, args, world, tool0):
     broadcaster = StaticTransformBroadcaster(node)
     print("publishing /place/base_waypoints (arm_b_base, IK TCP) and /place/*_pose (world). Ctrl-C to stop.")
     last = None
+    checked = {}
     try:
         while rclpy.ok():
             T_world_fixture = lookup_fixture(node, world, args.fixture or goal["fixture_frame"])
@@ -180,20 +181,31 @@ def run(node, args, world, tool0):
             broadcaster.sendTransform(tfs)
             summary = (grasp["source"], tuple(np.round(tcp_world[1][:3, 3] * 1000, 1)))
             if summary != last:
-                print(f"  grasp offset from {grasp['source']}; place TCP (world) {list(summary[1])} mm")
+                if summary[0] != (last or (None,))[0] or not checked.get("printed"):
+                    print(f"  grasp offset from {grasp['source']}; place TCP (world) {list(summary[1])} mm")
+                    checked["printed"] = True
+                done = True
                 if checker:
                     model, planner = checker
-                    try:
-                        q0 = np.array([joints[n] for n in model.names])
-                        plan = planner.plan(q0, tcp_base)
-                        print(f"  IK + trajectory OK: {plan.time[-1]:.1f} s, "
-                              f"place joints (deg) {np.round(np.degrees(plan.q[np.flatnonzero(plan.stage == 1)[-1]]), 1).tolist()}"
-                              "  (read only; not collision checked)")
-                    except KeyError:
-                        print("  check: no /joint_states for this arm yet")
-                    except Exception as error:
-                        print(f"  check FAILED: {error}")
-                last = summary
+                    missing = [n for n in model.names if n not in joints]
+                    if missing:
+                        done = False  # joint states not in yet: try again next second
+                        waited = checked.get("waited", 0) + 1
+                        checked["waited"] = waited
+                        if waited == 5:
+                            print(f"  check: still no /joint_states for {missing[:3]}... "
+                                  f"(got {sorted(joints)[:6]}); is model.launch.py running?")
+                    else:
+                        try:
+                            q0 = np.array([joints[n] for n in model.names])
+                            plan = planner.plan(q0, tcp_base)
+                            print(f"  IK + trajectory OK: {plan.time[-1]:.1f} s, "
+                                  f"place joints (deg) {np.round(np.degrees(plan.q[np.flatnonzero(plan.stage == 1)[-1]]), 1).tolist()}"
+                                  "  (read only; not collision checked)")
+                        except Exception as error:
+                            print(f"  check FAILED: {error}")
+                if done:
+                    last = summary
             time.sleep(1.0)
     except KeyboardInterrupt:
         pass
