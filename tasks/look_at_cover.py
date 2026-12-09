@@ -63,7 +63,7 @@ def main():
     p.add_argument('--cover-z', type=float, default=.083, help='cover top height in world (m), used with --xy')
     p.add_argument('--cover-zmin', type=float, default=.03, help='SAM3 detections lower than this (m) are ignored')
     p.add_argument('--cover-zmax', type=float, default=.15, help='SAM3 detections higher than this (m) are not on the table')
-    p.add_argument('--velocity', type=float, default=.25)
+    p.add_argument('--velocity', type=float, default=.15)
     p.add_argument('--acceleration', type=float, default=.40)
     p.add_argument('--max-travel-deg', type=float, default=120., help='refuse bigger joint moves')
     p.add_argument('--urdf', default='urdf/cell_robotiq.urdf')

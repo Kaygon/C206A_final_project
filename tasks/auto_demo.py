@@ -46,7 +46,7 @@ def main():
     ap.add_argument('--engine-xy', type=float, nargs=2, help='rough seat position (world mm) if it moved a lot')
     ap.add_argument('--cover-xy', type=float, nargs=2, help='rough cover position (world mm) if SAM3 cannot see it')
     ap.add_argument('--max-match-mm', type=float, default=1.5, help='reject a seat match worse than this')
-    ap.add_argument('--velocity', type=float, default=.25)
+    ap.add_argument('--velocity', type=float, default=.15)
     a = ap.parse_args()
     py = sys.executable
     look_engine = [py, '-u', '-m', 'tasks.look_at_cover', '--target', 'engine', '--velocity', str(a.velocity)]
