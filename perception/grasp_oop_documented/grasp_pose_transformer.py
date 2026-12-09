@@ -34,6 +34,7 @@ class GraspPoseTransformer(Node):
         self.declare_parameter('lift_mm', 100.0)
         self.declare_parameter('max_age_s', 5.0)
         self.declare_parameter('depth_correction_mm', 0.0)  # + = grasp deeper along the approach (measured bias)
+        self.declare_parameter('lateral_correction_mm', 0.0)  # shift along the TCP x (jaw closing) axis; from tasks.check_place
         self.base = self.get_parameter('base_frame').value
         self.pre = self.get_parameter('pregrasp_mm').value / 1000.0
         self.lift = self.get_parameter('lift_mm').value / 1000.0
@@ -41,6 +42,9 @@ class GraspPoseTransformer(Node):
         self.depth = float(self.get_parameter('depth_correction_mm').value) / 1000.0
         if not -0.015 <= self.depth <= 0.015:
             raise ValueError('depth_correction_mm must be within +-15 mm')
+        self.lateral = float(self.get_parameter('lateral_correction_mm').value) / 1000.0
+        if not -0.015 <= self.lateral <= 0.015:
+            raise ValueError('lateral_correction_mm must be within +-15 mm')
         if not self.base or not np.all(np.isfinite([self.pre,self.lift,self.max_age])) or min(self.pre,self.lift,self.max_age) <= 0:
             raise ValueError('Positive finite offsets and age limit required')
         self.buffer = Buffer(cache_time=Duration(seconds=30.0))
@@ -54,7 +58,7 @@ class GraspPoseTransformer(Node):
         self.latest_key = None
         self.active = False
         self.timer = self.create_timer(0.1, self.update)
-        self.get_logger().info(f'Visualization only: /grasp/base_waypoints in {self.base}; depth correction {self.depth*1000:+.1f} mm')
+        self.get_logger().info(f'Visualization only: /grasp/base_waypoints in {self.base}; depth correction {self.depth*1000:+.1f} mm, lateral correction {self.lateral*1000:+.1f} mm (TCP x)')
 
     @staticmethod
     def key(header):
@@ -87,7 +91,7 @@ class GraspPoseTransformer(Node):
         return msg
 
     @staticmethod
-    def waypoints(R_bc, t_bc, R_cg, p_cg, n_c, pre, lift, depth=0.0):
+    def waypoints(R_bc, t_bc, R_cg, p_cg, n_c, pre, lift, depth=0.0, lateral=0.0):
         """Return (3,3) positions and common orientation in base frame.
 
         Args:
@@ -104,7 +108,7 @@ class GraspPoseTransformer(Node):
         a = R_bg[:,2]
         if not np.isclose(np.linalg.norm(n),1.0,atol=1e-5) or a @ n >= -0.5:
             raise ValueError('Approach does not point toward estimated table')
-        p = p + depth*a
+        p = p + depth*a + lateral*R_bg[:,0]
         return np.stack([p-pre*a,p,p+lift*n]), R_bg
 
     def invalidate(self, stamp=None):
@@ -173,7 +177,7 @@ class GraspPoseTransformer(Node):
             R_cg = self.matrix(p.orientation)
             p_cg = self.vector(p.position)
             n_c = self.matrix(self.table.pose.orientation)[:,2]
-            positions, R_bg = self.waypoints(R_bc,t_bc,R_cg,p_cg,n_c,self.pre,self.lift,self.depth)
+            positions, R_bg = self.waypoints(R_bc,t_bc,R_cg,p_cg,n_c,self.pre,self.lift,self.depth,self.lateral)
             out = PoseArray(header=Header(frame_id=self.base,stamp=header.stamp),poses=[self.pose(x,R_bg) for x in positions])
             self.pub.publish(out)
             self.published = key

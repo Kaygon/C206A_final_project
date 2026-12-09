@@ -105,6 +105,15 @@ def main():
           f'({len(found)} views, spread {spread:.1f} mm)')
     print(f'Placement error in the seat frame: {dx:+.1f} mm along x (to the round end), {dy:+.1f} mm along y, '
           f'yaw {yaw:+.1f} deg  -> {np.hypot(dx, dy):.1f} mm off')
+    slide = None
+    if os.path.exists('calibration/last_place.yaml'):
+        lp = yaml.safe_load(open('calibration/last_place.yaml')) or {}
+        if np.allclose(lp.get('seat_mm', [0, 0, 0])[:2], o[:2] * 1000, atol=1.0):
+            off = (fx * lp['offset_mm'][0] + fy * lp['offset_mm'][1]) / 1000  # seat-frame correction that was applied
+            R_tcp = np.array(lp['tcp_world'])[:3, :3]
+            slide = (R_tcp.T @ np.r_[d - off, 0.0])[:2] * 1000  # where the cover sat in the hand vs. where it was measured
+            print(f'In the gripper (place TCP frame, {"FLIP" if lp["flip"] else "no flip"}): cover was {slide[0]:+.1f} mm along '
+                  f'TCP x (jaw closing axis), {slide[1]:+.1f} mm along TCP y from where the camera saw it before the grasp')
     if abs(yaw) > 90:
         print('  cover is turned ~180 deg: the round end is on the wrong side (flip decision wrong)')
     if a.no_log:
@@ -112,6 +121,8 @@ def main():
     runs = (yaml.safe_load(open(LOG)) if os.path.exists(LOG) else None) or []
     runs.append({'time': time.strftime('%Y-%m-%d %H:%M:%S'), 'dx_mm': round(dx, 1), 'dy_mm': round(dy, 1),
                  'yaw_deg': round(yaw, 1)})
+    if slide is not None:
+        runs[-1].update({'slide_x_mm': round(float(slide[0]), 1), 'slide_y_mm': round(float(slide[1]), 1)})
     with open(LOG, 'w') as f:
         yaml.safe_dump(runs, f, sort_keys=False)
     arr = np.array([[r['dx_mm'], r['dy_mm'], r['yaw_deg']] for r in runs if abs(r['yaw_deg']) < 90])
@@ -122,6 +133,15 @@ def main():
         print(f'To cancel it: python3 calibration/place_planner.py run --check '
               f'--offset-mm {-m[0]:.1f} {-m[1]:.1f} --yaw-offset-deg {-m[2]:.1f}'
               + ('   (only 1 run: repeat first)' if len(arr) < 2 else ''))
+
+    sl = np.array([[r['slide_x_mm'], r['slide_y_mm']] for r in runs if 'slide_x_mm' in r])
+    if len(sl):
+        m, sd = sl.mean(axis=0), sl.std(axis=0)
+        print(f'{len(sl)} runs in the gripper frame: cover off-centre {m[0]:+.1f} mm along the jaw closing axis '
+              f'(+-{sd[0]:.1f}), {m[1]:+.1f} mm across it (+-{sd[1]:.1f})')
+        print(f'Root-cause fix (grip centred on the cover): restart the grasp transformer with '
+              f'-p lateral_correction_mm:={-m[0]:.1f}, and the place planner WITHOUT --offset-mm'
+              + ('   (only 1 run: repeat first)' if len(sl) < 2 else ''))
 
 
 if __name__ == '__main__':

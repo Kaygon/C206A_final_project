@@ -337,6 +337,14 @@ def run(node, args, world, tool0):
                 tool0_poses = [placement_correction(T_world_fixture, args.offset_mm, args.yaw_offset_deg) @ T
                                for T in tool0_poses]
             tcp_world = [T @ T_tool0_tcp for T in tool0_poses]
+            if auto and "measured grasp" in flip_text:  # for tasks.check_place: the place TCP and corrections used
+                rec = {"tcp_world": np.round(tcp_world[1], 6).tolist(), "flip": bool(flip),
+                       "offset_mm": [float(v) for v in args.offset_mm], "yaw_offset_deg": float(args.yaw_offset_deg),
+                       "seat_mm": np.round(T_world_fixture[:3, 3] * 1000, 1).tolist(), "text": flip_text}
+                if rec != checked.get("last_place"):
+                    checked["last_place"] = rec
+                    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "last_place.yaml"), "w") as fh:
+                        yaml.safe_dump(rec, fh, sort_keys=False)
             T_base_world = node.lookup(base, world)
             tcp_base = [T_base_world @ T for T in tcp_world]
             stamp = node.get_clock().now().to_msg()
