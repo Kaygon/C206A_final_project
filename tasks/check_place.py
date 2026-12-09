@@ -111,9 +111,10 @@ def main():
         if np.allclose(lp.get('seat_mm', [0, 0, 0])[:2], o[:2] * 1000, atol=1.0):
             off = (fx * lp['offset_mm'][0] + fy * lp['offset_mm'][1]) / 1000  # seat-frame correction that was applied
             R_tcp = np.array(lp['tcp_world'])[:3, :3]
-            slide = (R_tcp.T @ np.r_[d - off, 0.0])[:2] * 1000  # where the cover sat in the hand vs. where it was measured
+            slide = (R_tcp.T @ np.r_[d - off, 0.0])[:2] * 1000  # residual in the hand
+            slide = slide + np.array(lp.get('hand_offset_mm', [0.0, 0.0]))  # plus the correction already applied
             print(f'In the gripper (place TCP frame, {"FLIP" if lp["flip"] else "no flip"}): cover was {slide[0]:+.1f} mm along '
-                  f'TCP x (jaw closing axis), {slide[1]:+.1f} mm along TCP y from where the camera saw it before the grasp')
+                  f'TCP x (jaw closing axis), {slide[1]:+.1f} mm along TCP y from where the camera saw it before the grasp (total, incl. --hand-offset-mm)')
     if abs(yaw) > 90:
         print('  cover is turned ~180 deg: the round end is on the wrong side (flip decision wrong)')
     if a.no_log:
@@ -139,8 +140,8 @@ def main():
         m, sd = sl.mean(axis=0), sl.std(axis=0)
         print(f'{len(sl)} runs in the gripper frame: cover off-centre {m[0]:+.1f} mm along the jaw closing axis '
               f'(+-{sd[0]:.1f}), {m[1]:+.1f} mm across it (+-{sd[1]:.1f})')
-        print(f'Root-cause fix (grip centred on the cover): restart the grasp transformer with '
-              f'-p lateral_correction_mm:={-m[0]:.1f}, and the place planner WITHOUT --offset-mm'
+        print(f'Fix (follows flips): python3 calibration/place_planner.py run --check --lower-mm 8 '
+              f'--hand-offset-mm {m[0]:.1f} {m[1]:.1f}   (no --offset-mm)'
               + ('   (only 1 run: repeat first)' if len(sl) < 2 else ''))
 
 

@@ -330,6 +330,10 @@ def run(node, args, world, tool0):
                              "no flip (" + ("--no-flip" if args.flip == "off" else "auto off") + ")")
                 if flip:  # cover held turned 180 deg vs. teach: turn the gripper 180 deg about its own axis
                     tool0_poses = [T @ np.diag([-1.0, -1.0, 1.0, 1.0]) for T in tool0_poses]
+            if args.hand_offset_mm != [0.0, 0.0]:  # cover sits this far (TCP x, y) from where the camera saw it
+                shift = np.eye(4)
+                shift[:2, 3] = -np.array(args.hand_offset_mm) / 1000
+                tool0_poses = [T @ shift for T in tool0_poses]
             if args.lower_mm:  # release lower than taught (deeper grasp = cover bottom sits higher in the hand)
                 tool0_poses = [T.copy() for T in tool0_poses]
                 tool0_poses[1][:3, 3] -= T_world_fixture[:3, 2] * args.lower_mm / 1000
@@ -339,7 +343,8 @@ def run(node, args, world, tool0):
             tcp_world = [T @ T_tool0_tcp for T in tool0_poses]
             if auto and "measured grasp" in flip_text:  # for tasks.check_place: the place TCP and corrections used
                 rec = {"tcp_world": np.round(tcp_world[1], 6).tolist(), "flip": bool(flip),
-                       "offset_mm": [float(v) for v in args.offset_mm], "yaw_offset_deg": float(args.yaw_offset_deg),
+                       "offset_mm": [float(v) for v in args.offset_mm],
+                       "hand_offset_mm": [float(v) for v in args.hand_offset_mm], "yaw_offset_deg": float(args.yaw_offset_deg),
                        "seat_mm": np.round(T_world_fixture[:3, 3] * 1000, 1).tolist(), "text": flip_text}
                 if rec != checked.get("last_place"):
                     checked["last_place"] = rec
@@ -411,6 +416,8 @@ def main():
     parser.add_argument("--arm", default="arm_b")
     parser.add_argument("--fixture", default="place_fixture")
     parser.add_argument("--approach-m", type=float, default=0.10)
+    parser.add_argument("--hand-offset-mm", type=float, nargs=2, default=[0.0, 0.0], metavar=("BX", "BY"),
+                        help="cover offset in the hand, TCP x (jaw axis) / y, mm, from tasks.check_place; follows flips")
     parser.add_argument("--offset-mm", type=float, nargs=2, default=[0.0, 0.0], metavar=("DX", "DY"),
                         help="shift the place along the seat x (round end) / y axes, mm (from tasks.check_place)")
     parser.add_argument("--yaw-offset-deg", type=float, default=0.0,
@@ -431,6 +438,10 @@ def main():
         parser.error("--lower-mm must be 0-10 (more pushes the cover into the pins: no force control)")
     if max(abs(v) for v in args.offset_mm) > 15 or abs(args.yaw_offset_deg) > 10:
         parser.error("--offset-mm up to 15 mm and --yaw-offset-deg up to 10 deg: a bigger error is a wrong match, not an offset")
+    if max(abs(v) for v in args.hand_offset_mm) > 15:
+        parser.error("--hand-offset-mm up to 15 mm")
+    if args.hand_offset_mm != [0.0, 0.0]:
+        print(f"  hand offset: cover {args.hand_offset_mm[0]:+.1f} mm along TCP x, {args.hand_offset_mm[1]:+.1f} mm along TCP y")
     if args.offset_mm != [0.0, 0.0] or args.yaw_offset_deg:
         print(f"  placement correction: {args.offset_mm[0]:+.1f} mm x, {args.offset_mm[1]:+.1f} mm y, "
               f"{args.yaw_offset_deg:+.1f} deg (seat frame)")
