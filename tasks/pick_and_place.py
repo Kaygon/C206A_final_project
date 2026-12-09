@@ -118,6 +118,22 @@ def open_jaw_now(node, cfg, jaw, ask):
     print(f'Jaw opened ({c.open_jaw():.3f}).', flush=True)
 
 
+def jaw_retry(c, q_hold, action, tries=3):
+    """Run a gripper action at a held arm pose; if the Jetson hiccups ('Streaming deadline missed', a 50 ms
+    gap in the 5 ms command stream), re-take the pose with the jaw where it is now and try again."""
+    for k in range(tries):
+        try:
+            return action()
+        except RuntimeError as e:
+            if 'Streaming deadline missed' not in str(e) or k == tries - 1:
+                raise
+            time.sleep(.5)
+            _, g_now = c.snapshot('arm_b')
+            print(f'  stream hiccup during the jaw move (jaw at {g_now:.3f}); retrying ({k + 2}/{tries})', flush=True)
+            c.set_start(q_hold, g_now)
+            c.acquire()
+
+
 def slowed(segment, factor):
     """Same path, played `factor` times slower."""
     curve, d = segment
@@ -290,7 +306,12 @@ def main():
         c.move(*chain(seg(0), slowed(seg(1), k)))
         print(f'At the grasp pose (joint error {np.degrees(c.end_error):.2f} deg).', flush=True)
         c.set_start(plan.curve(2, 0.), 1.); c.acquire()
-        g = c.close(a.close_target, a.gripper_speed, a.contact_window)
+        def close_once():
+            _, g_now = c.snapshot('arm_b')
+            if g_now < .99 and a.contact_window[0] <= g_now <= a.contact_window[1]:
+                return g_now  # a retry after a hiccup: the jaw already closed on the cover
+            return c.close(a.close_target, a.gripper_speed, a.contact_window)
+        g = jaw_retry(c, plan.curve(2, 0.), close_once)
         t_closed = time.time()
         print(f'Closed on the cover (jaw {g:.3f}).', flush=True)
 
@@ -324,7 +345,7 @@ def main():
         # 4. lift + carry + descent in one motion, open, retreat
         c.move(*chain(lift, pc[0], slowed(pc[1], k)))
         c.set_start(pc[1][0](pc[1][1]), g); c.acquire()
-        g = c.open_jaw(a.open_target, a.gripper_speed)
+        g = jaw_retry(c, pc[1][0](pc[1][1]), lambda: c.open_jaw(a.open_target, a.gripper_speed))
         c.set_start(pc[2][0](0.), g); c.acquire()
         c.move(*pc[2])
         print('Pick and place complete.', flush=True)
