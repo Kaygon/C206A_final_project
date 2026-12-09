@@ -54,6 +54,17 @@ def chain(*segments):
 
 
 SCENE = Path('calibration/scene_latest.yaml')
+JAW_B = 'sb_shoulder45_bimanual_arm_b_gripper_width_joint'
+# (what, topic, message type name, fix) - checked before the capture and again if it times out
+NEEDED = (
+    ('cameras', '/arm_b_wrist_camera/zed_node/rgb/color/rect/camera_info', 'CameraInfo',
+     'cameras terminal: Ctrl-C, then pkill -9 -f component_container_isolated; '
+     'sudo rm -f /tmp/.zed_gmsl_list_lock; sudo systemctl restart nvargus-daemon zed_x_daemon; sleep 15; '
+     'ros2 launch ./cameras.launch.py   (then restart SAM3)'),
+    ('SAM3', '/sam3/arm_b/overlay', 'Image', 'SAM3 terminal: restart sam3_live_grasp.py'),
+    ('grasp transformer', '/grasp/base_waypoints', 'PoseArray', 'grasp transformer terminal: restart it'),
+    ('place planner', '/place/status', 'String', 'place planner terminal: python3 calibration/place_planner.py run --check --lower-mm 6'),
+)
 
 
 def load_scene(max_age_min):
@@ -65,6 +76,51 @@ def load_scene(max_age_min):
         return np.array(d['cover']['xy_mm'], float)
     except (OSError, KeyError, TypeError, ValueError):
         return None
+
+
+def preflight(node, wait_s=4.):
+    """Which helper terminals are not running / not publishing, and the arm_b jaw value. No motion."""
+    from rclpy.qos import qos_profile_sensor_data
+    from sensor_msgs.msg import CameraInfo, Image, JointState
+    types = {'CameraInfo': CameraInfo, 'Image': Image, 'PoseArray': PoseArray, 'String': String}
+    seen, jaw = {}, {}
+    latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+    subs = [node.create_subscription(JointState, '/joint_states',
+                                     lambda m: jaw.update(dict(zip(m.name, m.position))), qos_profile_sensor_data)]
+    for what, topic, typ, _ in NEEDED:
+        qos = latched if typ == 'String' else qos_profile_sensor_data
+        subs.append(node.create_subscription(types[typ], topic, lambda m, w=what: seen.update({w: True}), qos))
+    end = time.monotonic() + wait_s
+    while time.monotonic() < end and not ('cameras' in seen and JAW_B in jaw):
+        rclpy.spin_once(node, timeout_sec=.1)
+    problems = []
+    for what, topic, typ, fix in NEEDED:
+        if node.count_publishers(topic) == 0:
+            problems.append(f'{what} is NOT running ({topic} has no publisher). Fix: {fix}')
+        elif what == 'cameras' and what not in seen:
+            problems.append(f'{what} running but no frames for {wait_s:.0f} s (crashed?). Fix: {fix}')
+    for sub in subs:
+        node.destroy_subscription(sub)
+    return problems, jaw
+
+
+def open_jaw_now(node, cfg, jaw, ask):
+    """Open arm_b's jaw at the current pose (after a failed close). Typed OPEN unless --yes."""
+    frozen = {k: float(v) for k, v in jaw.items() if k.startswith('sb_shoulder45_bimanual_arm_')}
+    print(f'arm_b jaw is at {jaw[JAW_B]:.3f}, not open (a failed close?). If it is holding the cover in the air, '
+          'opening drops it.', flush=True)
+    if ask:
+        gate(node, 'OPEN')
+    c = PlaceController(node, cfg, frozen)
+    c.hold_before, c.acquire_s = .3, .3
+    c.acquire()
+    print(f'Jaw opened ({c.open_jaw():.3f}).', flush=True)
+
+
+def slowed(segment, factor):
+    """Same path, played `factor` times slower."""
+    curve, d = segment
+    return (lambda t: curve(t / factor)), d * factor
 
 
 def grasp_problem(T_world_tcp, table_z, scene_xy, max_offset_mm):
@@ -99,6 +155,8 @@ def main():
     p.add_argument('--urdf', default='urdf/cell_robotiq.urdf')
     p.add_argument('--config', default='config.yaml')
     p.add_argument('--capture-timeout', type=float, default=60.)
+    p.add_argument('--descent-velocity', type=float, default=.2,
+                   help='the descents onto the cover and onto the seat run no faster than this (rad/s)')
     p.add_argument('--table-z', type=float, default=.082, help='table top in world (m), for the grasp check')
     p.add_argument('--max-scene-offset-mm', type=float, default=80., help='grasp must be this close to the overview cover')
     p.add_argument('--max-scene-age-min', type=float, default=180.)
@@ -118,6 +176,27 @@ def main():
     rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
     node = None
     try:
+        # 0. everything running? jaw open?  (no motion unless the jaw must be opened: typed OPEN)
+        with open(a.config) as f:
+            cfg = yaml.safe_load(f)['arms']
+        check = Node('pick_and_place_check')
+        problems, jaw = preflight(check)
+        for pr in problems:
+            print('PROBLEM: ' + pr, flush=True)
+        if problems:
+            check.destroy_node()
+            raise SystemExit('Fix the problems above, then run this again.')
+        if JAW_B not in jaw:
+            check.destroy_node()
+            raise SystemExit('No arm_b jaw state on /joint_states. Is the model terminal (model.launch.py) running?')
+        if jaw[JAW_B] < .99:
+            if not a.execute:
+                check.destroy_node()
+                raise SystemExit(f'arm_b jaw is at {jaw[JAW_B]:.3f}, not open. Run with --execute to open it.')
+            open_jaw_now(check, cfg, jaw, ask=not a.yes)
+        check.destroy_node()
+        print('Cameras, SAM3, grasp transformer, place planner running; jaw open.', flush=True)
+
         # 1. freeze one grasp (same as tasks.full_grasp); bad grasps are thrown away and re-captured
         world_tcp = RobotKinematics(urdf, 'world', 'arm_b_tcp')
         scene = load_scene(a.max_scene_age_min) if not a.no_scene_check else None
@@ -133,8 +212,17 @@ def main():
                 raise RuntimeError('Could not set output path')
             while rclpy.ok() and not path.is_file():
                 if time.monotonic() >= deadline:
-                    raise RuntimeError(f'No valid grasp before capture timeout ({rejected} rejected). Are SAM3 (D) and '
-                                       'grasp_pose_transformer (G) running, and is the camera above the cover?')
+                    node.destroy_node(); node = None
+                    check = Node('pick_and_place_check')
+                    problems, _ = preflight(check)
+                    check.destroy_node()
+                    for pr in problems:
+                        print('PROBLEM: ' + pr, flush=True)
+                    raise SystemExit(f'No valid grasp in {a.capture_timeout:.0f} s ({rejected} rejected). ' +
+                                     ('Fix the problems above.' if problems else
+                                      'Everything is running, so SAM3 does not see the cover: is the camera above it '
+                                      '(python -u -m tasks.look_at_cover --target cover --execute) and is SAM3 showing '
+                                      '~98 x 75 mm with a clearance of a few mm?'))
                 rclpy.spin_once(node, timeout_sec=.1)
             node.destroy_node(); node = None
             plan = FullPlan(path, urdf, limits)
@@ -152,8 +240,6 @@ def main():
             print('READ ONLY (no --execute). No robot commands.', flush=True)
             return
 
-        with open(a.config) as f:
-            cfg = yaml.safe_load(f)['arms']
         node = Node('pick_and_place')
         got = {}
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
@@ -171,7 +257,8 @@ def main():
 
         # 2. pick: pre-grasp + descent in one motion, close
         c.acquire()
-        c.move(*chain(seg(0), seg(1)))
+        k = max(1., a.velocity / a.descent_velocity)  # the last few cm onto the cover stay slow
+        c.move(*chain(seg(0), slowed(seg(1), k)))
         print(f'At the grasp pose (joint error {np.degrees(c.end_error):.2f} deg).', flush=True)
         c.set_start(plan.curve(2, 0.), 1.); c.acquire()
         g = c.close(a.close_target, a.gripper_speed, a.contact_window)
@@ -206,7 +293,7 @@ def main():
             return
 
         # 4. lift + carry + descent in one motion, open, retreat
-        c.move(*chain(lift, pc[0], pc[1]))
+        c.move(*chain(lift, pc[0], slowed(pc[1], k)))
         c.set_start(pc[1][0](pc[1][1]), g); c.acquire()
         g = c.open_jaw(a.open_target, a.gripper_speed)
         c.set_start(pc[2][0](0.), g); c.acquire()
