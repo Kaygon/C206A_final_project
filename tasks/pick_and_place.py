@@ -53,6 +53,37 @@ def chain(*segments):
     return curve, float(starts[-1])
 
 
+SCENE = Path('calibration/scene_latest.yaml')
+
+
+def load_scene(max_age_min):
+    """Cover (x, y) in mm from the last overview (calibration/scene_locate.py), or None if missing/old."""
+    try:
+        d = yaml.safe_load(SCENE.read_text()) or {}
+        if time.time() - SCENE.stat().st_mtime > max_age_min * 60 or 'cover' not in d:
+            return None
+        return np.array(d['cover']['xy_mm'], float)
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
+
+
+def grasp_problem(T_world_tcp, table_z, scene_xy, max_offset_mm):
+    """Why this grasp must not be executed, or None. T_world_tcp: TCP at the end of the descent."""
+    x, y, z = T_world_tcp[:3, 3]
+    if z > table_z + .05:
+        return (f'grasp {(z - table_z) * 1000:.0f} mm above the table: SAM3 is on something else '
+                '(the empty engine seat?), not the cover on the table')
+    if z < table_z - .015:
+        return f'grasp {(table_z - z) * 1000:.0f} mm below the table top'
+    if T_world_tcp[2, 2] > -.9:  # TCP z = approach; must point down
+        return f'gripper not pointing down ({np.degrees(np.arccos(-np.clip(T_world_tcp[2, 2], -1, 1))):.0f} deg tilt)'
+    if scene_xy is not None:
+        d = float(np.hypot(x * 1000 - scene_xy[0], y * 1000 - scene_xy[1]))
+        if d > max_offset_mm:
+            return f'grasp {d:.0f} mm from where the overview saw the cover'
+    return None
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--execute', action='store_true')
@@ -68,6 +99,10 @@ def main():
     p.add_argument('--urdf', default='urdf/cell_robotiq.urdf')
     p.add_argument('--config', default='config.yaml')
     p.add_argument('--capture-timeout', type=float, default=60.)
+    p.add_argument('--table-z', type=float, default=.082, help='table top in world (m), for the grasp check')
+    p.add_argument('--max-scene-offset-mm', type=float, default=80., help='grasp must be this close to the overview cover')
+    p.add_argument('--max-scene-age-min', type=float, default=180.)
+    p.add_argument('--no-scene-check', action='store_true', help='do not compare with the overview cover position')
     p.add_argument('--place-timeout', type=float, default=8., help='s to wait for the place decision after closing')
     a = p.parse_args()
     limits = MotionLimits(a.velocity, a.acceleration, a.speed_scale)
@@ -80,22 +115,36 @@ def main():
     print(f'Execution caps: {limits.execution_velocity:g} rad/s, {limits.execution_acceleration:g} rad/s^2', flush=True)
 
     root = Path('grasp_runs'); root.mkdir(exist_ok=True)
-    path = Path(tempfile.mkdtemp(prefix='run-', dir=root)).resolve() / 'frozen_trajectory.npz'
     rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
     node = None
     try:
-        # 1. freeze one grasp (same as tasks.full_grasp)
-        node = FrozenPreview(limits=limits)
-        if not node.set_parameters([Parameter('output', value=str(path))])[0].successful:
-            raise RuntimeError('Could not set output path')
+        # 1. freeze one grasp (same as tasks.full_grasp); bad grasps are thrown away and re-captured
+        world_tcp = RobotKinematics(urdf, 'world', 'arm_b_tcp')
+        scene = load_scene(a.max_scene_age_min) if not a.no_scene_check else None
+        if scene is not None:
+            print(f'Overview cover at x {scene[0]:.0f} y {scene[1]:.0f} mm: grasps farther than '
+                  f'{a.max_scene_offset_mm:.0f} mm from it are rejected', flush=True)
         deadline = time.monotonic() + a.capture_timeout
-        while rclpy.ok() and not path.is_file():
-            if time.monotonic() >= deadline:
-                raise RuntimeError('No valid grasp before capture timeout. Are SAM3 (D) and grasp_pose_transformer (G) '
-                                   'running, and is the arm near the cover?')
-            rclpy.spin_once(node, timeout_sec=.1)
-        node.destroy_node(); node = None
-        plan = FullPlan(path, urdf, limits)
+        rejected = 0
+        while True:
+            path = Path(tempfile.mkdtemp(prefix='run-', dir=root)).resolve() / 'frozen_trajectory.npz'
+            node = FrozenPreview(limits=limits)
+            if not node.set_parameters([Parameter('output', value=str(path))])[0].successful:
+                raise RuntimeError('Could not set output path')
+            while rclpy.ok() and not path.is_file():
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f'No valid grasp before capture timeout ({rejected} rejected). Are SAM3 (D) and '
+                                       'grasp_pose_transformer (G) running, and is the camera above the cover?')
+                rclpy.spin_once(node, timeout_sec=.1)
+            node.destroy_node(); node = None
+            plan = FullPlan(path, urdf, limits)
+            problem = grasp_problem(world_tcp.fk(plan.curve(1, plan.duration(1))), a.table_z, scene,
+                                    a.max_scene_offset_mm)
+            if problem is None:
+                break
+            rejected += 1
+            print(f'Grasp rejected ({problem}); waiting for the next one...', flush=True)
+            time.sleep(1.)
         for i, name in enumerate(('pre-grasp', 'descent', 'lift')):
             print(f'{name:>10}: {plan.duration(i):5.1f} s', flush=True)
         print('Then: place planned from the measured grasp right after the jaw closes. NOT collision checked.', flush=True)
