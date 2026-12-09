@@ -13,6 +13,7 @@ Safety that stays: jaw must close inside --contact-window (cover in the jaw), tr
 checks, arm A monitored, no other command publisher. NOT collision checked. Hold the E-stop.
 
   python -u -m tasks.pick_and_place                 # capture + print the pick, no motion
+  python -u -m tasks.pick_and_place --execute       # camera above the cover (START), then pick and place (START)
   python -u -m tasks.pick_and_place --execute --close-target 0.82 --contact-window 0.83 0.90
 """
 import argparse
@@ -155,6 +156,8 @@ def main():
     p.add_argument('--urdf', default='urdf/cell_robotiq.urdf')
     p.add_argument('--config', default='config.yaml')
     p.add_argument('--capture-timeout', type=float, default=60.)
+    p.add_argument('--no-look', action='store_true',
+                   help='do not move the camera above the cover first (it is already there)')
     p.add_argument('--descent-velocity', type=float, default=.2,
                    help='the descents onto the cover and onto the seat run no faster than this (rad/s)')
     p.add_argument('--table-z', type=float, default=.082, help='table top in world (m), for the grasp check')
@@ -196,6 +199,16 @@ def main():
             open_jaw_now(check, cfg, jaw, ask=not a.yes)
         check.destroy_node()
         print('Cameras, SAM3, grasp transformer, place planner running; jaw open.', flush=True)
+
+        # 0b. camera 17 cm above the cover (tasks.look_at_cover, its own START), so SAM3 sees it up close
+        if a.execute and not a.no_look:
+            import subprocess
+            look = [sys.executable, '-u', '-m', 'tasks.look_at_cover', '--target', 'cover', '--execute',
+                    '--velocity', str(min(a.velocity, .4))] + (['--yes'] if a.yes else [])
+            print('Moving the camera above the cover first: ' + ' '.join(look[2:]), flush=True)
+            if subprocess.run(look).returncode != 0:
+                raise SystemExit('Camera move above the cover did not finish; nothing else was done.')
+            time.sleep(2.)  # let SAM3 + the grasp transformer catch up on the new view
 
         # 1. freeze one grasp (same as tasks.full_grasp); bad grasps are thrown away and re-captured
         world_tcp = RobotKinematics(urdf, 'world', 'arm_b_tcp')
