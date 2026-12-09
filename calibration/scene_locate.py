@@ -1,101 +1,151 @@
 #!/usr/bin/env python3
-"""Find the engine and the cover on the table from one fixed overview-camera capture (no ML, read only).
+"""Find the engine and the cover on the table with the fixed overview camera (no ML, no robot motion).
 
-  python3 calibration/capture_view.py --camera overview_camera --name overview
+  python3 calibration/scene_locate.py --capture        # take a fresh overview picture, then locate
+  python3 calibration/scene_locate.py                  # re-run on the newest overview_* capture
   python3 calibration/scene_locate.py calibration/captures/overview_XXXX
 
-Depth only: fit the table plane, take everything sticking up from it, split into blobs, then
-  cover  = thin blob (top 6-30 mm above the table), footprint ~98 x 74 mm
-  engine = tall blob (> 80 mm), footprint 120-400 mm
-Prints every blob (so the thresholds can be tuned) and writes scene.yaml + scene.jpg into the capture.
-The positions are coarse (overview camera ~1 m away, ~1 cm). They are only used to move the
-arm_b wrist camera above each object, where the precise tools (fixture_match, SAM3) take over.
+Needs cameras + publish_calib running for --capture. Arms out of the overview's view of the table.
+
+How: depth is only used to say WHICH pixels stick up from the table (height above a fitted table plane).
+WHERE they are comes from each pixel's camera ray hitting the known table height (--table-z, plus the
+pixel's height). The overview camera sees the table at ~20 deg, where its depth is ~8 cm off but its
+pixel rays agree with the calibration board to ~2 px (1-2 cm on the table).
+
+  cover  = thin blob (top 6-30 mm), footprint ~98 x 74 mm (part of it may be missing in depth)
+  engine = blob 80-250 mm tall, 150-700 mm long; its upper part is used
+Writes scene.yaml + scene.jpg into the capture and calibration/scene_latest.yaml, which
+tasks.look_at_cover reads (--target engine / cover) to move the wrist camera above each object.
 """
 import argparse
+import glob
 import os
+import re
+import subprocess
+import sys
+import time
 
 import cv2
 import numpy as np
 import yaml
 
-from cover_heading import heading_xy
 from cover_template import back_project, load_capture, ransac_plane
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+LATEST = os.path.join(HERE, "scene_latest.yaml")
 
-def blobs_above_table(depth, K, T_world_opt, min_mm=5.0, max_mm=450.0, min_area_px=150):
-    P = back_project(depth, np.asarray(K))
+
+def table_xy(depth, K, T, table_z, height_mm):
+    """World xy of every pixel: its camera ray meets the plane z = table_z + its height."""
+    H, W = depth.shape
+    u, v = np.meshgrid(np.arange(W), np.arange(H))
+    rays = np.dstack([(u - K[0, 2]) / K[0, 0], (v - K[1, 2]) / K[1, 1], np.ones((H, W))]) @ T[:3, :3].T
+    o = T[:3, 3]
+    z = table_z + np.clip(np.nan_to_num(height_mm), 0, 500) / 1000
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t = (z - o[2]) / rays[..., 2]
+    return o[:2] + t[..., None] * rays[..., :2], t > 0
+
+
+def find_blobs(depth, K, T, table_z, min_mm=5.0, max_mm=300.0, min_area_px=150):
+    P = back_project(depth, K)
     valid = np.isfinite(depth) & (depth > 0.1) & (depth < 2.5)
     pts = P[valid]
     sample = pts[np.random.default_rng(1).choice(len(pts), min(len(pts), 60000), replace=False)]
     n, d = ransac_plane(sample, threshold=0.006, iterations=800)
+    tilt = np.degrees(np.arccos(min(1.0, abs((T[:3, :3] @ n)[2]))))
     height = np.full(depth.shape, np.nan)
     height[valid] = (pts @ n + d) * 1000
-    mask = (valid & (height > min_mm) & (height < max_mm)).astype(np.uint8)
+    XY, ahead = table_xy(depth, K, T, table_z, height)
+    mask = (valid & ahead & (height > min_mm) & (height < max_mm)).astype(np.uint8)
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
     count, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
-    Pw = P @ T_world_opt[:3, :3].T + T_world_opt[:3, 3]
-    table_z = float(np.median(Pw[valid & (np.abs(height) < 3)][:, 2]))
     out = []
     for i in range(1, count):
         if stats[i, cv2.CC_STAT_AREA] < min_area_px:
             continue
         sel = labels == i
         h = height[sel]
-        xy = Pw[sel][:, :2]
+        xy = XY[sel]
         rect = cv2.minAreaRect((xy * 1000).astype(np.float32))
-        top = np.percentile(h, 95)
-        upper = Pw[sel & (height > top - 25)][:, :2]  # the highest part (for the engine: around the seat)
-        out.append({"label": i, "pixels": int(sel.sum()), "top_mm": float(top),
-                    "top_center_xy_mm": [float(v) for v in np.median(upper, axis=0) * 1000],
-                    "median_mm": float(np.median(h)), "center_xy_mm": [float(v) for v in rect[0]],
-                    "size_mm": sorted([float(v) for v in rect[1]], reverse=True), "xy_m": xy})
-    return out, labels, table_z
+        top = float(np.percentile(h, 95))
+        upper = XY[sel & (height > top - 40)]
+        out.append({"label": i, "pixels": int(sel.sum()), "top_mm": top,
+                    "upper_xy_mm": [float(v) for v in np.median(upper, axis=0) * 1000],
+                    "center_xy_mm": [float(v) for v in np.median(xy, axis=0) * 1000],
+                    "rect_center_mm": [float(v) for v in rect[0]],
+                    "size_mm": sorted([float(v) for v in rect[1]], reverse=True)})
+    return out, labels, tilt
 
 
 def classify(blobs):
-    cover = [b for b in blobs if 6 <= b["top_mm"] <= 30 and 80 <= b["size_mm"][0] <= 125 and 55 <= b["size_mm"][1] <= 100]
-    engine = [b for b in blobs if b["top_mm"] > 80 and 120 <= b["size_mm"][0] <= 400]
-    pick = lambda c, ref: min(c, key=lambda b: abs(b["size_mm"][0] - ref)) if c else None
-    return pick(cover, 98.0), pick(engine, 250.0)
+    cover = [b for b in blobs if 6 <= b["top_mm"] <= 30 and 70 <= b["size_mm"][0] <= 130 and 40 <= b["size_mm"][1] <= 100]
+    engine = [b for b in blobs if 80 <= b["top_mm"] <= 250 and 150 <= b["size_mm"][0] <= 700]
+    cover = min(cover, key=lambda b: abs(b["size_mm"][0] - 98.0)) if cover else None
+    engine = max(engine, key=lambda b: b["pixels"]) if engine else None
+    return cover, engine
+
+
+def capture():
+    out = subprocess.run([sys.executable, os.path.join(HERE, "capture_view.py"), "--camera", "overview_camera",
+                          "--name", "overview"], capture_output=True, text=True)
+    print(out.stdout, end="")
+    m = re.search(r"saved (\S+)", out.stdout)
+    if out.returncode != 0 or not m:
+        print(out.stderr, end="")
+        raise SystemExit("overview capture failed (cameras + publish_calib running?)")
+    return m.group(1).rstrip(":")
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("capture")
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("folder", nargs="?", help="overview capture (default: newest overview_* capture)")
+    parser.add_argument("--capture", action="store_true", help="take a fresh overview picture first")
+    parser.add_argument("--table-z", type=float, default=0.082, help="table top in world (m); board samples say ~0.082")
     args = parser.parse_args()
-    meta, depth, bgr = load_capture(args.capture)
-    T = np.array(meta["T_world_optical"])
-    blobs, labels, table_z = blobs_above_table(depth, meta["K"], T)
-    print(f"table plane at world z {table_z * 1000:.1f} mm; {len(blobs)} blobs above it:")
+    if args.capture:
+        folder = capture()
+    elif args.folder:
+        folder = args.folder
+    else:
+        found = sorted(glob.glob(os.path.join(HERE, "captures", "overview_*")), key=os.path.getmtime)
+        if not found:
+            raise SystemExit("no overview capture yet: use --capture")
+        folder = found[-1]
+    meta, depth, bgr = load_capture(folder)
+    K, T = np.array(meta["K"]), np.array(meta["T_world_optical"])
+    blobs, labels, tilt = find_blobs(depth, K, T, args.table_z)
+    print(f"{folder}\ntable plane tilt {tilt:.1f} deg (from depth); {len(blobs)} things above it:")
     for b in sorted(blobs, key=lambda b: -b["pixels"]):
         print(f"  blob {b['label']:3d}: {b['pixels']:6d} px, top {b['top_mm']:5.1f} mm, "
               f"footprint {b['size_mm'][0]:.0f} x {b['size_mm'][1]:.0f} mm, "
               f"centre world [{b['center_xy_mm'][0]:.0f}, {b['center_xy_mm'][1]:.0f}] mm")
     cover, engine = classify(blobs)
-    result = {"table_z_mm": round(table_z * 1000, 1), "source": os.path.abspath(args.capture)}
+    result = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "stamp": time.time(),
+              "source": os.path.abspath(folder), "table_z_mm": round(args.table_z * 1000, 1)}
     view = bgr.copy() if bgr is not None else np.zeros(depth.shape + (3,), np.uint8)
     for name, b, color in (("cover", cover, (0, 200, 0)), ("engine", engine, (0, 120, 255))):
         if b is None:
             print(f"{name}: NOT FOUND")
             continue
-        entry = {"center_xy_mm": [round(v, 1) for v in (b["top_center_xy_mm"] if name == "engine" else b["center_xy_mm"])],
-                 "top_mm": round(b["top_mm"], 1),
-                 "size_mm": [round(v, 1) for v in b["size_mm"]]}
-        if name == "cover":
-            try:
-                h = heading_xy(b["xy_m"])
-                entry["round_end_axis_xy"] = [round(float(v), 4) for v in h["axis"]]
-                entry["center_xy_mm"] = [round(float(v), 1) for v in h["center_mm"]]
-            except ValueError:
-                pass
-        result[name] = entry
-        print(f"{name}: centre world {entry['center_xy_mm']} mm, top {entry['top_mm']} mm above the table, "
-              f"footprint {entry['size_mm'][0]:.0f} x {entry['size_mm'][1]:.0f} mm")
-        view[labels == b["label"]] = (0.5 * view[labels == b["label"]] + np.array(color) * 0.5).astype(np.uint8)
-    with open(os.path.join(args.capture, "scene.yaml"), "w") as f:
+        xy = b["upper_xy_mm"] if name == "engine" else b["center_xy_mm"]
+        result[name] = {"xy_mm": [round(v, 1) for v in xy],
+                        "top_z_mm": round(args.table_z * 1000 + b["top_mm"], 1),
+                        "height_mm": round(b["top_mm"], 1),
+                        "size_mm": [round(v, 1) for v in b["size_mm"]]}
+        print(f"{name}: world x {xy[0]:.0f} y {xy[1]:.0f} mm, top {b['top_mm']:.0f} mm above the table, "
+              f"footprint {b['size_mm'][0]:.0f} x {b['size_mm'][1]:.0f} mm")
+        sel = labels == b["label"]
+        view[sel] = (0.5 * view[sel] + np.array(color) * 0.5).astype(np.uint8)
+    with open(os.path.join(folder, "scene.yaml"), "w") as f:
         yaml.safe_dump(result, f, sort_keys=False)
-    cv2.imwrite(os.path.join(args.capture, "scene.jpg"), view)
-    print(f"saved scene.yaml and scene.jpg (green = cover, orange = engine) in {args.capture}")
+    cv2.imwrite(os.path.join(folder, "scene.jpg"), view)
+    if cover is None or engine is None:
+        print(f"NOT saved as the latest scene (something missing). Check {folder}/scene.jpg")
+        sys.exit(1)
+    with open(LATEST, "w") as f:
+        yaml.safe_dump(result, f, sort_keys=False)
+    print(f"saved {LATEST}\ncheck {folder}/scene.jpg (green = cover, orange = engine)")
 
 
 if __name__ == "__main__":

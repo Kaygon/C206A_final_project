@@ -1,9 +1,10 @@
 """Whole demo after ONE typed START: find the seat, then pick the cover and place it.
 
-  1. camera above the engine (last matched seat, or --engine-xy)      tasks.look_at_cover --target engine
+  0. overview camera finds the engine and the cover                  calibration/scene_locate.py --capture
+  1. camera above the engine (overview, or --engine-xy)              tasks.look_at_cover --target engine
   2. capture + match the seat; a bad match (> --max-match-mm) is undone  capture_view, fixture_match --save
      (place_planner reads the new seat from the file at once: no publish_calib restart)
-  3. camera above the cover (SAM3's view of it, or --cover-xy)         tasks.look_at_cover
+  3. camera above the cover (overview, or --cover-xy)                tasks.look_at_cover
   4. pick, carry, place, release, retreat                            tasks.pick_and_place
 
 Running first: cameras, model, publish_calib, place_planner run --check, SAM3, grasp transformer.
@@ -42,6 +43,7 @@ def run(cmd, title):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--execute', action='store_true')
+    ap.add_argument('--skip-overview', action='store_true', help='use the last calibration/scene_latest.yaml')
     ap.add_argument('--skip-seat', action='store_true', help='engine has not moved: keep the current seat')
     ap.add_argument('--engine-xy', type=float, nargs=2, help='rough seat position (world mm) if it moved a lot')
     ap.add_argument('--cover-xy', type=float, nargs=2, help='rough cover position (world mm) if SAM3 cannot see it')
@@ -57,7 +59,8 @@ def main():
         look_cover += ['--xy', *map(str, a.cover_xy)]
     pnp = [py, '-u', '-m', 'tasks.pick_and_place', '--velocity', str(a.velocity)]
 
-    steps = ([] if a.skip_seat else ['camera above the engine', 'capture + match the seat']) + \
+    steps = ([] if a.skip_overview else ['overview: find engine + cover']) + \
+        ([] if a.skip_seat else ['camera above the engine', 'capture + match the seat']) + \
         ['camera above the cover', 'pick and place']
     print('Plan: ' + ' -> '.join(steps), flush=True)
     if not a.execute:
@@ -72,6 +75,8 @@ def main():
         return
     t0 = time.time()
     try:
+        if not a.skip_overview:
+            run([py, 'calibration/scene_locate.py', '--capture'], 'overview: find the engine and the cover')
         if not a.skip_seat:
             run(look_engine + ['--execute', '--yes'], 'camera above the engine')
             text = run([py, 'calibration/capture_view.py', '--name', 'engine'], 'capture the seat')

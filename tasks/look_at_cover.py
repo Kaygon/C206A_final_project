@@ -1,11 +1,11 @@
-"""Move Arm B so its wrist camera looks straight down at the cover (or, --target engine, the seat).
+"""Move Arm B so its wrist camera looks straight down at the cover (or, --target engine, the engine).
 
-Cover: from SAM3 (/grasp/object_cloud) or --xy, camera --height above (default 0.28 m).
-Engine: the last matched seat (place_fixture in calibration/camera_calibration.yaml) or --xy,
-camera 0.35 m above, for capture_view + fixture_match.
-
-Where the cover is comes from SAM3 (/grasp/object_cloud, even from far away: only the centre is used),
-or from --xy X Y (world, mm, e.g. from calibration/scene_locate.py).
+Where the object is (--source auto picks the first that exists):
+  --xy X Y           given by you (world, mm)
+  overview           calibration/scene_latest.yaml from calibration/scene_locate.py (if < --max-age-min old)
+  engine: seat       the last matched seat (place_fixture in calibration/camera_calibration.yaml)
+  cover:  sam3       SAM3's /grasp/object_cloud (the cover must already be in the wrist camera's view)
+Camera --height above the object top: cover 0.28 m (for SAM3), engine 0.35 m (for capture_view + fixture_match).
 One joint move, ONE typed START. Not collision checked: the path is a joint interpolation, so watch
 arm A, the engine and cables, and hold the E-stop.
 
@@ -13,6 +13,7 @@ arm A, the engine and cables, and hold the E-stop.
   python -u -m tasks.look_at_cover --execute
 """
 import argparse
+import os
 import sys
 import time
 
@@ -36,6 +37,7 @@ sys.path.insert(0, 'calibration')
 from place_planner import urdf_chain  # noqa: E402  (tool0 -> TCP of the IK URDF, not of the tf tree)
 
 CAM = 'arm_b_wrist_camera_left_camera_frame_optical'
+SCENE = 'calibration/scene_latest.yaml'
 
 
 def T_of(tf):
@@ -59,7 +61,9 @@ def main():
     p.add_argument('--target', choices=['cover', 'engine'], default='cover')
     p.add_argument('--yes', action='store_true', help='skip the START prompt (already authorized by tasks.auto_demo)')
     p.add_argument('--height', type=float, default=None, help='camera height above the target (m); cover 0.28, engine 0.35')
-    p.add_argument('--xy', type=float, nargs=2, help='cover centre in world (mm) instead of SAM3')
+    p.add_argument('--xy', type=float, nargs=2, help='object centre in world (mm)')
+    p.add_argument('--source', choices=['auto', 'overview', 'seat', 'sam3'], default='auto')
+    p.add_argument('--max-age-min', type=float, default=180., help='older overview scenes are ignored (auto)')
     p.add_argument('--cover-z', type=float, default=.083, help='cover top height in world (m), used with --xy')
     p.add_argument('--cover-zmin', type=float, default=.03, help='SAM3 detections lower than this (m) are ignored')
     p.add_argument('--cover-zmax', type=float, default=.15, help='SAM3 detections higher than this (m) are not on the table')
@@ -101,12 +105,28 @@ def main():
         else:
             rejected.append((size.max(), z))
     seat = (yaml.safe_load(open('calibration/camera_calibration.yaml')) or {}).get('place_fixture')
-    if a.target == 'engine' and a.xy is None:
-        if seat is None:
-            raise SystemExit('No place_fixture in calibration/camera_calibration.yaml: give --xy X Y (mm)')
-        a.xy = [v * 1000 for v in seat['translation'][:2]]
+    src = 'given --xy'
     if a.target == 'engine':
         a.cover_z = seat['translation'][2] if seat else .186
+    if a.xy is None and a.source in ('auto', 'overview'):
+        scene = None
+        if os.path.exists(SCENE):
+            scene = yaml.safe_load(open(SCENE)) or {}
+            age = (time.time() - scene.get('stamp', 0)) / 60
+            if a.source == 'auto' and age > a.max_age_min:
+                print(f'Overview scene is {age:.0f} min old: not used (run calibration/scene_locate.py --capture)')
+                scene = None
+        if scene and a.target in scene:
+            a.xy = scene[a.target]['xy_mm']
+            a.cover_z = scene[a.target]['top_z_mm'] / 1000
+            src = f"overview camera, {scene['time']}"
+        elif a.source == 'overview':
+            raise SystemExit(f'No {a.target} in {SCENE}: run python3 calibration/scene_locate.py --capture')
+    if a.target == 'engine' and a.xy is None:
+        if seat is None or a.source == 'sam3':
+            raise SystemExit('No engine position: run calibration/scene_locate.py --capture, or give --xy X Y (mm)')
+        a.xy = [v * 1000 for v in seat['translation'][:2]]
+        src = 'last matched seat'
     cloud_sub = None
     if a.xy is None:
         cloud_sub = node.create_subscription(PointCloud2, '/grasp/object_cloud', on_cloud, 5)
@@ -123,7 +143,6 @@ def main():
             node.destroy_subscription(cloud_sub)
         if a.xy is not None:
             target = np.array([a.xy[0] / 1000, a.xy[1] / 1000, np.nan])
-            src = 'last matched seat' if a.target == 'engine' else 'given --xy'
         else:
             if len(seen) < 3:
                 hint = (f' Ignored {len(rejected)} detections not on the table (last: {rejected[-1][0]:.0f} mm wide at '
