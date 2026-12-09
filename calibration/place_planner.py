@@ -187,6 +187,20 @@ def urdf_chain(path, parent, child):
     return T
 
 
+def placement_correction(T_world_fixture, offset_mm, yaw_deg):
+    """World transform: turn yaw_deg about the seat normal through the seat origin, then shift
+    offset_mm (x, y) along the seat axes. From tasks.check_place (minus the mean error)."""
+    n = T_world_fixture[:3, 2] / np.linalg.norm(T_world_fixture[:3, 2])
+    t = np.radians(yaw_deg)
+    K = np.array([[0, -n[2], n[1]], [n[2], 0, -n[0]], [-n[1], n[0], 0]])
+    Rz = np.eye(3) + np.sin(t) * K + (1 - np.cos(t)) * K @ K
+    o = T_world_fixture[:3, 3]
+    C = np.eye(4)
+    C[:3, :3] = Rz
+    C[:3, 3] = o - Rz @ o + (T_world_fixture[:3, 0] * offset_mm[0] + T_world_fixture[:3, 1] * offset_mm[1]) / 1000
+    return C
+
+
 def place_targets(T_world_fixture, T_fixture_obj, T_tool0_obj, approach_m):
     """(pre, place, retreat) tool0 poses in world. Approach/retreat along the fixture +z."""
     place = T_world_fixture @ T_fixture_obj @ cc.inv_T(T_tool0_obj)
@@ -319,6 +333,9 @@ def run(node, args, world, tool0):
             if args.lower_mm:  # release lower than taught (deeper grasp = cover bottom sits higher in the hand)
                 tool0_poses = [T.copy() for T in tool0_poses]
                 tool0_poses[1][:3, 3] -= T_world_fixture[:3, 2] * args.lower_mm / 1000
+            if args.offset_mm != [0.0, 0.0] or args.yaw_offset_deg:  # measured, repeatable placement error
+                tool0_poses = [placement_correction(T_world_fixture, args.offset_mm, args.yaw_offset_deg) @ T
+                               for T in tool0_poses]
             tcp_world = [T @ T_tool0_tcp for T in tool0_poses]
             T_base_world = node.lookup(base, world)
             tcp_base = [T_base_world @ T for T in tcp_world]
@@ -386,6 +403,10 @@ def main():
     parser.add_argument("--arm", default="arm_b")
     parser.add_argument("--fixture", default="place_fixture")
     parser.add_argument("--approach-m", type=float, default=0.10)
+    parser.add_argument("--offset-mm", type=float, nargs=2, default=[0.0, 0.0], metavar=("DX", "DY"),
+                        help="shift the place along the seat x (round end) / y axes, mm (from tasks.check_place)")
+    parser.add_argument("--yaw-offset-deg", type=float, default=0.0,
+                        help="turn the place about the seat normal, deg (from tasks.check_place)")
     parser.add_argument("--lower-mm", type=float, default=5.0,
                         help="release this much lower than taught, along the seat normal (0-10 mm)")
     parser.add_argument("--ik-urdf", default=os.path.join(STARTER, "urdf", "cell_robotiq.urdf"),
@@ -400,6 +421,11 @@ def main():
     args = parser.parse_args()
     if not 0 <= args.lower_mm <= 10:
         parser.error("--lower-mm must be 0-10 (more pushes the cover into the pins: no force control)")
+    if max(abs(v) for v in args.offset_mm) > 15 or abs(args.yaw_offset_deg) > 10:
+        parser.error("--offset-mm up to 15 mm and --yaw-offset-deg up to 10 deg: a bigger error is a wrong match, not an offset")
+    if args.offset_mm != [0.0, 0.0] or args.yaw_offset_deg:
+        print(f"  placement correction: {args.offset_mm[0]:+.1f} mm x, {args.offset_mm[1]:+.1f} mm y, "
+              f"{args.yaw_offset_deg:+.1f} deg (seat frame)")
     if args.lower_mm:
         print(f"  releasing {args.lower_mm:.1f} mm lower than taught (--lower-mm)")
     config = cc.load_config()
