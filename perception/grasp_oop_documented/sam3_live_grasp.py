@@ -235,8 +235,9 @@ class LiveGrasp(Sam3LiveCloud):
         # Outline used for the grasp: points within this distance of the top surface (along the cover normal).
         # The old 3 mm band dropped the cover's curved/lower rim on one side, so the outline was lopsided and
         # the jaw centre was off the real cover centre: one finger touched first and pushed the cover sideways.
-        # 10 mm keeps the whole rim (cover 14 mm thick) but not the table below it.
-        self.declare_parameter('outline_band_mm', 10.0)
+        # 10 mm should keep the whole rim, BUT on 2026-12-09 it produced no grasps at all (blurred depth at
+        # the edges widened the outline past the 85 mm jaw), so the default stays 3 mm. Try 5-6 if needed.
+        self.declare_parameter('outline_band_mm', 3.0)
         self.pipeline = GraspPipeline(boundary=BoundaryExtractor(float(self.get_parameter('outline_band_mm').value)))
         self.mesh_model = RobotiqMeshModel(self.get_parameter('urdf').value)
         self.frame_id = 'arm_b_wrist_camera_left_camera_frame'

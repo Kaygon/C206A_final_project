@@ -205,14 +205,27 @@ def main():
                   f'{a.max_scene_offset_mm:.0f} mm from it are rejected', flush=True)
         deadline = time.monotonic() + a.capture_timeout
         rejected = 0
+        # listen to SAM3 / grasp transformer warnings, so a timeout can say WHY there was no grasp
+        from rcl_interfaces.msg import Log
+        heard = Node('pick_and_place_listen')
+        why = {}
+        heard.create_subscription(Log, '/rosout', lambda m: why.update({m.name: m.msg}) if (
+            m.level >= Log.WARN and ('sam3' in m.name or 'grasp' in m.name)) else None, 50)
+        last_shown = [time.monotonic()]
         while True:
             path = Path(tempfile.mkdtemp(prefix='run-', dir=root)).resolve() / 'frozen_trajectory.npz'
             node = FrozenPreview(limits=limits)
             if not node.set_parameters([Parameter('output', value=str(path))])[0].successful:
                 raise RuntimeError('Could not set output path')
             while rclpy.ok() and not path.is_file():
+                rclpy.spin_once(heard, timeout_sec=0)
+                if why and time.monotonic() - last_shown[0] > 10:  # every 10 s: what SAM3 is complaining about
+                    print('  still waiting; ' + '; '.join(f'{k}: {v}' for k, v in why.items())[:300], flush=True)
+                    last_shown[0] = time.monotonic()
                 if time.monotonic() >= deadline:
                     node.destroy_node(); node = None
+                    if why:
+                        print('Last warnings: ' + '; '.join(f'{k}: {v}' for k, v in why.items()), flush=True)
                     check = Node('pick_and_place_check')
                     problems, _ = preflight(check)
                     check.destroy_node()
@@ -220,12 +233,13 @@ def main():
                         print('PROBLEM: ' + pr, flush=True)
                     raise SystemExit(f'No valid grasp in {a.capture_timeout:.0f} s ({rejected} rejected). ' +
                                      ('Fix the problems above.' if problems else
-                                      'Everything is running, so SAM3 does not see the cover: is the camera above it '
-                                      '(python -u -m tasks.look_at_cover --target cover --execute) and is SAM3 showing '
-                                      '~98 x 75 mm with a clearance of a few mm?'))
+                                      'Everything is running, but SAM3 made no grasp (see the warnings above). Is the '
+                                      'camera above the cover (python -u -m tasks.look_at_cover --target cover --execute) '
+                                      'and does SAM3 show ~98 x 75 mm with a clearance of a few mm?'))
                 rclpy.spin_once(node, timeout_sec=.1)
             node.destroy_node(); node = None
             plan = FullPlan(path, urdf, limits)
+            why.clear()
             problem = grasp_problem(world_tcp.fk(plan.curve(1, plan.duration(1))), a.table_z, scene,
                                     a.max_scene_offset_mm)
             if problem is None:
@@ -233,6 +247,7 @@ def main():
             rejected += 1
             print(f'Grasp rejected ({problem}); waiting for the next one...', flush=True)
             time.sleep(1.)
+        heard.destroy_node()
         for i, name in enumerate(('pre-grasp', 'descent', 'lift')):
             print(f'{name:>10}: {plan.duration(i):5.1f} s', flush=True)
         print('Then: place planned from the measured grasp right after the jaw closes. NOT collision checked.', flush=True)
