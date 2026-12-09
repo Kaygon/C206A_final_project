@@ -53,32 +53,32 @@ place_fixture:
   parent: world
   child: place_fixture
   translation:
-  - 0.683672
-  - 1.017818
+  - 0.431714
+  - 0.676988
   - 0.185674
   rotation_xyzw:
-  - -0.01155327
-  - 0.01680862
-  - 0.99610683
-  - -0.08576231
-  date: '2026-12-09T00:30:41'
+  - -0.00769399
+  - 0.01890619
+  - 0.99197528
+  - 0.12477341
+  date: '2026-12-09T03:56:35'
   method: fixture_match
-  score_mm: 0.746
+  score_mm: 3.072
   z_source: touch
-  source: /home/foundry/robot_starter_bimanual/calibration/captures/engine_1209_002429
+  source: /home/foundry/robot_starter_bimanual/calibration/captures/engine_1209_035530
   holes_world_mm:
-  - - 717.62
-    - 1054.97
-    - 185.38
-  - - 658.38
-    - 1045.66
+  - - 477.91
+    - 696.98
+    - 185.37
+  - - 420.04
+    - 712.74
     - 184.14
-  - - 668.94
-    - 985.3
+  - - 404.95
+    - 653.36
     - 186.32
-  - - 727.57
-    - 994.52
-    - 187.55
+  - - 462.22
+    - 637.75
+    - 187.54
 place_fixture_touchoff:
   parent: world
   child: place_fixture_touchoff

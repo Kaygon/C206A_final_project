@@ -1,0 +1,12 @@
+setUpClass (planning_rrt.tests.test_known_answers.CellTest) ... skipped 'found no free start and goal; run plan_cli --diagnose to see why'
+test_box_distance (planning_rrt.tests.test_known_answers.GeometryTest.test_box_distance) ... ok
+test_blocked_path_gives_none (planning_rrt.tests.test_known_answers.RrtTest.test_blocked_path_gives_none) ... ok
+test_edge_through_wall_is_refused (planning_rrt.tests.test_known_answers.RrtTest.test_edge_through_wall_is_refused) ... ok
+test_free_path_is_the_straight_line (planning_rrt.tests.test_known_answers.RrtTest.test_free_path_is_the_straight_line) ... ok
+test_path_through_the_hole (planning_rrt.tests.test_known_answers.RrtTest.test_path_through_the_hole) ... ok
+test_limits_and_endpoints (planning_rrt.tests.test_known_answers.TimingTest.test_limits_and_endpoints) ... ok
+
+----------------------------------------------------------------------
+Ran 6 tests in 3.105s
+
+OK (skipped=1)

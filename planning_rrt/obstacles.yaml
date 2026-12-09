@@ -1,0 +1,128 @@
+# Obstacles for planning_rrt. Lengths in metres, angles in degrees.
+#
+# Every entry:
+#   name      unique name, printed when something is too close
+#   type      box | sphere | points
+#   frame     a URDF link (world, arm_b_tcp, ...) or a frame stored in
+#             calibration/camera_calibration.yaml with parent world
+#             (place_fixture, overview_camera_camera_link)
+#   xyz       centre of the shape, in that frame
+#   rpy_deg   rotation of the shape, in that frame (roll, pitch, yaw)
+#   size      box: full lengths along the shape's x, y, z
+#   radius    sphere: radius. points: radius around every point
+#   file      points: .npy file with an N x 3 array, in that frame
+#   enabled   false = ignored unless named with --enable
+#   UNMEASURED: true = PLACEHOLDER. Nobody measured it. A plan made with
+#             it is a preview only. Measure it, fix the numbers, then
+#             delete the UNMEASURED line.
+#
+# A shape whose frame moves with arm B (arm_b_tool0, arm_b_tcp, ...) is
+# carried by the arm. Any other shape is fixed in the world; if its frame
+# is on arm A it is placed with arm A's pose at planning time.
+
+# Pairs that are never checked against each other. Use only for a pair
+# that --diagnose reports as too close while the real parts are clearly
+# apart. Each pair is two names (URDF link names or obstacle names).
+ignore_link_pairs: []
+
+obstacles:
+
+  # ---- Table -----------------------------------------------------------
+  # The URDF already has the cell base plate (top at world z = 0.0508).
+  # This slab is a guess 20 mm above it, over the whole cell.
+  - name: table_top
+    UNMEASURED: true
+    type: box
+    frame: world
+    xyz: [0.765, 0.856, 0.056]
+    rpy_deg: [0, 0, 0]
+    size: [1.530, 1.711, 0.030]      # top face at world z = 0.071
+
+  # ---- Engine / place fixture -------------------------------------------
+  # Origin of place_fixture = hole plane of the engine, z up. The box is
+  # a guess: 300 x 300 mm, from 150 mm below the hole plane to 10 mm above.
+  - name: engine_fixture
+    UNMEASURED: true
+    type: box
+    frame: place_fixture
+    xyz: [0.0, 0.0, -0.070]
+    rpy_deg: [0, 0, 0]
+    size: [0.300, 0.300, 0.160]
+
+  # ---- Fixed (overview) camera and its mount ----------------------------
+  # Body: padded box around the calibrated camera frame.
+  - name: overview_camera_body
+    UNMEASURED: true
+    type: box
+    frame: overview_camera_camera_link
+    xyz: [0.0, 0.0, 0.0]
+    rpy_deg: [0, 0, 0]
+    size: [0.100, 0.160, 0.100]
+  # Mount: guessed as a vertical post from the table up to the camera.
+  # The calibrated camera position is world (0.125, 1.555, 0.692).
+  - name: overview_camera_mount
+    UNMEASURED: true
+    type: box
+    frame: world
+    xyz: [0.125, 1.555, 0.400]
+    rpy_deg: [0, 0, 0]
+    size: [0.120, 0.120, 0.700]
+
+  # ---- Shelving ---------------------------------------------------------
+  # DISABLED: I do not know where the shelving is, so no position can be
+  # "on the safe side". Measure it, fill in xyz and size, set enabled true.
+  - name: shelving
+    UNMEASURED: true
+    enabled: false
+    type: box
+    frame: world
+    xyz: [0.0, 0.0, 0.0]
+    rpy_deg: [0, 0, 0]
+    size: [0.0, 0.0, 0.0]
+
+  # ---- Held part (enable with: --enable held_part) ----------------------
+  # Box around the part in the closed gripper. arm_b_tcp z points out of
+  # the gripper, so the part hangs mostly at +z.
+  - name: held_part
+    UNMEASURED: true
+    enabled: false
+    type: box
+    frame: arm_b_tcp
+    xyz: [0.0, 0.0, 0.030]
+    rpy_deg: [0, 0, 0]
+    size: [0.200, 0.200, 0.080]
+
+  # ---- Wrist cameras: wider body and bracket (not in the URDF) ----------
+  # The URDF camera box is 37 x 57 x 32 mm. A ZED X Mini is about 94 mm
+  # wide (from memory, not from a datasheet I could open). y is the
+  # direction between the two lenses.
+  - name: arm_b_camera_body
+    UNMEASURED: true
+    type: box
+    frame: arm_b_wrist_camera_camera_center
+    xyz: [0.0, 0.0, 0.0]
+    rpy_deg: [0, 0, 0]
+    size: [0.045, 0.100, 0.040]
+  # Bracket between the flange and the camera. In arm_b_tool0 the camera
+  # centre is near (0.004, -0.100, 0.031).
+  - name: arm_b_camera_bracket
+    UNMEASURED: true
+    type: box
+    frame: arm_b_tool0
+    xyz: [0.0, -0.055, 0.020]
+    rpy_deg: [0, 0, 0]
+    size: [0.060, 0.130, 0.070]
+  - name: arm_a_camera_body
+    UNMEASURED: true
+    type: box
+    frame: arm_a_wrist_camera_camera_center
+    xyz: [0.0, 0.0, 0.0]
+    rpy_deg: [0, 0, 0]
+    size: [0.045, 0.100, 0.040]
+  - name: arm_a_camera_bracket
+    UNMEASURED: true
+    type: box
+    frame: arm_a_tool0
+    xyz: [0.0, -0.055, 0.020]
+    rpy_deg: [0, 0, 0]
+    size: [0.060, 0.130, 0.070]

@@ -1,0 +1,21 @@
+table_z_mm: 3.6
+source: /home/foundry/robot_starter_bimanual/calibration/captures/overview_1209_035353
+cover:
+  center_xy_mm:
+  - 997.0
+  - 382.0
+  top_mm: 11.2
+  size_mm:
+  - 105.7
+  - 62.0
+  round_end_axis_xy:
+  - 0.6707
+  - 0.7417
+engine:
+  center_xy_mm:
+  - 857.3
+  - 1784.0
+  top_mm: 158.8
+  size_mm:
+  - 191.5
+  - 8.0
