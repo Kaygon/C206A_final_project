@@ -156,6 +156,7 @@ def main():
     p.add_argument('--urdf', default='urdf/cell_robotiq.urdf')
     p.add_argument('--config', default='config.yaml')
     p.add_argument('--capture-timeout', type=float, default=60.)
+    p.add_argument('--no-check', action='store_true', help='do not measure the placement afterwards (tasks.check_place)')
     p.add_argument('--no-look', action='store_true',
                    help='do not move the camera above the cover first (it is already there)')
     p.add_argument('--descent-velocity', type=float, default=.2,
@@ -327,6 +328,17 @@ def main():
         c.set_start(pc[2][0](0.), g); c.acquire()
         c.move(*pc[2])
         print('Pick and place complete.', flush=True)
+
+        # 5. measure how well it sat down: camera above the seat (own START), then tasks.check_place
+        if not a.no_check:
+            import subprocess
+            node.destroy_node(); node = None
+            look = [sys.executable, '-u', '-m', 'tasks.look_at_cover', '--target', 'engine', '--source', 'seat',
+                    '--height', '0.25', '--execute', '--velocity', str(min(a.velocity, .4))] + (['--yes'] if a.yes else [])
+            print('Measuring the placement: ' + ' '.join(look[2:]), flush=True)
+            if subprocess.run(look).returncode == 0:
+                time.sleep(2.)
+                subprocess.run([sys.executable, '-u', '-m', 'tasks.check_place'])
     except KeyboardInterrupt:
         print('Interrupted. No further stages commanded; inspect robot.', flush=True)
     finally:
