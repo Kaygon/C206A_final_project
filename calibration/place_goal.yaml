@@ -1,0 +1,27 @@
+fixture_frame: place_fixture
+arm: arm_b
+T_fixture_obj:
+  xyz_m:
+  - 1.5e-05
+  - 0.004721
+  - 0.160696
+  xyzw:
+  - 0.71335254
+  - -0.70073759
+  - 0.00562383
+  - 0.00795955
+T_tool0_obj_teach:
+  xyz_m:
+  - 0.0
+  - 0.0
+  - 0.0
+  xyzw:
+  - 0.0
+  - 0.0
+  - 0.0
+  - 1.0
+tcp_at_teach_in_fixture_mm:
+- -0.4
+- 2.0
+- 18.5
+date: '2026-12-08T23:22:59'
