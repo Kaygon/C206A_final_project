@@ -196,6 +196,7 @@ from geometry_msgs.msg import PoseArray
 from visualization_msgs.msg import Marker, MarkerArray
 from builtin_interfaces.msg import Duration
 from std_msgs.msg import Header
+from grasp_boundary import BoundaryExtractor
 from grasp_pipeline import GraspPipeline
 from grasp_visualizer import GraspVisualizer
 from grasp_mesh_visualizer import RobotiqMeshModel
@@ -231,7 +232,12 @@ class LiveGrasp(Sam3LiveCloud):
         # neighbouring object, or a cover cut off at the image edge, is rejected instead of grasped.
         self.declare_parameter('expected_size_mm', [0.0, 0.0])
         self.declare_parameter('size_tolerance_mm', 15.0)
-        self.pipeline = GraspPipeline()
+        # Outline used for the grasp: points within this distance of the top surface (along the cover normal).
+        # The old 3 mm band dropped the cover's curved/lower rim on one side, so the outline was lopsided and
+        # the jaw centre was off the real cover centre: one finger touched first and pushed the cover sideways.
+        # 10 mm keeps the whole rim (cover 14 mm thick) but not the table below it.
+        self.declare_parameter('outline_band_mm', 10.0)
+        self.pipeline = GraspPipeline(boundary=BoundaryExtractor(float(self.get_parameter('outline_band_mm').value)))
         self.mesh_model = RobotiqMeshModel(self.get_parameter('urdf').value)
         self.frame_id = 'arm_b_wrist_camera_left_camera_frame'
         self.capture_header = Header(frame_id=self.frame_id)
