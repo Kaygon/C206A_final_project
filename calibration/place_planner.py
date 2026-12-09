@@ -57,8 +57,11 @@ class AutoFlip:
     until the jaw opens again. Height and tool tilt still come from teach.
     """
 
-    def __init__(self, node, world, tool0, jaw_name):
+    def __init__(self, node, world, tool0, jaw_name, T_tool0_tcp=None):
         self.node, self.world, self.tool0, self.jaw_name = node, world, tool0, jaw_name
+        # The 2F-85 closes both fingers together, so the cover ends up centred between them along the
+        # jaw axis (TCP x), even if the camera saw it off-centre and it slid while closing. None = off.
+        self.T_tool0_tcp = T_tool0_tcp
         self.jaw, self.votes, self.hand, self.info = None, [], None, ""
         self.rejected = 0
 
@@ -123,7 +126,16 @@ class AutoFlip:
             T_now = self.node.lookup(self.world, self.tool0)  # the grasp pose (the arm holds still while closing)
             a_tool = in_hand(h[0], T_now[:3, :3])
             c_tool = T_now[:3, :3].T @ (np.array([h[1][0] / 1000, h[1][1] / 1000, T_now[2, 3]]) - T_now[:3, 3])
-            self.hand = {"a": a_tool, "c": c_tool, "info": f"{h[3]} views of the cover before the grasp ({h[2]:.0%} agree)"}
+            info = f"{h[3]} views of the cover before the grasp ({h[2]:.0%} agree)"
+            if self.T_tool0_tcp is not None:
+                x = self.T_tool0_tcp[:3, 0] / np.linalg.norm(self.T_tool0_tcp[:3, 0])
+                slide = float((c_tool - self.T_tool0_tcp[:3, 3]) @ x)
+                c_tool = c_tool - slide * x
+                info += f"; jaws centred it: seen {slide * 1000:+.1f} mm along the jaw axis"
+                print(f"  grasp: the cover was {slide * 1000:+.1f} mm off the jaw centre (TCP x) when the jaw closed; "
+                      f"the place assumes the jaws centred it. If this repeats, set the grasp transformer's "
+                      f"lateral_correction_mm to about {slide * 1000:+.0f}", flush=True)
+            self.hand = {"a": a_tool, "c": c_tool, "info": info}
             with open(IN_HAND_PATH, "w") as f:
                 yaml.safe_dump({"a_tool": [round(float(v), 6) for v in a_tool],
                                 "c_tool_m": [round(float(v), 6) for v in c_tool], "time": time.time(),
@@ -284,7 +296,8 @@ def run(node, args, world, tool0):
     node.create_subscription(PoseStamped, args.tool0_obj_topic, on_tool0_obj, 10)
     joints = {}
     checker = make_checker(args) if args.check else None
-    auto = AutoFlip(node, world, tool0, JAW.format(arm=args.arm)) if args.flip == "auto" else None
+    auto = (AutoFlip(node, world, tool0, JAW.format(arm=args.arm), None if args.no_self_centre else T_tool0_tcp)
+            if args.flip == "auto" else None)
 
     def on_joints(m):
         joints.update(dict(zip(m.name, m.position)))
@@ -430,6 +443,8 @@ def main():
     parser.add_argument("--flip", nargs="?", const="on", default="auto", choices=["auto", "on", "off"],
                         help="default auto: decide from the cover direction seen before the pick. "
                              "--flip = always turn the place 180 deg about the tool axis")
+    parser.add_argument("--no-self-centre", action="store_true",
+                        help="use where the camera saw the cover along the jaw axis, not the jaw centre")
     parser.add_argument("--no-flip", dest="flip", action="store_const", const="off", help="never turn")
     parser.add_argument("--cloud-topic", default="/grasp/object_cloud", help="SAM3 cover points (auto flip)")
     parser.add_argument("--check", action="store_true", help="solve IK + plan with motion_planning (read only)")
