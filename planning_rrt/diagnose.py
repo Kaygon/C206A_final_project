@@ -52,9 +52,11 @@ def closest_sphere(scene, C, k, kind, j):
     return float(d[i]), i
 
 
-def pair_rows(scene, frames, log):
-    """In: Scene, link transforms, print function. Prints one block per
-    pair that the spheres call too close or that is in MESH_PAIRS."""
+def pair_rows(scene, frames, q, log):
+    """In: Scene, link transforms, six joints, print function. Prints
+    one block per pair that the spheres call too close or that is in
+    MESH_PAIRS. 'planner uses' includes the mesh cache, so for a cached
+    pair it can be lower than 'mesh' by up to the cache loss."""
     C, _ = scene.spheres(frames)
     log('Distances in mm. spheres: sphere model, whole link. mesh: '
         'surface points against the collision shape. visual: against '
@@ -68,7 +70,7 @@ def pair_rows(scene, frames, log):
             continue
         used = d
         if kind == 'set':
-            used = scene._set_distance(k, j, C, frames)
+            used = scene._set_distance(k, j, C, frames, q)
         surf = scene.mesh_distance(m[0], other, frames)
         vis = scene.mesh_distance(m[0], other, frames, visual=True)
         over = None if surf is None else surf - d
@@ -156,7 +158,16 @@ def report(scene, q, log=print):
         f'fixed boxes: {len(scene.boxes)}, fixed sphere sets: '
         f'{len(scene.sets)}, point clouds: {len(scene.clouds)}')
     log('--- pairs ---')
-    pair_rows(scene, frames, log)
+    pair_rows(scene, frames, q, log)
+    log('--- mesh cache ---')
+    for name in sorted({a for a, _ in scene.mesh_pairs}):
+        for level, step in enumerate(scene.cache_steps):
+            loss = scene.cache_loss(name, level)
+            if loss is not None:
+                log(f'{name}, level {level}: one value per {step} rad cell '
+                    f'of its joints; never above the direct value, at '
+                    f'most {loss * 1000:.1f} mm below it')
+    scene.save_cache()
     log('--- allowed parts ---')
     for rule in scene.allowed:
         d = swept_cylinder(scene, rule, q)

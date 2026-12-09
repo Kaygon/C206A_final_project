@@ -6,6 +6,7 @@ Fixed things are exact boxes, sphere sets (arm A, mount) or point clouds.
 A few named pairs are measured on the mesh surface instead (MESH_PAIRS).
 No ROS, no robot commands. Metres and radians.
 """
+import json
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 import xml.etree.ElementTree as ET
@@ -19,7 +20,7 @@ from motion_planning.collision_checker import corners, origin
 from motion_planning.sphere_model import SphereCover
 from motion_planning.sphere_collision_checker import SphereCollisionChecker
 
-from . import mesh
+from . import cache, mesh
 
 REPO = Path(__file__).resolve().parents[1]
 URDF = REPO / 'urdf' / 'cell_robotiq.urdf'
@@ -169,13 +170,22 @@ class Scene:
         that is not arm B itself (m); self_margin: required distance
         between two parts of arm B (m); mesh_pairs, allowed,
         visual_links: see MESH_PAIRS, ALLOWED, VISUAL_LINKS;
-        spacing: distance between mesh surface points (m).
+        spacing: distance between mesh surface points (m);
+        cache_steps: cell sizes (rad), coarse first. Mesh distances of
+        MESH_PAIRS are computed once per cell of the joints that move
+        the link (see cell_value). () switches the cache off;
+        field_step: grid step (m) of the distance field that speeds up
+        the exact mesh search without changing its result. 0 = off;
+        cache_dir: folder for the cache files, None = memory only.
+    stats counts mesh-path uses, and hits and misses per cache level.
     """
 
     def __init__(self, state, obstacles=(), jaws=None, margin=.02,
                  self_margin=0., ignore_pairs=(), urdf=URDF, calib=CALIB,
                  near=.05, mesh_pairs=MESH_PAIRS, allowed=ALLOWED,
-                 visual_links=VISUAL_LINKS, spacing=.003):
+                 visual_links=VISUAL_LINKS, spacing=.003,
+                 cache_steps=(.02, .002), field_step=.005,
+                 cache_dir=cache.CACHE):
         missing = [n for n in required_joints(urdf) if n not in state]
         if missing:
             raise ValueError(f'state has no value for {missing}')
@@ -196,6 +206,16 @@ class Scene:
         # name -> (link or None, transform, shape): where the surface is.
         self.shape, self.visual = {}, {}
         self._trees, self._pts = {}, {}
+        self.cache_steps = tuple(float(s) for s in cache_steps)
+        self.field_step = float(field_step)
+        self.cache_dir = None if cache_dir is None else Path(cache_dir)
+        self.urdf = Path(urdf)
+        self._memo, self._lever, self._members = {}, {}, {}
+        self._fields, self._keys, self._dirty = {}, {}, set()
+        levels = len(self.cache_steps)
+        self.stats = dict(mesh=0, direct=0, hits=[0] * levels,
+                          misses=[0] * levels, fields_built=0,
+                          fields_loaded=0)
         frozen = self.ck.transforms(self.state)
         self._add_urdf(frozen)
         self._add_obstacles(obstacles, frozen, calibration_frames(calib))
@@ -302,6 +322,8 @@ class Scene:
         self.radii = np.concatenate([m[3].radii for m in mov])
         self.owner = np.repeat(np.arange(len(mov)), counts)
         self.links = {x[0]: x[1] for x in mov + self.boxes + self.sets}
+        self.mov_at = {m[0]: k for k, m in enumerate(mov)}
+        self.set_at = {s[0]: k for k, s in enumerate(self.sets)}
         self.box_idx = []
         for box in self.boxes:
             keep = [np.arange(self.off[k], self.off[k + 1])
@@ -351,23 +373,202 @@ class Scene:
             self._pts[key] = P
         return self._pts[key]
 
-    def _tree(self, b, visual, frames):
-        """In: item name, True for its visual mesh, link transforms.
+    def _levers(self, name):
+        """In: moving item name. Walks up the URDF tree from its link.
+        Out: (list of (arm joint number, lever), anchor link) or None.
+        lever (m): no surface point of the item is farther than this from
+        that joint's axis, in any pose. anchor: the link of the first arm
+        joint; its origin never moves. None if the item has no surface or
+        a joint outside the six arm joints moves it too."""
+        if name in self._lever:
+            return self._lever[name]
+        link, T, shape = self.shape[name]
+        P = mesh.surface(shape, self.spacing)
+        up = {c: (p, j, Tj) for p, c, j, Tj, _ in self.ck.ordered}
+        out, anchor = [], None
+        ok = P is not None and link is not None
+        dist = float(np.linalg.norm(move(T, P), axis=1).max()) if ok else 0.
+        while ok and link in up:
+            p, j, Tj = up[link]
+            if j.get('type') != 'fixed':
+                ok = j.get('name') in ARM_JOINTS
+                if ok:
+                    out.append((ARM_JOINTS.index(j.get('name')), dist))
+                    anchor = link
+            dist += float(np.linalg.norm(Tj[:3, 3]))
+            link = p
+        self._lever[name] = (out, anchor) if ok and out else None
+        return self._lever[name]
+
+    def cell_move(self, name, level):
+        """In: moving item name, cache level. Out: the most any surface
+        point of the item can move when its joints go from a cell centre
+        to anywhere in that cell (m). None if the item is not cached."""
+        lev = self._levers(name) if name in self.shape else None
+        if lev is None or level >= len(self.cache_steps):
+            return None
+        return sum(x for _, x in lev[0]) * self.cache_steps[level] / 2
+
+    def cache_loss(self, name, level):
+        """In: moving item name, cache level. Out: the most a cached mesh
+        distance can be below the directly measured one (m): the value
+        is taken at the cell centre (off by up to cell_move) and then
+        lowered by cell_move. None if the item is not cached."""
+        move_ = self.cell_move(name, level)
+        return None if move_ is None else 2 * move_
+
+    def _field(self, b, visual, a, frames):
+        """In: fixed item, visual flag, moving item (or None), link
+        transforms. Out: mesh.Field of the fixed item's surface points,
+        read from disk when its key matches, else built and saved.
+        None for a moving item or when field_step is 0."""
+        link = (self.visual if visual else self.shape)[b][0]
+        if link is not None or not self.field_step:
+            return None
+        tree, lo, hi = self._tree(b, visual, frames, a)
+        if id(tree) not in self._fields:
+            cap = self.near + 2 * self.spacing + 2 * self.field_step + .001
+            key = cache.digest(tree.data.tobytes(),
+                               repr((1, self.field_step, cap)))
+            data = cache.load(self.cache_dir, 'field', key)
+            if data is None:
+                grid = mesh.Field.build(tree, lo - cap, hi + cap,
+                                        self.field_step, cap)
+                cache.save(self.cache_dir, 'field', key, lo=grid.lo,
+                           step=grid.step, cap=grid.cap, D=grid.D)
+                self.stats['fields_built'] += 1
+            else:
+                grid = mesh.Field(data['lo'], float(data['step']),
+                                  data['D'], float(data['cap']))
+                self.stats['fields_loaded'] += 1
+            self._fields[id(tree)] = grid
+        return self._fields[id(tree)]
+
+    def _memo_for(self, a, b, visual):
+        """In: moving item, fixed item, visual flag. Out: one dict per
+        cache level, joint cell -> cached mesh distance. Read from disk
+        the first time, only from the file with exactly this key: URDF
+        file, both shape files, both sets of surface points, and every
+        parameter the values depend on."""
+        name = (a, b, visual)
+        if name in self._memo:
+            return self._memo[name]
+        tree = self._tree(b, visual, self.ck.transforms(self.state), a)[0]
+        files = [self.urdf.read_bytes()]
+        for table, item in ((self.shape, a),
+                            (self.visual if visual else self.shape, b)):
+            kind, data = table[item][2]
+            files.append(Path(data[0]).read_bytes() if kind == 'mesh'
+                         else repr((kind, data)))
+        params = dict(version=1, near=self.near, spacing=self.spacing,
+                      steps=self.cache_steps, levers=self._levers(a)[0],
+                      pair=[a, b, bool(visual)])
+        key = cache.digest(*files, self._local(a, b, 'checked').tobytes(),
+                           tree.data.tobytes(), json.dumps(params))
+        data = cache.load(self.cache_dir, 'memo', key) or {}
+        levels = []
+        for i in range(len(self.cache_steps)):
+            cells = data.get(f'cells{i}', ())
+            values = data.get(f'values{i}', ())
+            levels.append({tuple(int(x) for x in c): float(v)
+                           for c, v in zip(cells, values)})
+        self._keys[name], self._memo[name] = key, levels
+        return levels
+
+    def save_cache(self):
+        """Writes every mesh cache that got new values to cache_dir."""
+        for name in sorted(self._dirty, key=str):
+            arrays, joints = {}, len(self._levers(name[0])[0])
+            for i, level in enumerate(self._memo[name]):
+                cells = np.array(list(level), dtype=np.int64)
+                arrays[f'cells{i}'] = cells.reshape(len(level), joints)
+                arrays[f'values{i}'] = np.array(list(level.values()), float)
+            cache.save(self.cache_dir, 'memo', self._keys[name], **arrays)
+        self._dirty.clear()
+
+    def cell_value(self, a, b, q, level, visual=False):
+        """In: moving item, fixed item, six joints (rad), cache level.
+        Out: the cached mesh distance (m): the direct value at the centre
+        of the joint cell that holds q, minus cell_move. It is never
+        above the direct value at q, and at most cache_loss below it.
+        Computed once per cell. None if the item is not cached."""
+        lev = self._levers(a) if a in self.shape else None
+        if lev is None or level >= len(self.cache_steps):
+            return None
+        memo = self._memo_for(a, b, visual)[level]
+        step = self.cache_steps[level]
+        joints = [i for i, _ in lev[0]]
+        cell = np.round(np.asarray(q, float)[joints] / step)
+        key = tuple(int(c) for c in cell)
+        if key in memo:
+            self.stats['hits'][level] += 1
+            return memo[key]
+        self.stats['misses'][level] += 1
+        centre = np.array(q, float)
+        centre[joints] = cell * step
+        frames = self.frames(centre, self.jaws[0])
+        exact = self.mesh_distance(a, b, frames, visual)
+        memo[key] = (np.inf if exact is None
+                     else exact - self.cell_move(a, level))
+        self._dirty.add((a, b, visual))
+        return memo[key]
+
+    def _tree(self, b, visual, frames, a=None):
+        """In: item name, True for its visual mesh, link transforms,
+        optionally the moving item a that will be measured against it.
         Out: (search tree of its world surface points, lowest corner,
-        highest corner). Kept in memory for fixed items."""
-        key = (b, visual)
+        highest corner). Kept in memory for fixed items. With a, points
+        that a can never come near are left out."""
+        link, T, shape = (self.visual if visual else self.shape)[b]
+        lev = None
+        if a is not None and link is None:
+            lev = self._levers(a)
+        key = (b, visual, a if lev is not None else None)
         if key in self._trees:
             return self._trees[key]
-        link, T, shape = (self.visual if visual else self.shape)[b]
         Y = move(T, mesh.surface(shape, self.spacing))
         if link is not None:
             Y = move(frames[link], Y)
+        if lev is not None:
+            centre = frames[lev[1]][:3, 3]
+            far = lev[0][-1][1] + self.near + 2 * self.spacing + .002
+            inside = np.linalg.norm(Y - centre, axis=1) <= far
+            if inside.any():
+                Y = Y[inside]
         out = (cKDTree(Y), Y.min(axis=0), Y.max(axis=0))
         if link is None:
             self._trees[key] = out
         return out
 
-    def mesh_distance(self, a, b, frames, visual=False, part='checked'):
+    def _candidates(self, a, b, part, frames, reach):
+        """In: moving item a, fixed item b, part of a, link transforms,
+        reach (m). Every surface point lies inside a sphere of its own
+        cover, so a point of a can be within reach of b only if one of
+        its spheres is within reach of a sphere of b.
+        Out: numbers of those points of _local(a, b, part); None = all."""
+        k, s = self.mov_at.get(a), self.set_at.get(b)
+        if k is None or s is None or self.sets[s][1] is None:
+            return None
+        m = self.mov[k]
+        key = (a, b, part)
+        if key not in self._members:
+            tree = cKDTree(self._local(a, b, part))
+            lists = tree.query_ball_point(move(m[2], m[3].centers),
+                                          m[3].radii + 1e-6)
+            lists = [np.asarray(x, dtype=int) for x in lists]
+            seen = np.zeros(tree.n, bool)
+            for x in lists:
+                seen[x] = True
+            self._members[key] = (lists, np.flatnonzero(~seen))
+        lists, loose = self._members[key]
+        A = m[3].transformed(frames[m[1]] @ m[2])[0]
+        D, rs = self.sets[s][2:4]
+        gap = np.linalg.norm(A[:, None] - D[None], axis=2) - rs[None]
+        active = np.flatnonzero(gap.min(axis=1) - m[3].radii <= reach)
+        return np.unique(np.concatenate([lists[i] for i in active] + [loose]))
+
+    def mesh_distance(self, a, b, frames, visual=False, part='checked',
+                      field=True):
         """In: moving item name a, other item name b, link transforms.
         Measures from points on the surface of a to b (exact box or
         sphere, or points on its mesh). visual=True uses the visual mesh
@@ -376,14 +577,19 @@ class Scene:
         Out: distance (m), on the safe side: the true distance lies
         between this value and this value + 2 * spacing. Values above
         about 50 mm are cut off. None if a shape has no surface, or if
-        that part of a is empty."""
+        that part of a is empty. field=False searches every point
+        directly; the result is the same, only slower."""
         other = (self.visual if visual else self.shape).get(b)
         P = self._local(a, b, part) if a in self.shape else None
         if P is None or other is None or not len(P):
             return None
         link_a = self.shape[a][0]
-        X = P if link_a is None else move(frames[link_a], P)
         link, T, (kind, data) = other
+        reach = self.near + 2 * self.spacing + .001
+        if kind == 'mesh' and not visual:
+            pick = self._candidates(a, b, part, frames, reach)
+            P = P if pick is None else P[pick]
+        X = P if link_a is None else move(frames[link_a], P)
         W = T if link is None else frames[link] @ T
         if kind == 'box':
             d = box_distance(X, np.linalg.inv(W), np.asarray(data)).min()
@@ -393,19 +599,39 @@ class Scene:
             return float(d) - self.spacing
         if kind != 'mesh':
             return None
-        tree, lo, hi = self._tree(b, visual, frames)
-        reach = self.near + 2 * self.spacing + .001
+        tree, lo, hi = self._tree(b, visual, frames, a)
         X = X[np.all((X > lo - reach) & (X < hi + reach), axis=1)]
-        d = reach
-        if len(X):
-            d = min(d, tree.query(X, distance_upper_bound=reach)[0].min())
+        grid = None
+        if field and len(X):
+            grid = self._field(b, visual, a, frames)
+        d = mesh.closest(tree, X, reach, grid)
         return float(d) - 2 * self.spacing
 
-    def _set_distance(self, k, s, C, frames):
+    def _mesh_value(self, k, s, visual, frames, q):
+        """In: moving item number, fixed set number, visual flag, link
+        transforms, six joints or None. Out: mesh distance for the pair.
+        With q and a cacheable item: the coarse cell value if it is
+        above the margin, otherwise the next finer one. Every level is
+        never above the directly measured value (see cell_value)."""
+        a, b = self.mov[k][0], self.sets[s][0]
+        self.stats['mesh'] += 1
+        value = None
+        for level in range(len(self.cache_steps) if q is not None else 0):
+            value = self.cell_value(a, b, q, level, visual)
+            if value is None or value > self.margin:
+                break
+        if value is None:
+            self.stats['direct'] += 1
+            value = self.mesh_distance(a, b, frames, visual)
+            value = np.inf if value is None else value
+        return value
+
+    def _set_distance(self, k, s, C, frames, q=None):
         """In: moving item number, fixed set number, all moving sphere
-        centres, link transforms. Out: the distance used for this pair:
-        spheres, or the mesh surfaces when the pair is in MESH_PAIRS and
-        the spheres are closer than the margin."""
+        centres, link transforms, six joints (None = no cache).
+        Out: the distance used for this pair: spheres, or the mesh
+        surfaces when the pair is in MESH_PAIRS and the spheres are
+        closer than the margin."""
         name, link = self.sets[s][0], self.sets[s][1]
         cover, keep = self.mov[k][3], self.keep[(k, s)]
         if not keep.any():
@@ -414,13 +640,13 @@ class Scene:
         d = pair_distance(mine, cover.radii[keep], *self.sets[s][2:4])
         if d <= self.margin and (self.mov[k][1], link) in self.mesh_pairs:
             visual = link in self.visual_links and name in self.visual
-            exact = self.mesh_distance(self.mov[k][0], name, frames, visual)
-            d = np.inf if exact is None else exact
+            d = self._mesh_value(k, s, visual, frames, q)
         return d
 
-    def _scan(self, frames, note):
-        """In: link transforms, callback note(distance, needed, a, b).
-        Measures every checked pair. Out: True if note asked to stop."""
+    def _scan(self, frames, note, q=None):
+        """In: link transforms, callback note(distance, needed, a, b),
+        six joints for the mesh cache. Measures every checked pair.
+        Out: True if note asked to stop."""
         mov, r = self.mov, self.radii
         C, coarse = self.spheres(frames)
         for (name, _, Ti, half), idx in zip(self.boxes, self.box_idx):
@@ -439,7 +665,7 @@ class Scene:
             name, _, _, _, c, R = self.sets[s]
             d = np.linalg.norm(coarse[k] - c) - mov[k][3].coarse_radius - R
             if d <= self.near:
-                d = self._set_distance(k, s, C, frames)
+                d = self._set_distance(k, s, C, frames, q)
             if note(d, self.margin, mov[k][0], name):
                 return True
         for a, b in self.mov_pairs:
@@ -471,7 +697,7 @@ class Scene:
             return stop is not None and s <= stop
 
         for jaw in self.jaws:
-            if self._scan(self.frames(q, jaw), note):
+            if self._scan(self.frames(q, jaw), note, q):
                 break
         return tuple(best)
 

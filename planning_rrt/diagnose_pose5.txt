@@ -1,0 +1,30 @@
+NO ROBOT: arm A is at a made-up pose and both jaws are open. Arm B against arm A means nothing here. Give --state-json for the real cell state.
+start joints (deg): [-40.9, -33.6, -88.9, -28.9, 68.4, -161.5], jaw 1.00
+obstacles: table_top, engine_fixture, overview_camera_body, overview_camera_mount, arm_b_camera_body, arm_b_camera_bracket, arm_a_camera_body, arm_a_camera_bracket
+moving items: 12, spheres: 1067, fixed boxes: 22, fixed sphere sets: 12, point clouds: 0
+--- pairs ---
+Distances in mm. spheres: sphere model, whole link. mesh: surface points against the collision shape. visual: against the visual mesh. overshoot = mesh - spheres.
+arm_b_forearm_link / cell_padding[8]
+  spheres 7 | mesh 14 | visual - | overshoot 8 | planner uses 7, needs more than 20: TOO CLOSE
+  closest sphere: radius 40, centre x 48 y 22 z 570 in arm_b_forearm_link, 570 from its x axis
+arm_b_upper_arm_link / mount_base_link
+  spheres -13 | mesh 51 | visual 51 | overshoot 64 | planner uses 51, needs more than 20: ok
+  closest sphere: radius 65, centre x 41 y -29 z -39 in arm_b_upper_arm_link, 49 from its x axis
+arm_b_upper_arm_link / arm_b_base_link
+  spheres -10 | mesh 51 | visual 51 | overshoot 61 | planner uses 51, needs more than 20: ok
+  closest sphere: radius 61, centre x 59 y -38 z -33 in arm_b_upper_arm_link, 50 from its x axis
+  allowed part (within 110 of the x axis of arm_b_upper_arm_link): mesh 22, not checked; the mesh column above is the rest of the link
+--- allowed parts ---
+arm_b_upper_arm_link within 110 mm of its x axis, against arm_b_base_link: the enclosing cylinder clears it by 9 mm over a full turn of joint 0 (valid)
+--- model facts ---
+arm_b_upper_arm_link collision mesh upper_arm_link.STL: size x y z = [176.0, 153.0, 728.0] mm, URDF scale (1.0, 1.0, 1.0)
+arm_b_base_link collision mesh base_link.STL: size x y z = [200.0, 200.0, 87.0] mm, URDF scale (1.0, 1.0, 1.0)
+arm_b_base_link visual mesh base_link.STL: size x y z = [200.0, 200.0, 87.0] mm, URDF scale (1.0, 1.0, 1.0)
+mount_base_link collision mesh mount_frame_2x45_hull.stl: size x y z = [405.0, 815.0, 319.0] mm, URDF scale (1.0, 1.0, 1.0)
+mount_base_link visual mesh mount_frame_2x45.stl: size x y z = [405.0, 815.0, 319.0] mm, URDF scale (1.0, 1.0, 1.0)
+arm_b_base_link mesh along the base axis: from 0 to 87 mm (0 = base origin = mount_end_b_link)
+arm B base origin to the nearest surface of the mount collision mesh: 2 mm (+- 3)
+arm B base origin to the nearest surface of the mount visual mesh: 16 mm (+- 3)
+--- verdict (what the planner decides) ---
+closest pair: arm_b_forearm_link / cell_padding[8], 7 mm (slack -13 mm)
+TOO CLOSE: arm_b_forearm_link / cell_padding[8]: 7 mm

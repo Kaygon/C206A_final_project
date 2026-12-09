@@ -233,6 +233,148 @@ class CellTest(unittest.TestCase):
         self.assertLess(bad['env'][0], .01)
         self.assertEqual(away['verdict'], 'FAIL')
 
+    def test_fast_check_equals_first_method(self):
+        """Corner hulls and several balls must give the same verdict and
+        the same smallest distances (within 1 mm) as the first method.
+        Values above 50 mm are only bounds in both, so they are cut."""
+        p = self.plan([], goal_joints=self.goal)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'plan.npz'
+            self.planner.save_plan(p, path)
+            new, old = (self.check.check(path, current=p.state,
+                                         obstacles=[], step=.01, log=quiet,
+                                         fast=fast) for fast in (True, False))
+        self.assertEqual(new['verdict'], old['verdict'])
+        for key in ('env', 'own'):
+            a, b = min(new[key][0], .05), min(old[key][0], .05)
+            self.assertLessEqual(a, b + 1e-9, key)      # never looser
+            self.assertLessEqual(b - a, .001, key)
+
+    def cache_scene(self, folder=None, **options):
+        """Out: Scene of the class state with its cache in `folder`."""
+        return self.scene.Scene(self.state, [], cache_dir=folder, **options)
+
+    def mount_configurations(self, count=50):
+        """Out: `count` joint sets: half spread over the joint limits,
+        half around a pose with the upper arm cap next to the mount."""
+        rng = np.random.default_rng(5)
+        lo, hi = self.model.lower, self.model.upper
+        wide = rng.uniform(lo, hi, (count // 2, 6))
+        near = np.radians([-40.9, -33.6, -88.9, -28.9, 68.4, -161.5])
+        close = near + rng.uniform(-.3, .3, (count - count // 2, 6))
+        return np.vstack([wide, np.clip(close, lo, hi)])
+
+    def near_configurations(self, sc, fixed, per_side=15, grid_step=.1):
+        """In: Scene, fixed link of a mesh pair. Scans joints 0 and 1 over
+        their limits (only they move the upper arm), keeps the grid poses
+        whose mesh distance is below CUT, then draws configurations
+        around those poses with a fixed seed: up to per_side below the
+        margin and per_side above it, topped up from either side.
+        Out: (configurations, how many of them are below the margin,
+        number of grid poses below CUT, smallest grid distance)."""
+        upper = self.scene.UPPER
+        lo, hi = self.model.lower, self.model.upper
+        rng = np.random.default_rng(7)
+
+        def distance(q):
+            return sc.mesh_distance(upper, fixed, sc.frames(q, 1.))
+
+        grid, smallest = [], np.inf
+        for j0 in np.arange(lo[0], hi[0], grid_step):
+            for j1 in np.arange(lo[1], hi[1], grid_step):
+                q = (lo + hi) / 2
+                q[:2] = j0, j1
+                d = distance(q)
+                smallest = min(smallest, d)
+                if d < self.CUT:
+                    grid.append((j0, j1))
+        below, above = [], []
+        for _ in range(400 if grid else 0):
+            if len(below) >= 2 * per_side and len(above) >= 2 * per_side:
+                break
+            q = rng.uniform(lo, hi)
+            centre = np.array(grid[rng.integers(len(grid))])
+            q[:2] = np.clip(centre + rng.uniform(-.05, .05, 2),
+                            lo[:2], hi[:2])
+            d = distance(q)
+            if d < self.CUT:
+                (below if d <= sc.margin else above).append(q)
+        take = below[:per_side] + above[:per_side]
+        spare = below[per_side:] + above[per_side:]
+        take += spare[:max(0, 2 * per_side - len(take))]
+        count = sum(distance(q) <= sc.margin for q in take)
+        return take, count, len(grid), smallest
+
+    # Mesh distances are cut off near 51 mm. Below CUT a value is a real
+    # measurement, so only such configurations can show a cache error.
+    CUT = .045
+
+    def test_cached_mesh_distance_is_safe(self):
+        """Both cache levels, both mesh pairs, on configurations where the
+        upper arm really is near the fixed part, on both sides of the
+        margin: cached <= direct, and direct - cached is at most the
+        stated loss. The field search must equal the plain search."""
+        sc = self.cache_scene()
+        upper, levels = self.scene.UPPER, range(len(sc.cache_steps))
+        for _, fixed in sorted(sc.mesh_pairs):
+            with self.subTest(pair=fixed):
+                configs, below, poses, smallest = self.near_configurations(
+                    sc, fixed)
+                if not poses:
+                    text = (f'{upper} / {fixed}: no pose on the joint 0 / '
+                            f'joint 1 grid is closer than '
+                            f'{self.CUT * 1000:.0f} mm (smallest '
+                            f'{smallest * 1000:.0f} mm). The cache cannot '
+                            f'change a verdict for this pair; nothing to '
+                            f'compare.')
+                    print('\n' + text)
+                    self.skipTest(text)
+                self.assertGreaterEqual(
+                    len(configs), 20, f'{fixed}: too few close '
+                    f'configurations ({poses} grid poses below the cut-off)')
+                worst = [0. for _ in levels]
+                for q in configs:
+                    frames = sc.frames(q, 1.)
+                    direct = sc.mesh_distance(upper, fixed, frames,
+                                              field=False)
+                    quick = sc.mesh_distance(upper, fixed, frames)
+                    self.assertAlmostEqual(quick, direct, places=9)
+                    self.assertLess(direct, self.CUT)
+                    for level in levels:
+                        cached = sc.cell_value(upper, fixed, q, level)
+                        loss = sc.cache_loss(upper, level)
+                        self.assertLessEqual(cached, direct + 1e-9,
+                                             (fixed, level))
+                        self.assertLessEqual(direct - cached, loss + 1e-6,
+                                             (fixed, level))
+                        worst[level] = max(worst[level], direct - cached)
+                print(f'\n{upper} / {fixed}: {len(configs)} informative '
+                      f'configurations per level ({below} at or below the '
+                      f'{sc.margin * 1000:.0f} mm margin, '
+                      f'{len(configs) - below} above), smallest grid '
+                      f'distance {smallest * 1000:.0f} mm')
+                for level in levels:
+                    print(f'  level {level} (cell {sc.cache_steps[level]} '
+                          f'rad): largest direct - cached '
+                          f'{worst[level] * 1000:.2f} mm, stated loss '
+                          f'{sc.cache_loss(upper, level) * 1000:.2f} mm')
+
+    def test_cache_file_is_keyed(self):
+        """A saved cache is reused by an equal scene and not by a scene
+        with another parameter."""
+        upper, fixed = self.scene.UPPER, 'mount_base_link'
+        q = self.mount_configurations(4)[-1]
+        with tempfile.TemporaryDirectory() as folder:
+            first = self.cache_scene(folder)
+            value = first.cell_value(upper, fixed, q, 1)
+            first.save_cache()
+            same = self.cache_scene(folder)
+            self.assertEqual(same.cell_value(upper, fixed, q, 1), value)
+            self.assertEqual(same.stats['hits'][1], 1)
+            other = self.cache_scene(folder, cache_steps=(.02, .001))
+            other.cell_value(upper, fixed, q, 1)
+            self.assertEqual(other.stats['hits'][1], 0)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -125,6 +125,26 @@ def surface_points(tri, spacing):
     return P[np.sort(first)]
 
 
+def split(points, count):
+    """In: N x 3 points, number of slices. Cuts the points into slices
+    along their longest direction. Out: list of (points of the slice,
+    centre, radius of a ball that holds them all)."""
+    slab = np.zeros(len(points), int)
+    if count > 1 and len(points) > count:
+        centred = points - points.mean(axis=0)
+        axis = np.linalg.eigh(centred.T @ centred)[1][:, -1]
+        x = centred @ axis
+        edges = np.linspace(x.min(), x.max(), count + 1)
+        slab = np.clip(np.searchsorted(edges, x, side='right') - 1,
+                       0, count - 1)
+    out = []
+    for g in np.unique(slab):
+        p = points[slab == g]
+        c = (p.min(axis=0) + p.max(axis=0)) / 2
+        out.append((p, c, float(np.linalg.norm(p - c, axis=1).max())))
+    return out
+
+
 def hull_planes(points):
     """In: N x 3 points. Out: K x 4 planes (n, d) of their convex hull;
     a point x is inside when n.x + d <= 0 for every plane."""
@@ -303,12 +323,17 @@ class Checker:
     In: Model, state (every joint), obstacle dicts, ignored pairs,
     calibration frames, point spacing (m), near (m): pairs proven farther
     apart than `near` are not measured exactly.
+    fast=True: hulls are built from the STL corners (not from the sampled
+    points) and every shape has BALLS bounding balls instead of one. No
+    point is skipped; every distance below `near` is still measured on
+    all its points. fast=False is the first method, kept for comparison.
     """
+    BALLS = 12
 
     def __init__(self, model, state, obstacles, ignore_pairs, calib,
-                 spacing=.006, near=.05):
+                 spacing=.006, near=.05, fast=True):
         self.model, self.state = model, dict(state)
-        self.spacing, self.near = spacing, near
+        self.spacing, self.near, self.fast = spacing, near, fast
         self.ignore = {frozenset(p) for p in ignore_pairs}
         self.mov, self.fixed, self.boxes, self.clouds = [], [], [], []
         self._sampled = {}
@@ -334,15 +359,39 @@ class Checker:
 
     def _solid(self, name, link, tri, T):
         """In: name, link, triangles, transform to apply. Out: item dict
-        with surface points, hull planes, bounding ball (c, R)."""
+        with surface points, hull planes, bounding ball (c, R) and the
+        points cut into parts, each with its own ball."""
         key = id(tri)
         if key not in self._sampled:
             self._sampled[key] = (tri, surface_points(tri, self.spacing))
         pts = to_world(T, self._sampled[key][1])
         c = (pts.min(axis=0) + pts.max(axis=0)) / 2
         R = float(np.linalg.norm(pts - c, axis=1).max())
-        return dict(name=name, link=link, pts=pts, planes=hull_planes(pts),
-                    c=c, R=R)
+        corners = to_world(T, tri.reshape(-1, 3))
+        planes = hull_planes(corners if self.fast else pts)
+        parts = split(pts, self.BALLS if self.fast else 1)
+        return dict(name=name, link=link, pts=pts, planes=planes, c=c, R=R,
+                    parts=parts)
+
+    def _least(self, value, parts, keep=None):
+        """In: value(X) -> one signed distance per point (it must never
+        change faster than the point moves), parts as made by split,
+        optional keep(X) -> which points to measure.
+        Out: the smallest value over the points. A part whose ball proves
+        all its points farther than `near` gives that proof value instead
+        of being measured point by point."""
+        best = np.inf
+        for pts, c, R in parts:
+            if len(parts) > 1:
+                low = value(c[None])[0] - R
+                if low > self.near:
+                    best = min(best, low)
+                    continue
+            if keep is not None:
+                pts = pts[keep(pts)]
+            if len(pts):
+                best = min(best, value(pts).min())
+        return best
 
     def _add_obstacle(self, o, frozen, calib):
         """In: obstacle dict, frozen link transforms, calibration frames.
@@ -408,7 +457,6 @@ class Checker:
         state[JAW_B] = float(jaw)
         F = self.model.fk(state)
         W = [F[m['link']] for m in self.mov]
-        P = [to_world(T, m['pts']) for m, T in zip(self.mov, W)]
         C = [to_world(T, m['c'][None])[0] for m, T in zip(self.mov, W)]
         env, own = [np.inf, '', ''], [np.inf, '', '']
 
@@ -420,7 +468,9 @@ class Checker:
             item, box = self.mov[i], self.boxes[k]
             d = box_signed(C[i][None], box)[0] - item['R']
             if d <= self.near:
-                d = box_signed(P[i], box).min()
+                d = self._least(
+                    lambda X, T=W[i], box=box: box_signed(to_world(T, X), box),
+                    item['parts'])
             note(env, d, item['name'], box['name'])
         for i, k in self.fixed_pairs:
             item, fix = self.mov[i], self.fixed[k]
@@ -429,12 +479,16 @@ class Checker:
             low2 = signed(item['planes'], centre)[0] - fix['R']
             d = max(low1, low2)
             if d <= self.near:
-                d = signed(fix['planes'], P[i]).min()
-                gap = np.linalg.norm(fix['pts'] - C[i], axis=1)
-                close = fix['pts'][gap < item['R'] + self.near]
-                if len(close):
-                    back = signed(item['planes'], to_local(W[i], close))
-                    d = min(d, back.min())
+                T, centre, reach = W[i], C[i], item['R'] + self.near
+                d = min(
+                    self._least(lambda X: signed(fix['planes'],
+                                                 to_world(T, X)),
+                                item['parts']),
+                    self._least(lambda Y: signed(item['planes'],
+                                                 to_local(T, Y)),
+                                fix['parts'],
+                                lambda Y: np.linalg.norm(Y - centre,
+                                                         axis=1) < reach))
             note(env, d, item['name'], fix['name'])
         for i, k in self.mov_pairs:
             a, b = self.mov[i], self.mov[k]
@@ -442,8 +496,14 @@ class Checker:
             low2 = signed(a['planes'], to_local(W[i], C[k][None]))[0] - b['R']
             d = max(low1, low2)
             if d <= self.near:
-                d = min(signed(b['planes'], to_local(W[k], P[i])).min(),
-                        signed(a['planes'], to_local(W[i], P[k])).min())
+                Ta, Tb = W[i], W[k]
+                d = min(
+                    self._least(lambda X: signed(
+                        b['planes'], to_local(Tb, to_world(Ta, X))),
+                        a['parts']),
+                    self._least(lambda X: signed(
+                        a['planes'], to_local(Ta, to_world(Tb, X))),
+                        b['parts']))
             note(own, d, a['name'], b['name'])
         for cloud in self.clouds:
             for i, item in enumerate(self.mov):
@@ -506,7 +566,7 @@ def read_current(names, timeout=10.):
 def check(path, current=None, obstacles=None, ignore_pairs=None, enable=(),
           from_plan=False, step=.002, spacing=.006, min_clearance=.01,
           self_clearance=0., urdf=URDF, obstacles_file=OBSTACLES,
-          calib=CALIB, log=print):
+          calib=CALIB, log=print, fast=True):
     """Re-check one saved trajectory.
 
     In: path: the .npz. current: dict of the joints right now, or None.
@@ -515,6 +575,7 @@ def check(path, current=None, obstacles=None, ignore_pairs=None, enable=(),
         step: largest joint change between tested configurations (rad).
         spacing: gap between surface points (m). min_clearance: required
         distance to everything else (m). self_clearance: arm B to itself.
+        fast: False = the first, slower method (see Checker).
     Out: dict with 'verdict' ('PASS', 'FAIL' or 'INCOMPLETE'), 'rows'
         (label, status, text), 'env' and 'own' (smallest distances).
     """
@@ -624,7 +685,7 @@ def check(path, current=None, obstacles=None, ignore_pairs=None, enable=(),
 
     log('building the mesh model (this takes a moment)')
     checker = Checker(model, state, obstacles, ignore_pairs,
-                      calibration_frames(calib), spacing)
+                      calibration_frames(calib), spacing, fast=fast)
     configs = [(0, 0., w[0])]
     for k in range(len(w) - 1):
         n = max(1, int(np.ceil(np.abs(w[k + 1] - w[k]).max() / step)))
@@ -682,6 +743,9 @@ def main():
     p.add_argument('--step', type=float, default=.002)
     p.add_argument('--spacing', type=float, default=.006)
     p.add_argument('--min-clearance', type=float, default=.01)
+    p.add_argument('--old-method', action='store_true',
+                   help='hulls from sampled points, one ball per shape '
+                        '(slow; only to compare with the default)')
     a = p.parse_args()
     current = None
     if a.current_json:
@@ -691,7 +755,7 @@ def main():
     result = check(a.plan, current, enable=a.enable,
                    from_plan=a.obstacles_from_plan, step=a.step,
                    spacing=a.spacing, min_clearance=a.min_clearance,
-                   obstacles_file=a.obstacles)
+                   obstacles_file=a.obstacles, fast=not a.old_method)
     sys.exit({'PASS': 0, 'FAIL': 1, 'INCOMPLETE': 2}[result['verdict']])
 
 

@@ -1,4 +1,17 @@
-setUpClass (planning_rrt.tests.test_known_answers.CellTest) ... skipped 'found no free start and goal; run plan_cli --diagnose to see why'
+test_cache_file_is_keyed (planning_rrt.tests.test_known_answers.CellTest.test_cache_file_is_keyed)
+A saved cache is reused by an equal scene and not by a scene ... ok
+test_cached_mesh_distance_is_safe (planning_rrt.tests.test_known_answers.CellTest.test_cached_mesh_distance_is_safe)
+Both cache levels, both mesh pairs, on configurations where the ... 
+  test_cached_mesh_distance_is_safe (planning_rrt.tests.test_known_answers.CellTest.test_cached_mesh_distance_is_safe) (pair='arm_b_base_link')
+Both cache levels, both mesh pairs, on configurations where the ... skipped 'arm_b_upper_arm_link / arm_b_base_link: no pose on the joint 0 / joint 1 grid is closer than 45 mm (smallest 51 mm). The cache cannot change a verdict for this pair; nothing to compare.'
+test_fast_check_equals_first_method (planning_rrt.tests.test_known_answers.CellTest.test_fast_check_equals_first_method)
+Corner hulls and several balls must give the same verdict and ... ok
+test_free_path (planning_rrt.tests.test_known_answers.CellTest.test_free_path) ... ok
+test_goal_in_collision_is_refused (planning_rrt.tests.test_known_answers.CellTest.test_goal_in_collision_is_refused) ... ok
+test_goal_outside_limits_is_refused (planning_rrt.tests.test_known_answers.CellTest.test_goal_outside_limits_is_refused) ... ok
+test_goal_pose (planning_rrt.tests.test_known_answers.CellTest.test_goal_pose) ... ok
+test_independent_check_agrees (planning_rrt.tests.test_known_answers.CellTest.test_independent_check_agrees) ... ok
+test_start_in_collision_is_refused (planning_rrt.tests.test_known_answers.CellTest.test_start_in_collision_is_refused) ... ok
 test_box_distance (planning_rrt.tests.test_known_answers.GeometryTest.test_box_distance) ... ok
 test_blocked_path_gives_none (planning_rrt.tests.test_known_answers.RrtTest.test_blocked_path_gives_none) ... ok
 test_edge_through_wall_is_refused (planning_rrt.tests.test_known_answers.RrtTest.test_edge_through_wall_is_refused) ... ok
@@ -7,6 +20,12 @@ test_path_through_the_hole (planning_rrt.tests.test_known_answers.RrtTest.test_p
 test_limits_and_endpoints (planning_rrt.tests.test_known_answers.TimingTest.test_limits_and_endpoints) ... ok
 
 ----------------------------------------------------------------------
-Ran 6 tests in 3.105s
+Ran 15 tests in 147.997s
 
 OK (skipped=1)
+
+arm_b_upper_arm_link / arm_b_base_link: no pose on the joint 0 / joint 1 grid is closer than 45 mm (smallest 51 mm). The cache cannot change a verdict for this pair; nothing to compare.
+
+arm_b_upper_arm_link / mount_base_link: 30 informative configurations per level (0 at or below the 20 mm margin, 30 above), smallest grid distance 28 mm
+  level 0 (cell 0.02 rad): largest direct - cached 18.38 mm, stated loss 30.03 mm
+  level 1 (cell 0.002 rad): largest direct - cached 1.82 mm, stated loss 3.00 mm

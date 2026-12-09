@@ -16,6 +16,7 @@ step 1 are there to find them before anything else is trusted.
 | `scene.py` | Decides if one arm B configuration is free. Imports the team's `SphereCollisionChecker` and `SphereCover` for the arm, gripper and camera spheres. |
 | `mesh.py` | Points on mesh and box surfaces, for the few pairs where spheres are too coarse. |
 | `diagnose.py` | The `--diagnose` report: sphere and mesh distance side by side, model facts. |
+| `time_check.py` | Timing only: `python3 -m planning_rrt.time_check` (no robot, no ROS). Prints time per configuration test, planning time for a fixed start and goal, and the cost of the independent check (estimate; `--full-check` runs it whole). |
 | `rrt.py` | RRT-Connect and path shortening. Numpy only. |
 | `timing.py` | Turns a path into a timed curve (stop at each waypoint). |
 | `planner.py` | `plan()`: start + goal + obstacles -> `Plan`. `save_plan()` / `load_plan()`. Imports the team's `RobotKinematics` and `MotionLimits`. |
@@ -231,6 +232,21 @@ flange and the 2F-85? The URDF has none.
    clearance is a design constant. The 110 mm is my guess of the cap
    size; `--diagnose` says if it is valid. These rules are not stored in
    the saved plan.
+   **Mesh cache:** the upper arm only moves with joints 0 and 1, so its
+   mesh distance is computed once per cell of those two joints: the
+   value at the cell centre, lowered by the most the link can move
+   inside the cell. Two levels: 0.02 rad cells (cached value at most
+   about 32 mm below the direct one), used when the result is still
+   above the margin; otherwise 0.002 rad cells (at most about 3 mm
+   below). Never above the direct value. `--diagnose` prints the exact
+   figures. `Scene(cache_steps=())` switches it off.
+   **Distance field:** a 5 mm grid around the mount and the base tells
+   which arm points cannot be the closest; the exact search runs on the
+   others only. It does not change any value.
+   **Files:** both are stored under `planning_rrt/cache/`, keyed by a
+   hash of the URDF, the mesh files, the sampled points and the
+   parameters. A file with another key is never read. Deleting the
+   folder is always safe.
 6. **Fixed URDF boxes are exact boxes**, not spheres (table plate, frame
    posts, fence walls, arm A's camera). Sphere covers of such large flat
    boxes would stick out about 10 cm.
@@ -267,9 +283,15 @@ flange and the 2F-85? The URDF has none.
   305 mm centre beam and a closed lid. The real profile size is not in
   the URDF: measure it.
 - The hanging cable sleeve is not modelled.
-- `check_trajectory.py` was not changed. It measures the upper arm
-  against the mount hull and the arm base on its own; if it fails there
-  while the planner passes, tell me the line.
+- `check_trajectory.py` now builds each hull from the STL corners and
+  uses 12 bounding balls per shape; `--old-method` runs the first
+  version. The corner hull can be up to about 2.6 mm larger than the old
+  one at a corner (the old one was built from thinned points), so it is
+  the same or stricter. It measures the upper arm against the mount
+  hull and the arm base on its own; if it fails there while the planner
+  passes, tell me the line.
+- The cache, the distance field and the new tests were written without
+  running anything.
 - `preview.rviz` was written by hand and never opened in RViz2.
 - Whether the sphere model flags false self-collisions at normal poses
   (step 2 shows this).

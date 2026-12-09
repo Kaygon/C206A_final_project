@@ -169,7 +169,19 @@ def plan(start, state, obstacles=(), goal_joints=None, goal_pose=None,
     scene = Scene(state, obstacles, jaws, margin, self_margin,
                   ignore_pairs, urdf)
     rng = np.random.default_rng(seed)
+    try:
+        return _search(model, scene, start, state, obstacles, goal_joints,
+                       goal_pose, limits, ignore_pairs, rng, pad, step,
+                       edge_step, max_iter, margin, log)
+    finally:
+        scene.save_cache()
 
+
+def _search(model, scene, start, state, obstacles, goal_joints, goal_pose,
+            limits, ignore_pairs, rng, pad, step, edge_step, max_iter,
+            margin, log):
+    """In: the prepared model, scene and arguments of plan(). Does the
+    search and the timing. Out: Plan, or raises a PlanningError."""
     require_free(model, scene, start, StartInCollision, 'start')
     if goal_joints is not None:
         goal = np.asarray(goal_joints, float)

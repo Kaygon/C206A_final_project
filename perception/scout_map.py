@@ -27,13 +27,37 @@ def voxelize(points, size):
     return (ids + .5) * size, counts
 
 
+def stationary_states(states, candidates, window=.15, tolerance=.003):
+    """Require bracketing republished state samples and little joint motion.
+    This is a diagnostic stationary check, not hardware freshness validation.
+    """
+    required = [f'sb_shoulder45_bimanual_{arm}_{suffix}' for arm in ('arm_a','arm_b')
+                for suffix in [*(f'joint{i}' for i in range(6)), 'gripper_width_joint']]
+    matches = {}
+    for camera, (_, _, stamp) in candidates.items():
+        rows = [(t,d) for t,d in states if abs(t-stamp)<=window*1e9 and all(k in d for k in required)]
+        if len(rows)<3 or not min(t for t,_ in rows)<stamp<max(t for t,_ in rows):
+            return None
+        values = np.asarray([[d[k] for k in required] for _,d in rows])
+        if np.any(np.ptp(values,axis=0)>tolerance):
+            return None
+        nearest = min(rows,key=lambda row:abs(row[0]-stamp))
+        if abs(nearest[0]-stamp)>0.05e9:
+            return None
+        matches[camera] = nearest
+    all_values=np.asarray([[d[k] for k in required] for _,d in matches.values()])
+    if np.any(np.ptp(all_values,axis=0)>tolerance):
+        return None
+    return matches
+
+
 def capture(args):
     # Local imports allow offline fusion on a non-ROS machine.
     import rclpy
     from rclpy.node import Node
     from rclpy.time import Time
     from rclpy.qos import qos_profile_sensor_data
-    from sensor_msgs.msg import PointCloud2
+    from sensor_msgs.msg import PointCloud2, JointState
     from sensor_msgs_py import point_cloud2
     from tf2_ros import Buffer, TransformListener, TransformException
     from scipy.spatial.transform import Rotation
@@ -49,7 +73,7 @@ def capture(args):
     node = Node('scout_map_capture')
     buffer = Buffer()
     listener = TransformListener(buffer, node)
-    pending = {c: deque(maxlen=3) for c in args.cameras}
+    pending = {c: deque(maxlen=8) for c in args.cameras}
     subscriptions = []
     for camera in args.cameras:
         topic = f'/{camera}/zed_node/point_cloud/cloud_registered'
@@ -57,7 +81,17 @@ def capture(args):
             PointCloud2, topic, lambda msg, c=camera: pending[c].append(msg),
             qos_profile_sensor_data))
         print('Listening:', topic, flush=True)
+    states = deque(maxlen=400)
+    def on_state(msg):
+        if len(msg.name) != len(msg.position) or not np.isfinite(msg.position).all():
+            return
+        stamp = Time.from_msg(msg.header.stamp).nanoseconds
+        if stamp > 0:
+            states.append((stamp, dict(zip(msg.name, msg.position))))
+    subscriptions.append(node.create_subscription(JointState, '/joint_states', on_state,
+                                                  qos_profile_sensor_data))
     chosen = None
+    matched_states = {}
     try:
         deadline = time.monotonic() + args.timeout
         # Allow TF and camera callbacks to populate; no robot commands.
@@ -71,6 +105,8 @@ def capture(args):
                     age = (now - stamp.nanoseconds) / 1e9
                     if stamp.nanoseconds == 0 or not 0 <= age <= args.max_age:
                         continue
+                    if args.with_joint_state and (not states or states[-1][0] <= stamp.nanoseconds):
+                        continue
                     if not msg.header.frame_id:
                         continue
                     try:
@@ -82,6 +118,11 @@ def capture(args):
             if len(candidates) == len(args.cameras):
                 stamps = [v[2] for v in candidates.values()]
                 if (max(stamps)-min(stamps))/1e9 <= args.max_skew:
+                    if args.with_joint_state:
+                        match = stationary_states(states, candidates)
+                        if match is None:
+                            continue
+                        matched_states = match
                     chosen = candidates
                     break
         if chosen is None:
@@ -102,6 +143,10 @@ def capture(args):
             records[c] = dict(xyz=xyz.astype(np.float32), T_map_camera=T,
                               stamp_ns=np.int64(stamp), camera=c,
                               source_frame=msg.header.frame_id, map_frame=args.frame)
+            if c in matched_states:
+                js_stamp, js = matched_states[c]
+                records[c].update(state_names=np.asarray(list(js)), state_values=np.asarray(list(js.values())),
+                                  state_stamp_ns=np.int64(js_stamp))
         # Write only after all requested cameras passed capture checks.
         out.mkdir(parents=True, exist_ok=False)
         for c, data in records.items():
@@ -170,6 +215,7 @@ def main():
     c.add_argument('--timeout', type=float, default=30.)
     c.add_argument('--max-age', type=float, default=2.)
     c.add_argument('--max-skew', type=float, default=.5)
+    c.add_argument("--with-joint-state", action="store_true", help="Require stationary timestamp-matched /joint_states")
     c.set_defaults(func=capture)
     f = sub.add_parser('fuse')
     f.add_argument('--views', nargs='+', required=True)
