@@ -80,7 +80,7 @@ def main():
     rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
     node = Node('look_at_cover')
     buf = Buffer(cache_time=Duration(seconds=30.))
-    TransformListener(buf, node)
+    TransformListener(buf, node, spin_thread=True)  # tf on its own thread: keeps the streaming loop fast
     seen = []
 
     def on_cloud(msg):
@@ -102,8 +102,9 @@ def main():
         a.xy = [v * 1000 for v in seat['translation'][:2]]
     if a.target == 'engine':
         a.cover_z = seat['translation'][2] if seat else .186
+    cloud_sub = None
     if a.xy is None:
-        node.create_subscription(PointCloud2, '/grasp/object_cloud', on_cloud, 5)
+        cloud_sub = node.create_subscription(PointCloud2, '/grasp/object_cloud', on_cloud, 5)
     try:
         c = PlaceController(node, cfg, {})
         end = time.monotonic() + 20.
@@ -113,6 +114,8 @@ def main():
                 break
             if len(seen) >= 4:
                 break
+        if cloud_sub is not None:  # no point-cloud work during the move (it stalls the 5 ms streaming loop)
+            node.destroy_subscription(cloud_sub)
         if a.xy is not None:
             target = np.array([a.xy[0] / 1000, a.xy[1] / 1000, np.nan])
             src = 'last matched seat' if a.target == 'engine' else 'given --xy'
@@ -142,25 +145,41 @@ def main():
         T_bw = T_of(buf.lookup_transform('arm_b_base', 'world', Time()))
         if np.isnan(target[2]):
             target[2] = a.cover_z
-        # desired camera: optical z straight down, keep the current image heading (x) as much as possible
+        # desired camera: optical z straight down; try image headings around the current one and several IK
+        # seeds (current joints, wrist variants, the taught place pose), keep the smallest joint move
         z = np.array([0., 0., -1.])
-        x = T_wc[:3, 0] - (T_wc[:3, 0] @ z) * z
-        x = x / np.linalg.norm(x) if np.linalg.norm(x) > 1e-3 else np.array([1., 0., 0.])
-        R = np.column_stack([x, np.cross(z, x), z])
-        T_wc_goal = np.eye(4)
-        T_wc_goal[:3, :3], T_wc_goal[:3, 3] = R, target + np.array([0, 0, a.height])
-        goal = T_bw @ T_wc_goal @ T_c_tcp
-
+        x0 = T_wc[:3, 0] - (T_wc[:3, 0] @ z) * z
+        x0 = x0 / np.linalg.norm(x0) if np.linalg.norm(x0) > 1e-3 else np.array([1., 0., 0.])
         planner = TrajectoryPlanner(model, a.velocity, a.acceleration)
-        q1 = planner.ik(goal, q0)
-        if abs(q1[5] - q0[5]) > np.pi:  # same camera view with the wrist turned the short way
-            alt = T_bw @ T_wc_goal @ np.diag([-1., -1., 1., 1.]) @ T_c_tcp
-            try:
-                q2 = planner.ik(alt, q0)
-                if np.max(np.abs(q2 - q0)) < np.max(np.abs(q1 - q0)):
-                    q1 = q2
-            except ValueError:
-                pass
+        seeds = [q0]
+        for d in (np.pi / 2, -np.pi / 2, np.pi):
+            s5 = q0.copy(); s5[5] += d; seeds.append(s5)
+            s3 = q0.copy(); s3[3] += d; seeds.append(s3)
+        seeds += [np.radians(v) for v in ([-21.7, -53.4, -103.8, 23.6, 74.7, 9.6], [-60., -33., -105., 24., 51., -126.],
+                                          [-32.6, -58.2, -102.1, 30.0, 67.4, -13.4])]
+        best = None
+        for k in range(12):
+            ang = np.radians(30 * ((k + 1) // 2) * (1 if k % 2 else -1)) if k else 0.
+            cz, sz = np.cos(ang), np.sin(ang)
+            x = np.array([cz * x0[0] - sz * x0[1], sz * x0[0] + cz * x0[1], 0.])
+            T_wc_goal = np.eye(4)
+            T_wc_goal[:3, :3] = np.column_stack([x, np.cross(z, x), z])
+            T_wc_goal[:3, 3] = target + np.array([0, 0, a.height])
+            goal = T_bw @ T_wc_goal @ T_c_tcp
+            for seed in seeds:
+                try:
+                    q = planner.ik(goal, seed)
+                except ValueError:
+                    continue
+                cost = np.max(np.abs(q - q0))
+                if best is None or cost < best[0]:
+                    best = (cost, q)
+            if best is not None and best[0] < np.radians(60):
+                break
+        if best is None:
+            raise RuntimeError('No IK solution for a straight-down view from there: lower --height, or move the arm '
+                               'closer by hand first')
+        q1 = best[1]
         travel = np.degrees(np.max(np.abs(q1 - q0)))
         traj = planner.plan_joint_trajectory(q0, q1)
         curve, dur = stage_curve(traj, 0, 1.)
