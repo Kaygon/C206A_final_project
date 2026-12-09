@@ -4,6 +4,7 @@ Uses the starter's external-control joint protocol. Software checks are not
 safety-rated; hardware E-stop, supervised workspace review and approved robot
 safety settings are prerequisites. Never run alongside another motion client.
 """
+import collections
 import json
 import time
 import urllib.request
@@ -30,6 +31,7 @@ class TrajectoryController:
         # Defaults keep the original behaviour. Smooth mode (tasks/pick_and_place.py) shortens the holds.
         self.hold_before=1.     # s at curve(0) before moving
         self.hold_after=2.      # s at most after the curve ends (leaves early once the arm has arrived)
+        self.track_lag_s=.35     # tracking check: actual q must be near a command sent within this window
         self.max_rate=None      # rad/s of the curve; if set, the per-tick step check scales with the tick time
     def request(self,endpoint,body):
         a=self.cfg['arm_b']; req=urllib.request.Request(a['url'].rstrip('/')+'/api/v1/'+endpoint,data=json.dumps(body).encode(),method='POST',headers={'Authorization':'Bearer '+a['token'],'robot_kind':'live','Content-Type':'application/json'})
@@ -52,8 +54,12 @@ class TrajectoryController:
             if abs(g-grip)>.01: raise RuntimeError('Gripper state changed '+arm)
             if arm=='arm_a' or initial:
                 if np.max(np.abs(q-ref))>.003: raise RuntimeError('Frozen configuration changed '+arm)
-            elif target is not None and np.max(np.abs(q-target))>.03:
-                raise RuntimeError('Tracking error exceeds 0.03 rad')
+            elif target is not None:
+                # target: last sent q, or (N,6) commands sent in the last lag window. The arm follows the stream
+                # ~0.1-0.2 s late, so at speed it is legitimately behind the newest command; it must still be
+                # within 0.03 rad of SOME recent command (= on the commanded path), else stop.
+                err=np.min(np.max(np.abs(np.atleast_2d(target)-q),axis=1))
+                if err>.03: raise RuntimeError(f'Tracking error exceeds 0.03 rad ({err:.3f} rad off the commanded path)')
     def publish(self,q):
         msg=JointState(); msg.header.stamp=self.node.get_clock().now().to_msg(); msg.name=list(NAMES); msg.position=list(map(float,q)); self.pub.publish(msg)
     def run(self,curve,duration):
@@ -70,17 +76,19 @@ class TrajectoryController:
             self.request('external-control/start',{'controlledBy':'rosJazzy','streamType':'joints'})
             # Drain callbacks and require fresh samples before movement.
             start=time.monotonic(); previous=start; hb=self.hold_before; end_q=curve(duration); settled=0
+            recent=collections.deque([(start,q0.copy())])
             while rclpy.ok():
                 now=time.monotonic(); elapsed=now-start; dt=now-previous
                 if dt>.05: raise RuntimeError('Streaming loop missed 50 ms deadline')
                 previous=now
                 rclpy.spin_once(self.node,timeout_sec=0)
-                self.verify(last,initial=elapsed<min(hb,1.))
+                while len(recent)>1 and now-recent[0][0]>self.track_lag_s: recent.popleft()
+                self.verify(np.array([r[1] for r in recent]),initial=elapsed<min(hb,1.))
                 q=curve(np.clip(elapsed-hb,0.,duration))
                 # A late tick only means a proportionally larger step of the same smooth curve.
                 step_cap=.004 if self.max_rate is None else max(.004,1.5*self.max_rate*dt)
                 if np.max(np.abs(q-last))>step_cap: raise RuntimeError('Command increment too large')
-                self.publish(q); last=q
+                self.publish(q); last=q; recent.append((now,q))
                 if elapsed>=duration+hb+self.hold_after: break
                 # leave early only once the arm has truly settled on the end pose (< 0.0005 rad ~ 0.4 mm)
                 if elapsed>=duration+hb+.15:
