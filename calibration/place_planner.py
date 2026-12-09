@@ -316,6 +316,9 @@ def run(node, args, world, tool0):
                              "no flip (" + ("--no-flip" if args.flip == "off" else "auto off") + ")")
                 if flip:  # cover held turned 180 deg vs. teach: turn the gripper 180 deg about its own axis
                     tool0_poses = [T @ np.diag([-1.0, -1.0, 1.0, 1.0]) for T in tool0_poses]
+            if args.lower_mm:  # release lower than taught (deeper grasp = cover bottom sits higher in the hand)
+                tool0_poses = [T.copy() for T in tool0_poses]
+                tool0_poses[1][:3, 3] -= T_world_fixture[:3, 2] * args.lower_mm / 1000
             tcp_world = [T @ T_tool0_tcp for T in tool0_poses]
             T_base_world = node.lookup(base, world)
             tcp_base = [T_base_world @ T for T in tcp_world]
@@ -383,6 +386,8 @@ def main():
     parser.add_argument("--arm", default="arm_b")
     parser.add_argument("--fixture", default="place_fixture")
     parser.add_argument("--approach-m", type=float, default=0.10)
+    parser.add_argument("--lower-mm", type=float, default=0.0,
+                        help="release this much lower than taught, along the seat normal (0-10 mm)")
     parser.add_argument("--ik-urdf", default=os.path.join(STARTER, "urdf", "cell_robotiq.urdf"),
                         help="URDF the IK uses; defines which arm_b_tcp the waypoints are for")
     parser.add_argument("--tool0-obj-topic", default="/grasp/tool0_obj")
@@ -393,6 +398,10 @@ def main():
     parser.add_argument("--cloud-topic", default="/grasp/object_cloud", help="SAM3 cover points (auto flip)")
     parser.add_argument("--check", action="store_true", help="solve IK + plan with motion_planning (read only)")
     args = parser.parse_args()
+    if not 0 <= args.lower_mm <= 10:
+        parser.error("--lower-mm must be 0-10 (more pushes the cover into the pins: no force control)")
+    if args.lower_mm:
+        print(f"  releasing {args.lower_mm:.1f} mm lower than taught (--lower-mm)")
     config = cc.load_config()
     world = config["world_frame"]
     tool0, tcp = f"{args.arm}_tool0", config["tcp_frame"].format(arm=args.arm)
