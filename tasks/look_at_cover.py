@@ -240,7 +240,7 @@ def main():
             print('READ ONLY (no --execute). No robot commands.', flush=True)
             return
         if not a.yes:
-            gate(node, 'START')
+            gate(node, '')
         try:
             tfl.unregister()  # no tf callbacks inside the 5 ms streaming loop
         except Exception:

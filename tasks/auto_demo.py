@@ -70,7 +70,7 @@ def main():
     if not sys.stdin.isatty():
         ap.error('Physical execution requires an interactive terminal')
     print('Cover OFF the seat? Arm A, engine and cables clear? E-stop in hand?', flush=True)
-    if input('Type START to run everything; anything else aborts: ').strip() != 'START':
+    if input('Press Enter to run everything; any other input aborts: ').strip() != '':
         print('Aborted. No robot commands.')
         return
     t0 = time.time()

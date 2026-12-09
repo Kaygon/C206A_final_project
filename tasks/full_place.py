@@ -130,6 +130,11 @@ def stage_curve(traj, stage, speed_scale):
 
 
 def gate(node, phrase):
+    try:  # drop keys pressed earlier, so a stray Enter typed during a move cannot approve the next one
+        import termios
+        termios.tcflush(sys.stdin, termios.TCIFLUSH)
+    except Exception:
+        pass
     print(('Type ' + phrase + ' to authorize; anything else aborts:') if phrase else
           'Press Enter to continue; any other input aborts:', flush=True)
     while rclpy.ok():
@@ -222,7 +227,7 @@ def main():
             return
 
         # 4. execute
-        gate(node, 'START')
+        gate(node, '')
         c.acquire()
         print('Preflight passed.', flush=True)
         c.move(*curves[0])

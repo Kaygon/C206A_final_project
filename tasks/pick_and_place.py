@@ -111,7 +111,7 @@ def open_jaw_now(node, cfg, jaw, ask):
     print(f'arm_b jaw is at {jaw[JAW_B]:.3f}, not open (a failed close?). If it is holding the cover in the air, '
           'opening drops it.', flush=True)
     if ask:
-        gate(node, 'OPEN')
+        gate(node, '')
     c = PlaceController(node, cfg, frozen)
     c.hold_before, c.acquire_s = .3, .3
     c.acquire()
@@ -276,7 +276,7 @@ def main():
         node.create_subscription(String, '/place/status', lambda m: got.update(status=(time.time(), m.data)), latched)
         print('Watch arm A, the engine and cables. Hold the E-stop.', flush=True)
         if not a.yes:
-            gate(node, 'START')
+            gate(node, '')
         plan.verify_file(fresh=True)
 
         c = PlaceController(node, cfg, plan.state)
