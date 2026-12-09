@@ -14,7 +14,7 @@ pixel rays agree with the calibration board to ~2 px (1-2 cm on the table).
 
   cover  = BRIGHT (silver on the black table) patch, ~98 x 74 mm, lying on the table (depth height
            -15..30 mm, the cover's own depth is often missing). Falls back to a thin depth blob.
-  engine = blob 80-250 mm tall, 150-700 mm long; its upper part is used
+  engine = blob 90-160 mm tall (real engine ~118), 150-600 mm long; its upper part is used
 Writes scene.yaml + scene.jpg into the capture and calibration/scene_latest.yaml, which
 tasks.look_at_cover reads (--target engine / cover) to move the wrist camera above each object.
 """
@@ -125,7 +125,7 @@ def bright_cover(bgr, depth, K, T, table_z, area, labels_shape=None):
 def classify(blobs, area):
     blobs = [b for b in blobs if in_area(b["center_xy_mm"], area)]
     cover = [b for b in blobs if 6 <= b["top_mm"] <= 30 and 70 <= b["size_mm"][0] <= 130 and 40 <= b["size_mm"][1] <= 100]
-    engine = [b for b in blobs if 80 <= b["top_mm"] <= 250 and 150 <= b["size_mm"][0] <= 700]
+    engine = [b for b in blobs if 90 <= b["top_mm"] <= 160 and 150 <= b["size_mm"][0] <= 600]  # engine top ~118 mm
     cover = min(cover, key=lambda b: abs(b["size_mm"][0] - 98.0)) if cover else None
     engine = max(engine, key=lambda b: b["pixels"]) if engine else None
     return cover, engine

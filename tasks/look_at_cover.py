@@ -62,6 +62,8 @@ def main():
     p.add_argument('--yes', action='store_true', help='skip the START prompt (already authorized by tasks.auto_demo)')
     p.add_argument('--height', type=float, default=None, help='camera height above the target (m); cover 0.17, engine 0.35')
     p.add_argument('--xy', type=float, nargs=2, help='object centre in world (mm)')
+    p.add_argument('--max-wrist-z', type=float, default=0.85,
+                   help='refuse if the wrist stack rises above this world z (m): the overhead beam')
     p.add_argument('--source', choices=['auto', 'overview', 'seat', 'sam3'], default='auto')
     p.add_argument('--max-age-min', type=float, default=180., help='older overview scenes are ignored (auto)')
     p.add_argument('--cover-z', type=float, default=.083, help='cover top height in world (m), used with --xy')
@@ -212,6 +214,9 @@ def main():
         curve, dur = stage_curve(traj, 0, 1.)
         z_path = np.array([(np.linalg.inv(T_bw) @ T)[2, 3] for T in traj.tcp])  # TCP height in world
         dip = min(z_path[0], z_path[-1]) - z_path.min()
+        # wrist stack (TCP back along its axis through tool0, wrist, camera mount ~0.35 m): highest point, world z
+        top = np.array([max((np.linalg.inv(T_bw) @ T @ np.array([0, 0, -d, 1]))[2] for d in (0., .15, .25, .35))
+                        for T in traj.tcp])
         print(f'{a.target.capitalize()} (world, from {src}): x {target[0] * 1000:.0f} y {target[1] * 1000:.0f} z {target[2] * 1000:.0f} mm', flush=True)
         print(f'Camera now x {T_wc[0, 3] * 1000:.0f} y {T_wc[1, 3] * 1000:.0f} z {T_wc[2, 3] * 1000:.0f} mm -> '
               f'goal {a.height * 100:.0f} cm straight above the {a.target}', flush=True)
@@ -222,8 +227,13 @@ def main():
         print(f'Fingertips end {tcp_gap * 1000:.0f} mm above the {a.target} top.', flush=True)
         if tcp_gap < .025:
             raise RuntimeError(f'Fingertips would end only {tcp_gap * 1000:.0f} mm above the {a.target}: use a larger --height')
+        print(f'Wrist top: now {top[0] * 1000:.0f} mm, highest on the way {top.max() * 1000:.0f} mm, '
+              f'limit {a.max_wrist_z * 1000:.0f} mm (overhead frame).', flush=True)
         if dip > .05:
             raise RuntimeError('The joint move dips > 5 cm on the way: move the arm higher by hand first')
+        if top.max() > a.max_wrist_z:
+            raise RuntimeError(f'The wrist would rise to {top.max() * 1000:.0f} mm, above --max-wrist-z '
+                               f'{a.max_wrist_z * 1000:.0f} mm (overhead beam). Move the arm lower/closer by hand, or lower --height')
         if travel > a.max_travel_deg:
             raise RuntimeError(f'Joint travel {travel:.0f} deg > {a.max_travel_deg:.0f}: move the arm closer by hand first')
         if not a.execute:
