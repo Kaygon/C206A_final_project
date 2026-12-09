@@ -19,6 +19,14 @@ They are converted to the TCP of the URDF the IK uses (--ik-urdf) only when publ
                           (same format as /grasp/base_waypoints -> Chaewon's IK / trajectory code)
    /place/{pre,target,retreat}_pose  PoseStamped in world, + tf place_pre/place_target/place_retreat
    --check: solve IK + plan the trajectory with motion_planning (read only, nothing moves).
+
+Flip (the gripper can grab the cover either way round): default --flip auto.
+   While the cover lies on the table (jaw open), every SAM3 frame on /grasp/object_cloud votes for
+   which way the round end of the D points (cover_heading.py). When the jaw closes on it, the vote
+   is turned into "cover +x in the hand" (tool0 frame) and frozen until the jaw opens again.
+   The place is turned 180 deg about the tool axis if that makes the cover's round end land on the
+   seat's round end (place_fixture +x, from fixture_match). Keep this running DURING the pick.
+   --flip forces the turn, --no-flip forbids it. The decision is published on /place/status.
 """
 import argparse
 import os
@@ -30,9 +38,105 @@ import numpy as np
 import yaml
 
 import calib_common as cc
+from cover_heading import flip_needed, heading_xy, in_hand
 
 GOAL_PATH = os.path.join(cc.FOLDER, "place_goal.yaml")
+IN_HAND_PATH = os.path.join(cc.FOLDER, "last_cover_in_hand.yaml")
 STARTER = os.path.dirname(cc.FOLDER)
+JAW = "sb_shoulder45_bimanual_{arm}_gripper_width_joint"
+JAW_OPEN = 0.95        # same threshold as tasks/full_place.py
+MIN_VOTES, MIN_AGREE, MIN_CONTRAST_MM = 3, 0.6, 6.0
+
+
+class AutoFlip:
+    """Cover direction votes while it lies on the table -> cover +x in the hand -> flip or not."""
+
+    def __init__(self, node, world, tool0, jaw_name):
+        self.node, self.world, self.tool0, self.jaw_name = node, world, tool0, jaw_name
+        self.jaw, self.votes, self.a_tool, self.info = None, [], None, ""
+        self.rejected = 0
+
+    def on_joints(self, names_positions):
+        if self.jaw_name in names_positions:
+            self.jaw = float(names_positions[self.jaw_name])
+
+    def on_cloud(self, msg):
+        if self.jaw is None or self.jaw <= JAW_OPEN or msg.width < 80:
+            return  # only vote while the cover is on the table (jaw open)
+        from rclpy.duration import Duration
+        from rclpy.time import Time
+        try:
+            tf = self.node.tf_buffer.lookup_transform(self.world, msg.header.frame_id,
+                                                      Time.from_msg(msg.header.stamp), timeout=Duration(seconds=0.3))
+        except Exception:
+            return
+        T = cc.transform_msg_to_T(tf.transform)
+        rec = np.frombuffer(bytes(msg.data), dtype=np.dtype({"names": ["x", "y", "z"], "formats": ["<f4"] * 3,
+                                                            "offsets": [0, 4, 8], "itemsize": msg.point_step}))
+        P = np.column_stack([rec["x"], rec["y"], rec["z"]]).astype(float) @ T[:3, :3].T + T[:3, 3]
+        try:
+            r = heading_xy(P[:, :2])
+        except ValueError:
+            return
+        if not (80 <= r["length_mm"] <= 125 and 55 <= r["width_mm"] <= 100) or r["contrast_mm"] < MIN_CONTRAST_MM:
+            self.rejected += 1
+            return
+        if self.votes and np.linalg.norm(r["center_mm"] - self.votes[-1][2]) > 30:
+            self.votes = []  # the cover moved (or another object): start over
+        self.votes = (self.votes + [(r["axis"], r["contrast_mm"], r["center_mm"])])[-30:]
+
+    def heading(self):
+        """(world xy unit axis to the round end, agreement 0..1, n votes) or None."""
+        if len(self.votes) < MIN_VOTES:
+            return None
+        s = sum(c * a for a, c, _ in self.votes)
+        agree = float(np.linalg.norm(s) / sum(c for _, c, _ in self.votes))
+        return s / np.linalg.norm(s), agree, len(self.votes)
+
+    def update(self):
+        """Freeze 'cover +x in tool0' when the jaw closes; forget it when the jaw opens."""
+        if self.jaw is None:
+            self.info = "UNDECIDED: no gripper state on /joint_states yet"
+            return
+        if self.jaw > JAW_OPEN:
+            if self.a_tool is not None:  # released (placed): next pick starts fresh
+                self.a_tool, self.votes = None, []
+            if os.path.exists(IN_HAND_PATH):  # nothing in the hand: a saved grasp is stale
+                os.remove(IN_HAND_PATH)
+            h = self.heading()
+            self.info = ("UNDECIDED: cover not held yet; " +
+                         (f"round end seen {h[2]} times ({h[1]:.0%} agree)" if h else f"{len(self.votes)} views so far"))
+            return
+        if self.a_tool is not None:
+            return
+        h = self.heading()
+        if h is not None and h[1] >= MIN_AGREE:
+            R_now = self.node.lookup(self.world, self.tool0)[:3, :3]  # yaw at the grasp (lift is straight up)
+            self.a_tool = in_hand(h[0], R_now)
+            self.info = f"from {h[2]} views of the cover before the grasp ({h[1]:.0%} agree)"
+            with open(IN_HAND_PATH, "w") as f:
+                yaml.safe_dump({"a_tool": [round(float(v), 6) for v in self.a_tool], "time": time.time(),
+                                "views": h[2], "agree": round(h[1], 3)}, f)
+            return
+        saved = yaml.safe_load(open(IN_HAND_PATH)) if os.path.exists(IN_HAND_PATH) else None
+        if saved and time.time() - saved["time"] < 1800:  # planner restarted while holding
+            self.a_tool = np.array(saved["a_tool"])
+            self.info = f"from the saved grasp ({saved['views']} views, {time.strftime('%H:%M', time.localtime(saved['time']))})"
+            return
+        self.info = ("UNDECIDED: cover held, but its direction was not seen before the grasp "
+                     f"({len(self.votes)} views, {self.rejected} rejected). Keep place_planner running during the pick")
+
+    def decide(self, R_world_tool0_place, R_world_fixture):
+        """(flip or None, text)."""
+        self.update()
+        if self.a_tool is None:
+            return None, self.info
+        flip, cos = flip_needed(self.a_tool, R_world_tool0_place, R_world_fixture)
+        off = np.degrees(np.arccos(min(1.0, abs(cos))))
+        text = f"{'FLIP 180' if flip else 'no flip'} ({self.info}; cover long axis {off:.0f} deg off the seat axis)"
+        if off > 30:
+            text += " WARNING: > 30 deg, the taught grasp does not match the seat. Re-teach"
+        return flip, text
 
 
 def T_to_dict(T):
@@ -123,7 +227,8 @@ def run(node, args, world, tool0):
     import rclpy
     from geometry_msgs.msg import Pose, PoseArray, PoseStamped
     from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
-    from sensor_msgs.msg import JointState
+    from sensor_msgs.msg import JointState, PointCloud2
+    from std_msgs.msg import String
     from tf2_ros import StaticTransformBroadcaster
 
     goal = yaml.safe_load(open(GOAL_PATH))
@@ -141,11 +246,26 @@ def run(node, args, world, tool0):
     node.create_subscription(PoseStamped, args.tool0_obj_topic, on_tool0_obj, 10)
     joints = {}
     checker = make_checker(args) if args.check else None
-    if checker:
-        node.create_subscription(JointState, "/joint_states",
-                                 lambda m: joints.update(dict(zip(m.name, m.position))), qos_profile_sensor_data)
+    auto = AutoFlip(node, world, tool0, JAW.format(arm=args.arm)) if args.flip == "auto" else None
+
+    def on_joints(m):
+        joints.update(dict(zip(m.name, m.position)))
+        if auto:
+            auto.on_joints(joints)
+    node.create_subscription(JointState, "/joint_states", on_joints, qos_profile_sensor_data)
+    if auto:
+        method = (yaml.safe_load(open(cc.RESULT_PATH)).get(args.fixture or goal["fixture_frame"]) or {}).get("method")
+        if method != "fixture_match":
+            print(f"  auto flip OFF: {args.fixture} comes from '{method}', not fixture_match, so its +x is not "
+                  "the round end. Run fixture_match.py --save, or use --flip / --no-flip")
+            auto = None
+        else:
+            node.create_subscription(PointCloud2, args.cloud_topic, auto.on_cloud, 2)
+            print(f"  auto flip ON: reading the cover direction from {args.cloud_topic} while the jaw is open. "
+                  "Keep this running during the pick")
 
     latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+    status_pub = node.create_publisher(String, "/place/status", latched)
     pubs = {k: node.create_publisher(PoseStamped, f"/place/{k}_pose", latched) for k in ("pre", "target", "retreat")}
     array_pub = node.create_publisher(PoseArray, "/place/base_waypoints", latched)
     broadcaster = StaticTransformBroadcaster(node)
@@ -156,7 +276,14 @@ def run(node, args, world, tool0):
         while rclpy.ok():
             T_world_fixture = lookup_fixture(node, world, args.fixture or goal["fixture_frame"])
             tool0_poses = place_targets(T_world_fixture, T_fixture_obj, grasp["T"], args.approach_m)
-            if args.flip:  # cover is held turned 180 deg vs. teach: turn the gripper 180 deg about its own axis
+            if auto:
+                flip, flip_text = auto.decide(tool0_poses[1][:3, :3], T_world_fixture[:3, :3])
+                flip = bool(flip)  # undecided -> not turned (and said so)
+            else:
+                flip = args.flip == "on"
+                flip_text = ("FLIP 180 (forced by --flip)" if flip else
+                             "no flip (" + ("--no-flip" if args.flip == "off" else "auto off") + ")")
+            if flip:  # cover is held turned 180 deg vs. teach: turn the gripper 180 deg about its own axis
                 tool0_poses = [T @ np.diag([-1.0, -1.0, 1.0, 1.0]) for T in tool0_poses]
             tcp_world = [T @ T_tool0_tcp for T in tool0_poses]
             T_base_world = node.lookup(base, world)
@@ -181,7 +308,12 @@ def run(node, args, world, tool0):
                 t.transform.rotation.x, t.transform.rotation.y, t.transform.rotation.z, t.transform.rotation.w = (float(v) for v in q)
                 tfs.append(t)
             broadcaster.sendTransform(tfs)
-            summary = (grasp["source"] + (" + FLIP 180" if args.flip else ""), tuple(np.round(tcp_world[1][:3, 3] * 1000, 1)))
+            seat = np.round(T_world_fixture[:3, 3] * 1000, 1).tolist()
+            status_pub.publish(String(data=f"seat (world) x {seat[0]} y {seat[1]} mm | {flip_text}"))
+            summary = (grasp["source"] + (" + FLIP 180" if flip else ""), tuple(np.round(tcp_world[1][:3, 3] * 1000, 1)))
+            if flip_text.split(" (")[0] != checked.get("flip_text"):
+                checked["flip_text"] = flip_text.split(" (")[0]
+                print(f"  flip: {flip_text}")
             if summary != last:
                 if summary[0] != (last or (None,))[0] or not checked.get("printed"):
                     print(f"  grasp offset from {grasp['source']}; place TCP (world) {list(summary[1])} mm")
@@ -222,8 +354,11 @@ def main():
     parser.add_argument("--ik-urdf", default=os.path.join(STARTER, "urdf", "cell_robotiq.urdf"),
                         help="URDF the IK uses; defines which arm_b_tcp the waypoints are for")
     parser.add_argument("--tool0-obj-topic", default="/grasp/tool0_obj")
-    parser.add_argument("--flip", action="store_true",
-                        help="the pick grabbed the cover 180 deg turned vs. teach (wrist ~180 deg different): turn the place 180 deg")
+    parser.add_argument("--flip", nargs="?", const="on", default="auto", choices=["auto", "on", "off"],
+                        help="default auto: decide from the cover direction seen before the pick. "
+                             "--flip = always turn the place 180 deg about the tool axis")
+    parser.add_argument("--no-flip", dest="flip", action="store_const", const="off", help="never turn")
+    parser.add_argument("--cloud-topic", default="/grasp/object_cloud", help="SAM3 cover points (auto flip)")
     parser.add_argument("--check", action="store_true", help="solve IK + plan with motion_planning (read only)")
     args = parser.parse_args()
     config = cc.load_config()

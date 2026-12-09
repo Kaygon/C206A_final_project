@@ -25,3 +25,4 @@ grasp_runs/
 build/
 install/
 log/
+calibration/last_cover_in_hand.yaml

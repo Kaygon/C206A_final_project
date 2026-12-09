@@ -27,7 +27,7 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.signals import SignalHandlerOptions
 from scipy.spatial.transform import Rotation
 from sensor_msgs.msg import JointState
-from std_msgs.msg import Float64MultiArray
+from std_msgs.msg import Float64MultiArray, String
 
 from control.remaining_controller import RemainingController
 from motion_planning.motion_limits import MotionLimits
@@ -168,6 +168,8 @@ def main():
         got = {}
         node.create_subscription(PoseArray, a.topic, lambda m: got.update(msg=m),
                                  QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        node.create_subscription(String, '/place/status', lambda m: got.update(status=m.data),
+                                 QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         c = PlaceController(node, cfg, {})
         end = time.monotonic() + a.timeout
         while rclpy.ok() and time.monotonic() < end and 'msg' not in got:
@@ -193,6 +195,11 @@ def main():
         print(f'Arm B now (deg): {np.round(np.degrees(q0), 1).tolist()}, jaw {jaw:.3f}', flush=True)
         if jaw > .95:
             print('WARNING: gripper looks open. Is the cover in the hand?', flush=True)
+        status = got.get('status', 'no /place/status (old place_planner?)')
+        print(f'Place target: {status}', flush=True)
+        if 'UNDECIDED' in status or 'WARNING' in status:
+            print('WARNING: the flip was not decided automatically. Check the cover direction at the hover; '
+                  'if it is turned 180 deg, abort and restart place_planner with --flip.', flush=True)
 
         # 3. plan (Chaewon's planner: joint move, then straight Cartesian down and up)
         model = RobotKinematics(a.urdf, 'arm_b_base', 'arm_b_tcp')
