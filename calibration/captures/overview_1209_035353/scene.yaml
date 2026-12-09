@@ -1,21 +1,22 @@
-table_z_mm: 3.6
-source: /home/foundry/robot_starter_bimanual/calibration/captures/overview_1209_035353
+time: '2026-12-08 20:29:49'
+stamp: 1796790589.4364781
+source: /home/claude/c206a_final_project/calibration/captures/overview_1209_035353
+table_z_mm: 82.0
 cover:
-  center_xy_mm:
-  - 997.0
-  - 382.0
-  top_mm: 11.2
+  xy_mm:
+  - 884.1
+  - 537.4
+  top_z_mm: 100.8
+  height_mm: 18.8
   size_mm:
-  - 105.7
-  - 62.0
-  round_end_axis_xy:
-  - 0.6707
-  - 0.7417
+  - 101.9
+  - 84.3
 engine:
-  center_xy_mm:
-  - 857.3
-  - 1784.0
-  top_mm: 158.8
+  xy_mm:
+  - 853.0
+  - 1133.3
+  top_z_mm: 202.8
+  height_mm: 120.8
   size_mm:
-  - 191.5
-  - 8.0
+  - 544.7
+  - 259.9

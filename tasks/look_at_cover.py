@@ -5,7 +5,7 @@ Where the object is (--source auto picks the first that exists):
   overview           calibration/scene_latest.yaml from calibration/scene_locate.py (if < --max-age-min old)
   engine: seat       the last matched seat (place_fixture in calibration/camera_calibration.yaml)
   cover:  sam3       SAM3's /grasp/object_cloud (the cover must already be in the wrist camera's view)
-Camera --height above the object top: cover 0.28 m (for SAM3), engine 0.35 m (for capture_view + fixture_match).
+Camera --height above the object top: cover 0.17 m (for SAM3), engine 0.35 m (for capture_view + fixture_match).
 One joint move, ONE typed START. Not collision checked: the path is a joint interpolation, so watch
 arm A, the engine and cables, and hold the E-stop.
 
@@ -60,7 +60,7 @@ def main():
     p.add_argument('--execute', action='store_true')
     p.add_argument('--target', choices=['cover', 'engine'], default='cover')
     p.add_argument('--yes', action='store_true', help='skip the START prompt (already authorized by tasks.auto_demo)')
-    p.add_argument('--height', type=float, default=None, help='camera height above the target (m); cover 0.28, engine 0.35')
+    p.add_argument('--height', type=float, default=None, help='camera height above the target (m); cover 0.17, engine 0.35')
     p.add_argument('--xy', type=float, nargs=2, help='object centre in world (mm)')
     p.add_argument('--source', choices=['auto', 'overview', 'seat', 'sam3'], default='auto')
     p.add_argument('--max-age-min', type=float, default=180., help='older overview scenes are ignored (auto)')
@@ -74,7 +74,7 @@ def main():
     p.add_argument('--config', default='config.yaml')
     a = p.parse_args()
     if a.height is None:
-        a.height = .28 if a.target == 'cover' else .35
+        a.height = .17 if a.target == 'cover' else .35
     if a.execute and not a.yes and not sys.stdin.isatty():
         p.error('Physical execution requires an interactive terminal')
     limits = MotionLimits(a.velocity, a.acceleration, 1.)
@@ -218,6 +218,10 @@ def main():
         print(f'Joint move {dur:.1f} s, largest joint travel {travel:.0f} deg, end (deg) '
               f'{np.round(np.degrees(q1), 1).tolist()}. NOT collision checked.', flush=True)
         print(f'TCP lowest on the way {dip * 1000:.0f} mm below the lower end point.', flush=True)
+        tcp_gap = z_path[-1] - target[2]  # fingertip (TCP) height above the object top at the end
+        print(f'Fingertips end {tcp_gap * 1000:.0f} mm above the {a.target} top.', flush=True)
+        if tcp_gap < .025:
+            raise RuntimeError(f'Fingertips would end only {tcp_gap * 1000:.0f} mm above the {a.target}: use a larger --height')
         if dip > .05:
             raise RuntimeError('The joint move dips > 5 cm on the way: move the arm higher by hand first')
         if travel > a.max_travel_deg:
