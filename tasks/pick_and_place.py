@@ -114,13 +114,14 @@ def main():
         plan.verify_file(fresh=True)
 
         c = PlaceController(node, cfg, plan.state)
-        c.hold_before, c.hold_after, c.acquire_s = a.hold, 1., a.hold
+        c.hold_before, c.hold_after, c.acquire_s = a.hold, 2., a.hold
         c.max_rate = limits.execution_velocity
         seg = lambda s: (lambda t: plan.curve(s, t), plan.duration(s))
 
         # 2. pick: pre-grasp + descent in one motion, close
         c.acquire()
         c.move(*chain(seg(0), seg(1)))
+        print(f'At the grasp pose (joint error {np.degrees(c.end_error):.2f} deg).', flush=True)
         c.set_start(plan.curve(2, 0.), 1.); c.acquire()
         g = c.close(a.close_target, a.gripper_speed, a.contact_window)
         t_closed = time.time()

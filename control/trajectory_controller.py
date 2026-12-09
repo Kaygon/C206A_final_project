@@ -69,7 +69,7 @@ class TrajectoryController:
             self.active=True  # stop attempted even if HTTP start result is uncertain
             self.request('external-control/start',{'controlledBy':'rosJazzy','streamType':'joints'})
             # Drain callbacks and require fresh samples before movement.
-            start=time.monotonic(); previous=start; hb=self.hold_before; end_q=curve(duration)
+            start=time.monotonic(); previous=start; hb=self.hold_before; end_q=curve(duration); settled=0
             while rclpy.ok():
                 now=time.monotonic(); elapsed=now-start; dt=now-previous
                 if dt>.05: raise RuntimeError('Streaming loop missed 50 ms deadline')
@@ -82,11 +82,16 @@ class TrajectoryController:
                 if np.max(np.abs(q-last))>step_cap: raise RuntimeError('Command increment too large')
                 self.publish(q); last=q
                 if elapsed>=duration+hb+self.hold_after: break
-                if elapsed>=duration+hb+.15 and np.max(np.abs(self.snapshot('arm_b')[0]-end_q))<=.004: break
+                # leave early only once the arm has truly settled on the end pose (< 0.0005 rad ~ 0.4 mm)
+                if elapsed>=duration+hb+.15:
+                    err=np.max(np.abs(self.snapshot('arm_b')[0]-end_q))
+                    settled=settled+1 if err<=.0005 else 0
+                    if settled>=20: break
                 time.sleep(max(0.,.005-(time.monotonic()-now)))
             if not rclpy.ok(): raise RuntimeError('ROS shutdown during execution')
             actual,_=self.snapshot('arm_b')
             if np.max(np.abs(actual-curve(duration)))>.005: raise RuntimeError('Final position not reached')
+            self.end_error=float(np.max(np.abs(actual-curve(duration))))
         finally:
             if self.active:
                 try: self.request('external-control/stop',{})
