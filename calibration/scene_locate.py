@@ -83,7 +83,7 @@ def in_area(xy_mm, area):
     return area[0] <= xy_mm[0] <= area[1] and area[2] <= xy_mm[1] <= area[3]
 
 
-def bright_cover(bgr, depth, K, T, table_z, area, labels_shape=None):
+def bright_cover(bgr, depth, K, T, table_z, area, near=None):
     """Silver cover on the black table: bright, grey, cover-sized, lying on the table."""
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY).astype(float)
     sat = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)[..., 1]
@@ -119,13 +119,19 @@ def bright_cover(bgr, depth, K, T, table_z, area, labels_shape=None):
                           "contrast": float(gray[sel].mean() - table_gray), "mask": sel})
     if not found:
         return None
-    return min(found, key=lambda b: abs(b["size_mm"][0] - 100) + abs(b["size_mm"][1] - 76) - 0.3 * b["contrast"])
+    if near is not None:
+        return min(found, key=lambda b: np.hypot(b["center_xy_mm"][0] - near[0], b["center_xy_mm"][1] - near[1]))
+    if len(found) > 1:
+        print("  MORE THAN ONE cover-like patch: " + "; ".join(f"[{b['center_xy_mm'][0]:.0f}, {b['center_xy_mm'][1]:.0f}]" for b in found)
+              + "  -> remove the other bright object, or give --cover-near X Y (mm)")
+        return "ambiguous"
+    return found[0]
 
 
 def classify(blobs, area):
     blobs = [b for b in blobs if in_area(b["center_xy_mm"], area)]
     cover = [b for b in blobs if 6 <= b["top_mm"] <= 30 and 70 <= b["size_mm"][0] <= 130 and 40 <= b["size_mm"][1] <= 100]
-    engine = [b for b in blobs if 90 <= b["top_mm"] <= 160 and 150 <= b["size_mm"][0] <= 600]  # engine top ~118 mm
+    engine = [b for b in blobs if 90 <= b["top_mm"] <= 160 and 150 <= b["size_mm"][0] <= 1300]  # engine top ~118 mm (blob may merge with clutter)
     cover = min(cover, key=lambda b: abs(b["size_mm"][0] - 98.0)) if cover else None
     engine = max(engine, key=lambda b: b["pixels"]) if engine else None
     return cover, engine
@@ -147,6 +153,8 @@ def main():
     parser.add_argument("folder", nargs="?", help="overview capture (default: newest overview_* capture)")
     parser.add_argument("--capture", action="store_true", help="take a fresh overview picture first")
     parser.add_argument("--table-z", type=float, default=0.082, help="table top in world (m); board samples say ~0.082")
+    parser.add_argument("--cover-near", type=float, nargs=2, metavar=("X", "Y"),
+                        help="if several bright cover-like patches: take the one nearest this world point (mm)")
     parser.add_argument("--area", type=float, nargs=4, default=[300, 1500, 150, 1550], metavar=("XMIN", "XMAX", "YMIN", "YMAX"),
                         help="only look for the cover and engine inside this world box (mm): the arms' work area")
     args = parser.parse_args()
@@ -168,8 +176,10 @@ def main():
               f"footprint {b['size_mm'][0]:.0f} x {b['size_mm'][1]:.0f} mm, "
               f"centre world [{b['center_xy_mm'][0]:.0f}, {b['center_xy_mm'][1]:.0f}] mm")
     cover, engine = classify(blobs, args.area)
-    bright = bright_cover(bgr, depth, K, T, args.table_z, args.area) if bgr is not None else None
-    if bright is not None:
+    bright = bright_cover(bgr, depth, K, T, args.table_z, args.area, args.cover_near) if bgr is not None else None
+    if bright == "ambiguous":
+        cover = None
+    elif bright is not None:
         cover = bright
     result = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "stamp": time.time(),
               "source": os.path.abspath(folder), "table_z_mm": round(args.table_z * 1000, 1)}
