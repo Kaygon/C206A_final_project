@@ -386,7 +386,7 @@ def main():
     parser.add_argument("--arm", default="arm_b")
     parser.add_argument("--fixture", default="place_fixture")
     parser.add_argument("--approach-m", type=float, default=0.10)
-    parser.add_argument("--lower-mm", type=float, default=0.0,
+    parser.add_argument("--lower-mm", type=float, default=5.0,
                         help="release this much lower than taught, along the seat normal (0-10 mm)")
     parser.add_argument("--ik-urdf", default=os.path.join(STARTER, "urdf", "cell_robotiq.urdf"),
                         help="URDF the IK uses; defines which arm_b_tcp the waypoints are for")
