@@ -73,7 +73,7 @@ class PlaceController(RemainingController):
                 if not sent and abs(g - g0) > .01:
                     raise RuntimeError('Gripper changed before command')
                 self.publish(q0)
-                if elapsed >= 1. and not sent:
+                if elapsed >= self.hold_before and not sent:
                     if gp.get_subscription_count() == 0:
                         raise RuntimeError('No gripper command subscriber')
                     gp.publish(Float64MultiArray(data=[float(target), float(speed)]))

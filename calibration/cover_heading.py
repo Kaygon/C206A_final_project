@@ -16,6 +16,7 @@ This works on raw SAM3 points (holes, gaps, a few mm of mask bleed do not matter
 import numpy as np
 
 BAND_MM = (4.0, 14.0)  # band measured from each tip, mm
+CENTROID_OFFSET_MM = -3.1  # template area centroid minus the middle of its long-axis extent (cover_template.yaml)
 
 
 def _width(w):
@@ -33,6 +34,12 @@ def heading_xy(points_xy_m):
     c = xy.mean(axis=0)
     evecs = np.linalg.eigh(np.cov((xy - c).T))[1]
     ax = evecs[:, 1]
+    # refine: the two long sides are straight, so the true axis gives the narrowest width
+    base = np.arctan2(ax[1], ax[0])
+    trials = base + np.radians(np.arange(-12, 12.01, 0.25))
+    widths = [np.ptp(np.percentile((xy - c) @ np.array([-np.sin(t), np.cos(t)]), [2, 98])) for t in trials]
+    t = trials[int(np.argmin(widths))]
+    ax = np.array([np.cos(t), np.sin(t)])
     s = (xy - c) @ ax
     w = (xy - c) @ np.array([-ax[1], ax[0]])
     s_lo, s_hi = np.percentile(s, 1), np.percentile(s, 99)
@@ -41,10 +48,13 @@ def heading_xy(points_xy_m):
     w_pos = _width(w[(s < s_hi - lo) & (s > s_hi - hi)])
     if not np.isfinite(w_neg) or not np.isfinite(w_pos):
         raise ValueError("not enough points near the ends")
+    # centre = middle of the extents along both axes (robust to holes, point density, symmetric mask bleed)
+    mid = c + ax * (s_hi + s_lo) / 2 + np.array([-ax[1], ax[0]]) * (np.percentile(w, 99) + np.percentile(w, 1)) / 2
     if w_pos > w_neg:  # +x must point to the narrower (round) end
         ax, w_pos, w_neg = -ax, w_neg, w_pos
+    mid = mid + ax * CENTROID_OFFSET_MM
     return {"axis": ax, "contrast_mm": float(w_neg - w_pos), "round_end_width_mm": w_pos,
-            "flat_end_width_mm": w_neg, "center_mm": c,
+            "flat_end_width_mm": w_neg, "center_mm": mid,
             "length_mm": float(s_hi - s_lo), "width_mm": _width(w), "points": int(len(xy))}
 
 

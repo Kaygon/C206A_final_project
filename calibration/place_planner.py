@@ -38,7 +38,7 @@ import numpy as np
 import yaml
 
 import calib_common as cc
-from cover_heading import flip_needed, heading_xy, in_hand
+from cover_heading import heading_xy, in_hand
 
 GOAL_PATH = os.path.join(cc.FOLDER, "place_goal.yaml")
 IN_HAND_PATH = os.path.join(cc.FOLDER, "last_cover_in_hand.yaml")
@@ -49,11 +49,17 @@ MIN_VOTES, MIN_AGREE, MIN_CONTRAST_MM = 3, 0.6, 6.0
 
 
 class AutoFlip:
-    """Cover direction votes while it lies on the table -> cover +x in the hand -> flip or not."""
+    """Measures the cover in the hand, so the place puts the cover's centre on the seat's centre and its
+    round end on the seat's round end, whatever the grasp was.
+
+    While the jaw is open, each SAM3 frame (/grasp/object_cloud) gives the cover's centre and direction on
+    the table (cover_heading.py). When the jaw closes, they are converted into the tool0 frame and frozen
+    until the jaw opens again. Height and tool tilt still come from teach.
+    """
 
     def __init__(self, node, world, tool0, jaw_name):
         self.node, self.world, self.tool0, self.jaw_name = node, world, tool0, jaw_name
-        self.jaw, self.votes, self.a_tool, self.info = None, [], None, ""
+        self.jaw, self.votes, self.hand, self.info = None, [], None, ""
         self.rejected = 0
 
     def on_joints(self, names_positions):
@@ -62,7 +68,7 @@ class AutoFlip:
 
     def on_cloud(self, msg):
         if self.jaw is None or self.jaw <= JAW_OPEN or msg.width < 80:
-            return  # only vote while the cover is on the table (jaw open)
+            return  # only measure while the cover is on the table (jaw open)
         from rclpy.duration import Duration
         from rclpy.time import Time
         try:
@@ -81,62 +87,72 @@ class AutoFlip:
         if not (80 <= r["length_mm"] <= 125 and 55 <= r["width_mm"] <= 100) or r["contrast_mm"] < MIN_CONTRAST_MM:
             self.rejected += 1
             return
-        if self.votes and np.linalg.norm(r["center_mm"] - self.votes[-1][2]) > 30:
+        if self.votes and np.linalg.norm(r["center_mm"] - self.votes[-1][2]) > 15:
             self.votes = []  # the cover moved (or another object): start over
         self.votes = (self.votes + [(r["axis"], r["contrast_mm"], r["center_mm"])])[-30:]
 
-    def heading(self):
-        """(world xy unit axis to the round end, agreement 0..1, n votes) or None."""
+    def measured(self):
+        """(world xy unit axis to the round end, centre xy mm, agreement 0..1, n) or None."""
         if len(self.votes) < MIN_VOTES:
             return None
         s = sum(c * a for a, c, _ in self.votes)
         agree = float(np.linalg.norm(s) / sum(c for _, c, _ in self.votes))
-        return s / np.linalg.norm(s), agree, len(self.votes)
+        center = np.median(np.array([m for _, _, m in self.votes]), axis=0)
+        return s / np.linalg.norm(s), center, agree, len(self.votes)
 
     def update(self):
-        """Freeze 'cover +x in tool0' when the jaw closes; forget it when the jaw opens."""
+        """Freeze the cover pose in tool0 when the jaw closes; forget it when the jaw opens."""
         if self.jaw is None:
             self.info = "UNDECIDED: no gripper state on /joint_states yet"
             return
         if self.jaw > JAW_OPEN:
-            if self.a_tool is not None:  # released (placed): next pick starts fresh
-                self.a_tool, self.votes = None, []
+            self.hand = None
             if os.path.exists(IN_HAND_PATH):  # nothing in the hand: a saved grasp is stale
                 os.remove(IN_HAND_PATH)
-            h = self.heading()
+            h = self.measured()
             self.info = ("UNDECIDED: cover not held yet; " +
-                         (f"round end seen {h[2]} times ({h[1]:.0%} agree)" if h else f"{len(self.votes)} views so far"))
+                         (f"cover seen {h[3]} times ({h[2]:.0%} agree)" if h else f"{len(self.votes)} views so far"))
             return
-        if self.a_tool is not None:
+        if self.hand is not None:
             return
-        h = self.heading()
-        if h is not None and h[1] >= MIN_AGREE:
-            R_now = self.node.lookup(self.world, self.tool0)[:3, :3]  # yaw at the grasp (lift is straight up)
-            self.a_tool = in_hand(h[0], R_now)
-            self.info = f"from {h[2]} views of the cover before the grasp ({h[1]:.0%} agree)"
+        h = self.measured()
+        if h is not None and h[2] >= MIN_AGREE:
+            T_now = self.node.lookup(self.world, self.tool0)  # the grasp pose (the arm holds still while closing)
+            a_tool = in_hand(h[0], T_now[:3, :3])
+            c_tool = T_now[:3, :3].T @ (np.array([h[1][0] / 1000, h[1][1] / 1000, T_now[2, 3]]) - T_now[:3, 3])
+            self.hand = {"a": a_tool, "c": c_tool, "info": f"{h[3]} views of the cover before the grasp ({h[2]:.0%} agree)"}
             with open(IN_HAND_PATH, "w") as f:
-                yaml.safe_dump({"a_tool": [round(float(v), 6) for v in self.a_tool], "time": time.time(),
-                                "views": h[2], "agree": round(h[1], 3)}, f)
+                yaml.safe_dump({"a_tool": [round(float(v), 6) for v in a_tool],
+                                "c_tool_m": [round(float(v), 6) for v in c_tool], "time": time.time(),
+                                "info": self.hand["info"]}, f)
             return
         saved = yaml.safe_load(open(IN_HAND_PATH)) if os.path.exists(IN_HAND_PATH) else None
-        if saved and time.time() - saved["time"] < 1800:  # planner restarted while holding
-            self.a_tool = np.array(saved["a_tool"])
-            self.info = f"from the saved grasp ({saved['views']} views, {time.strftime('%H:%M', time.localtime(saved['time']))})"
+        if saved and "c_tool_m" in saved and time.time() - saved["time"] < 1800:  # planner restarted while holding
+            self.hand = {"a": np.array(saved["a_tool"]), "c": np.array(saved["c_tool_m"]),
+                         "info": "saved grasp: " + saved["info"]}
             return
-        self.info = ("UNDECIDED: cover held, but its direction was not seen before the grasp "
+        self.info = ("UNDECIDED: cover held, but it was not seen before the grasp "
                      f"({len(self.votes)} views, {self.rejected} rejected). Keep place_planner running during the pick")
 
-    def decide(self, R_world_tool0_place, R_world_fixture):
-        """(flip or None, text)."""
+    def place(self, T_world_tool0_teach, T_world_fixture):
+        """Tool0 place pose from the measured grasp, or (None, reason). Height and tilt from teach."""
         self.update()
-        if self.a_tool is None:
+        if self.hand is None:
             return None, self.info
-        flip, cos = flip_needed(self.a_tool, R_world_tool0_place, R_world_fixture)
-        off = np.degrees(np.arccos(min(1.0, abs(cos))))
-        text = f"{'FLIP 180' if flip else 'no flip'} ({self.info}; cover long axis {off:.0f} deg off the seat axis)"
-        if off > 30:
-            text += " WARNING: > 30 deg, the taught grasp does not match the seat. Re-teach"
-        return flip, text
+        Tf = cc.inv_T(T_world_fixture) @ T_world_tool0_teach      # teach, in the fixture frame
+        a_f = Tf[:3, :3] @ self.hand["a"]
+        yaw = np.arctan2(a_f[1], a_f[0])                           # cover +x vs seat +x, if placed like teach
+        c, s = np.cos(-yaw), np.sin(-yaw)
+        R = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1.0]]) @ Tf[:3, :3]
+        off = R @ self.hand["c"]
+        Tn = cc.make_T(R, np.array([-off[0], -off[1], Tf[2, 3]]))  # cover centre over the seat centre
+        shift = np.linalg.norm(Tn[:2, 3] - Tf[:2, 3]) * 1000
+        text = (f"measured grasp: turned {np.degrees(-yaw):+.0f} deg vs teach"
+                f"{' (FLIP)' if abs(yaw) > np.pi / 2 else ''}, shifted {shift:.0f} mm ({self.hand['info']})")
+        if shift > 40:
+            return None, f"UNDECIDED: measured grasp is {shift:.0f} mm from teach, not trusted. " + text
+        return T_world_fixture @ Tn, text
+
 
 
 def T_to_dict(T):
@@ -276,15 +292,22 @@ def run(node, args, world, tool0):
         while rclpy.ok():
             T_world_fixture = lookup_fixture(node, world, args.fixture or goal["fixture_frame"])
             tool0_poses = place_targets(T_world_fixture, T_fixture_obj, grasp["T"], args.approach_m)
+            flip = False
             if auto:
-                flip, flip_text = auto.decide(tool0_poses[1][:3, :3], T_world_fixture[:3, :3])
-                flip = bool(flip)  # undecided -> not turned (and said so)
+                T_place, flip_text = auto.place(tool0_poses[1], T_world_fixture)
+                if T_place is not None:  # measured grasp: same approach/retreat offsets along the fixture +z
+                    up = T_world_fixture[:3, 2] * args.approach_m
+                    tool0_poses = [T_place.copy(), T_place, T_place.copy()]
+                    tool0_poses[0][:3, 3] += up
+                    tool0_poses[2][:3, 3] += up
+                    flip = "FLIP" in flip_text
+                # undecided -> teach pose, not turned (and said so)
             else:
                 flip = args.flip == "on"
                 flip_text = ("FLIP 180 (forced by --flip)" if flip else
                              "no flip (" + ("--no-flip" if args.flip == "off" else "auto off") + ")")
-            if flip:  # cover is held turned 180 deg vs. teach: turn the gripper 180 deg about its own axis
-                tool0_poses = [T @ np.diag([-1.0, -1.0, 1.0, 1.0]) for T in tool0_poses]
+                if flip:  # cover held turned 180 deg vs. teach: turn the gripper 180 deg about its own axis
+                    tool0_poses = [T @ np.diag([-1.0, -1.0, 1.0, 1.0]) for T in tool0_poses]
             tcp_world = [T @ T_tool0_tcp for T in tool0_poses]
             T_base_world = node.lookup(base, world)
             tcp_base = [T_base_world @ T for T in tcp_world]
@@ -311,9 +334,10 @@ def run(node, args, world, tool0):
             seat = np.round(T_world_fixture[:3, 3] * 1000, 1).tolist()
             status_pub.publish(String(data=f"seat (world) x {seat[0]} y {seat[1]} mm | {flip_text}"))
             summary = (grasp["source"] + (" + FLIP 180" if flip else ""), tuple(np.round(tcp_world[1][:3, 3] * 1000, 1)))
-            if flip_text.split(" (")[0] != checked.get("flip_text"):
-                checked["flip_text"] = flip_text.split(" (")[0]
-                print(f"  flip: {flip_text}")
+            key = flip_text.split(";")[0] if flip_text.startswith("UNDECIDED") else flip_text
+            if key != checked.get("flip_text"):
+                checked["flip_text"] = key
+                print(f"  place: {flip_text}")
             if summary != last:
                 if summary[0] != (last or (None,))[0] or not checked.get("printed"):
                     print(f"  grasp offset from {grasp['source']}; place TCP (world) {list(summary[1])} mm")

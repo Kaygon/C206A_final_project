@@ -27,6 +27,10 @@ class TrajectoryController:
         self.arms={a:ArmController(node,cfg[a]) for a in ('arm_a','arm_b')}
         self.active=False
         self.pub=None
+        # Defaults keep the original behaviour. Smooth mode (tasks/pick_and_place.py) shortens the holds.
+        self.hold_before=1.     # s at curve(0) before moving
+        self.hold_after=2.      # s at most after the curve ends (leaves early once the arm has arrived)
+        self.max_rate=None      # rad/s of the curve; if set, the per-tick step check scales with the tick time
     def request(self,endpoint,body):
         a=self.cfg['arm_b']; req=urllib.request.Request(a['url'].rstrip('/')+'/api/v1/'+endpoint,data=json.dumps(body).encode(),method='POST',headers={'Authorization':'Bearer '+a['token'],'robot_kind':'live','Content-Type':'application/json'})
         with urllib.request.urlopen(req,timeout=3) as response: return response.read()
@@ -65,17 +69,20 @@ class TrajectoryController:
             self.active=True  # stop attempted even if HTTP start result is uncertain
             self.request('external-control/start',{'controlledBy':'rosJazzy','streamType':'joints'})
             # Drain callbacks and require fresh samples before movement.
-            start=time.monotonic(); previous=start
+            start=time.monotonic(); previous=start; hb=self.hold_before; end_q=curve(duration)
             while rclpy.ok():
-                now=time.monotonic(); elapsed=now-start
-                if now-previous>.05: raise RuntimeError('Streaming loop missed 50 ms deadline')
+                now=time.monotonic(); elapsed=now-start; dt=now-previous
+                if dt>.05: raise RuntimeError('Streaming loop missed 50 ms deadline')
                 previous=now
                 rclpy.spin_once(self.node,timeout_sec=0)
-                self.verify(last,initial=elapsed<1.)
-                q=curve(np.clip(elapsed-1.,0.,duration))
-                if np.max(np.abs(q-last))>.004: raise RuntimeError('Command increment too large')
+                self.verify(last,initial=elapsed<min(hb,1.))
+                q=curve(np.clip(elapsed-hb,0.,duration))
+                # A late tick only means a proportionally larger step of the same smooth curve.
+                step_cap=.004 if self.max_rate is None else max(.004,1.5*self.max_rate*dt)
+                if np.max(np.abs(q-last))>step_cap: raise RuntimeError('Command increment too large')
                 self.publish(q); last=q
-                if elapsed>=duration+2.: break
+                if elapsed>=duration+hb+self.hold_after: break
+                if elapsed>=duration+hb+.15 and np.max(np.abs(self.snapshot('arm_b')[0]-end_q))<=.004: break
                 time.sleep(max(0.,.005-(time.monotonic()-now)))
             if not rclpy.ok(): raise RuntimeError('ROS shutdown during execution')
             actual,_=self.snapshot('arm_b')

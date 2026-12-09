@@ -17,7 +17,8 @@ class RemainingController(TrajectoryController):
         p='sb_shoulder45_bimanual_arm_b'; self.frozen=dict(self.frozen)
         for i,v in enumerate(q): self.frozen[p+'_joint'+str(i)]=float(v)
         self.frozen[p+'_gripper_width_joint']=float(g)
-    def acquire(self,seconds=1.5):
+    def acquire(self,seconds=None):
+        seconds=getattr(self,'acquire_s',1.5) if seconds is None else seconds
         end=time.monotonic()+seconds
         while rclpy.ok() and time.monotonic()<end: rclpy.spin_once(self.node,timeout_sec=.005)
         self.verify(initial=True)
@@ -49,13 +50,13 @@ class RemainingController(TrajectoryController):
                 if np.max(np.abs(qa-ra))>.003 or abs(ga-rg)>.01 or np.max(np.abs(qb-q0))>.03: raise RuntimeError('Arm/standby gripper moved unexpectedly')
                 if not sent and abs(g-g0)>.01: raise RuntimeError('Gripper changed before command')
                 self.publish(q0)
-                if elapsed>=1. and not sent:
+                if elapsed>=self.hold_before and not sent:
                     if gp.get_subscription_count()==0: raise RuntimeError('No gripper command subscriber')
                     gp.publish(Float64MultiArray(data=[float(target),float(speed)])); sent=True; stable_since=now; anchor=g
                 if sent:
                     if g<target-.02 or g>g0+.02: raise RuntimeError('Unexpected jaw travel')
                     if abs(g-anchor)>.003: stable_since=now; anchor=g
-                    if window[0]<=g<=window[1] and now-stable_since>=.8 and elapsed>=2.: result=g; break
+                    if window[0]<=g<=window[1] and now-stable_since>=.8 and elapsed>=self.hold_before+1.: result=g; break
                     if elapsed>=timeout+1.: raise RuntimeError('Jaw did not settle in expected window; inspect manually')
                 time.sleep(max(0.,.005-(time.monotonic()-now)))
             if result is None: raise RuntimeError('Gripper stage interrupted')
