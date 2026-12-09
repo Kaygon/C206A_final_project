@@ -314,6 +314,9 @@ def main():
                         help="rim height from the touch-off (default) or from depth")
     parser.add_argument("--save", action="store_true", help="save as place_fixture in camera_calibration.yaml")
     parser.add_argument("--name", default="place_fixture")
+    parser.add_argument("--max-save-mm", type=float, default=1.5,
+                        help="--save refuses a match worse than this (mean edge distance); --force overrides")
+    parser.add_argument("--force", action="store_true")
     args = parser.parse_args()
 
     meta, depth, bgr = load_capture(args.capture)
@@ -350,6 +353,10 @@ def main():
     for i, h in enumerate(holes_world):
         print(f"  predicted hole {i}: world {np.round(h, 1).tolist()} mm")
     print(f"check {path}: green = template, red circles = template holes, magenta = dark spots found, yellow = edges")
+    if args.save and r["score_mm"] > args.max_save_mm and not args.force:
+        print(f"NOT SAVED: match {r['score_mm']:.2f} mm is worse than {args.max_save_mm} mm (a wrong match). "
+              f"Check {path}; capture again with the whole seat in view and the cover off it.")
+        raise SystemExit(2)
     if args.save:
         import calib_common as cc
         world = cc.load_config()["world_frame"]

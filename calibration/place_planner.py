@@ -80,6 +80,9 @@ class AutoFlip:
         rec = np.frombuffer(bytes(msg.data), dtype=np.dtype({"names": ["x", "y", "z"], "formats": ["<f4"] * 3,
                                                             "offsets": [0, 4, 8], "itemsize": msg.point_step}))
         P = np.column_stack([rec["x"], rec["y"], rec["z"]]).astype(float) @ T[:3, :3].T + T[:3, 3]
+        if not 0.03 <= float(np.median(P[:, 2])) <= 0.15:  # not lying on the table (engine, arm, ...)
+            self.rejected += 1
+            return
         try:
             r = heading_xy(P[:, :2])
         except ValueError:

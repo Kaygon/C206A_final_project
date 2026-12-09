@@ -61,6 +61,8 @@ def main():
     p.add_argument('--height', type=float, default=None, help='camera height above the target (m); cover 0.28, engine 0.35')
     p.add_argument('--xy', type=float, nargs=2, help='cover centre in world (mm) instead of SAM3')
     p.add_argument('--cover-z', type=float, default=.083, help='cover top height in world (m), used with --xy')
+    p.add_argument('--cover-zmin', type=float, default=.03, help='SAM3 detections lower than this (m) are ignored')
+    p.add_argument('--cover-zmax', type=float, default=.15, help='SAM3 detections higher than this (m) are not on the table')
     p.add_argument('--velocity', type=float, default=.25)
     p.add_argument('--acceleration', type=float, default=.40)
     p.add_argument('--max-travel-deg', type=float, default=120., help='refuse bigger joint moves')
@@ -80,8 +82,8 @@ def main():
     rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
     node = Node('look_at_cover')
     buf = Buffer(cache_time=Duration(seconds=30.))
-    TransformListener(buf, node, spin_thread=True)  # tf on its own thread: keeps the streaming loop fast
-    seen = []
+    tfl = TransformListener(buf, node)
+    seen, rejected = [], []
 
     def on_cloud(msg):
         if msg.width < 50:
@@ -93,8 +95,11 @@ def main():
             return
         P = cloud_xyz(msg) @ T[:3, :3].T + T[:3, 3]
         size = np.ptp(P[:, :2], axis=0) * 1000
-        if 40 <= size.max() <= 160:  # roughly cover-sized (far views are noisy)
+        z = float(np.median(P[:, 2]))
+        if 40 <= size.max() <= 160 and a.cover_zmin <= z <= a.cover_zmax:  # cover-sized, lying on the table
             seen.append((np.median(P, axis=0), len(P)))
+        else:
+            rejected.append((size.max(), z))
     seat = (yaml.safe_load(open('calibration/camera_calibration.yaml')) or {}).get('place_fixture')
     if a.target == 'engine' and a.xy is None:
         if seat is None:
@@ -121,7 +126,10 @@ def main():
             src = 'last matched seat' if a.target == 'engine' else 'given --xy'
         else:
             if len(seen) < 3:
-                raise RuntimeError('SAM3 did not report the cover (/grasp/object_cloud). Is SAM3 running and the cover in view?')
+                hint = (f' Ignored {len(rejected)} detections not on the table (last: {rejected[-1][0]:.0f} mm wide at '
+                        f'z {rejected[-1][1] * 1000:.0f} mm).' if rejected else '')
+                raise RuntimeError('SAM3 did not report a cover lying on the table.' + hint +
+                                   ' Move the camera so the cover is in view, or give --xy X Y (mm)')
             pts = np.array([s[0] for s in seen[-4:]])
             if np.max(np.ptp(pts[:, :2], axis=0)) > .03:
                 raise RuntimeError(f'Cover position not stable between views ({np.ptp(pts[:, :2], axis=0) * 1000} mm): '
@@ -200,6 +208,10 @@ def main():
             return
         if not a.yes:
             gate(node, 'START')
+        try:
+            tfl.unregister()  # no tf callbacks inside the 5 ms streaming loop
+        except Exception:
+            pass
         c.hold_before, c.hold_after, c.acquire_s, c.max_rate = .3, 2., .3, limits.execution_velocity
         c.acquire()
         c.move(curve, dur)
