@@ -7,7 +7,9 @@ order [pre-grasp, grasp, lift]. No controller clients or motion commands.
 """
 import copy
 import time
+import os
 import numpy as np
+import yaml
 from scipy.spatial.transform import Rotation
 import rclpy
 from rclpy.node import Node
@@ -34,7 +36,10 @@ class GraspPoseTransformer(Node):
         self.declare_parameter('lift_mm', 100.0)
         self.declare_parameter('max_age_s', 5.0)
         self.declare_parameter('depth_correction_mm', 0.0)  # + = grasp deeper along the approach (measured bias)
-        self.declare_parameter('lateral_correction_mm', 0.0)  # shift along the TCP x (jaw closing) axis; from tasks.check_place
+        self.declare_parameter('lateral_correction_mm', 0.0)  # manual shift along the TCP x (jaw closing) axis
+        # auto_center: also add the shift learned by place_planner (calibration/grasp_center.yaml) from how far off the
+        # jaw centre the cover was when the jaw closed, so both fingers touch together. Updated after every grasp.
+        self.declare_parameter('auto_center', True)
         self.base = self.get_parameter('base_frame').value
         self.pre = self.get_parameter('pregrasp_mm').value / 1000.0
         self.lift = self.get_parameter('lift_mm').value / 1000.0
@@ -57,6 +62,10 @@ class GraspPoseTransformer(Node):
         self.published = None
         self.latest_key = None
         self.active = False
+        self.auto_center = bool(self.get_parameter('auto_center').value)
+        self.center_file = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+                                        'calibration', 'grasp_center.yaml')
+        self.center_mtime, self.learned = None, 0.0
         self.timer = self.create_timer(0.1, self.update)
         self.get_logger().info(f'Visualization only: /grasp/base_waypoints in {self.base}; depth correction {self.depth*1000:+.1f} mm, lateral correction {self.lateral*1000:+.1f} mm (TCP x)')
 
@@ -146,8 +155,28 @@ class GraspPoseTransformer(Node):
             self.tcp = None
             self.invalidate()
 
+    def read_center(self):
+        """Learned centring shift (m) from place_planner, re-read when the file changes."""
+        if not self.auto_center:
+            return
+        try:
+            m = os.path.getmtime(self.center_file)
+        except OSError:
+            return
+        if m == self.center_mtime:
+            return
+        self.center_mtime = m
+        try:
+            v = float((yaml.safe_load(open(self.center_file)) or {}).get('lateral_mm', 0.0))
+        except Exception:
+            return
+        self.learned = float(np.clip(v, -10.0, 10.0)) / 1000.0
+        self.get_logger().info(f'auto centre: grasp shifted {self.learned*1000:+.1f} mm along TCP x (learned) '
+                               f'+ {self.lateral*1000:+.1f} mm (manual)')
+
     def update(self):
         """Retry exact-time TF without blocking the listener's executor."""
+        self.read_center()
         now = self.get_clock().now().nanoseconds
         if self.published is not None:
             sec, ns, _ = self.published
@@ -177,7 +206,7 @@ class GraspPoseTransformer(Node):
             R_cg = self.matrix(p.orientation)
             p_cg = self.vector(p.position)
             n_c = self.matrix(self.table.pose.orientation)[:,2]
-            positions, R_bg = self.waypoints(R_bc,t_bc,R_cg,p_cg,n_c,self.pre,self.lift,self.depth,self.lateral)
+            positions, R_bg = self.waypoints(R_bc,t_bc,R_cg,p_cg,n_c,self.pre,self.lift,self.depth,self.lateral+self.learned)
             out = PoseArray(header=Header(frame_id=self.base,stamp=header.stamp),poses=[self.pose(x,R_bg) for x in positions])
             self.pub.publish(out)
             self.published = key

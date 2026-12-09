@@ -29,4 +29,5 @@ calibration/last_cover_in_hand.yaml
 calibration/camera_calibration.yaml.before_auto
 calibration/scene_latest.yaml
 calibration/place_errors.yaml
+calibration/grasp_center.yaml
 calibration/last_place.yaml

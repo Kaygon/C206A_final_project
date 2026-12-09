@@ -42,6 +42,34 @@ from cover_heading import heading_xy, in_hand
 
 GOAL_PATH = os.path.join(cc.FOLDER, "place_goal.yaml")
 IN_HAND_PATH = os.path.join(cc.FOLDER, "last_cover_in_hand.yaml")
+CENTER_PATH = os.path.join(cc.FOLDER, "grasp_center.yaml")     # learned grasp centring, read by grasp_pose_transformer
+ERRORS_PATH = os.path.join(cc.FOLDER, "place_errors.yaml")     # written by tasks.check_place
+LEARN_RUNS = 5
+
+
+def learn_center(seen_mm):
+    """After a grasp: the cover was seen_mm off the jaw centre (TCP x) with the shift then in use. Store
+    applied+seen and set the shift to the median of the last runs, so the next grasp is centred."""
+    d = (yaml.safe_load(open(CENTER_PATH)) if os.path.exists(CENTER_PATH) else None) or {}
+    applied = float(d.get("lateral_mm", 0.0))
+    hist = (d.get("history_mm") or []) + [round(applied + seen_mm, 1)]
+    hist = hist[-10:]
+    new = float(np.clip(np.median(hist[-LEARN_RUNS:]), -10.0, 10.0))
+    with open(CENTER_PATH, "w") as f:
+        yaml.safe_dump({"lateral_mm": round(new, 1), "history_mm": hist, "time": time.strftime("%Y-%m-%d %H:%M:%S")}, f)
+    return applied, new
+
+
+def learned_hand_offset():
+    """Median in-hand offset (TCP x, y mm) of the last placements measured by tasks.check_place."""
+    try:
+        runs = yaml.safe_load(open(ERRORS_PATH)) or []
+    except OSError:
+        return [0.0, 0.0], 0
+    sl = [[r["slide_x_mm"], r["slide_y_mm"]] for r in runs if "slide_x_mm" in r][-LEARN_RUNS:]
+    if not sl:
+        return [0.0, 0.0], 0
+    return [float(np.clip(v, -15, 15)) for v in np.median(sl, axis=0)], len(sl)
 STARTER = os.path.dirname(cc.FOLDER)
 JAW = "sb_shoulder45_bimanual_{arm}_gripper_width_joint"
 JAW_OPEN = 0.95        # same threshold as tasks/full_place.py
@@ -132,9 +160,10 @@ class AutoFlip:
                 slide = float((c_tool - self.T_tool0_tcp[:3, 3]) @ x)
                 c_tool = c_tool - slide * x
                 info += f"; jaws centred it: seen {slide * 1000:+.1f} mm along the jaw axis"
-                print(f"  grasp: the cover was {slide * 1000:+.1f} mm off the jaw centre (TCP x) when the jaw closed; "
-                      f"the place assumes the jaws centred it. If this repeats, set the grasp transformer's "
-                      f"lateral_correction_mm to about {slide * 1000:+.0f}", flush=True)
+                if abs(slide) < .012:  # larger = a bad view, not a calibration error
+                    applied, new = learn_center(slide * 1000)
+                    print(f"  grasp: cover {slide * 1000:+.1f} mm off the jaw centre (TCP x) with {applied:+.1f} mm auto "
+                          f"centring; next grasps use {new:+.1f} mm (grasp_pose_transformer picks it up)", flush=True)
             self.hand = {"a": a_tool, "c": c_tool, "info": info}
             with open(IN_HAND_PATH, "w") as f:
                 yaml.safe_dump({"a_tool": [round(float(v), 6) for v in a_tool],
@@ -343,6 +372,11 @@ def run(node, args, world, tool0):
                              "no flip (" + ("--no-flip" if args.flip == "off" else "auto off") + ")")
                 if flip:  # cover held turned 180 deg vs. teach: turn the gripper 180 deg about its own axis
                     tool0_poses = [T @ np.diag([-1.0, -1.0, 1.0, 1.0]) for T in tool0_poses]
+            if args.auto_hand:
+                ho, _ = learned_hand_offset()
+                if ho != args.hand_offset_mm:
+                    print(f"  hand offset updated: {ho[0]:+.1f} / {ho[1]:+.1f} mm (TCP x / y)", flush=True)
+                    args.hand_offset_mm = ho
             if args.hand_offset_mm != [0.0, 0.0]:  # cover sits this far (TCP x, y) from where the camera saw it
                 shift = np.eye(4)
                 shift[:2, 3] = -np.array(args.hand_offset_mm) / 1000
@@ -429,8 +463,9 @@ def main():
     parser.add_argument("--arm", default="arm_b")
     parser.add_argument("--fixture", default="place_fixture")
     parser.add_argument("--approach-m", type=float, default=0.10)
-    parser.add_argument("--hand-offset-mm", type=float, nargs=2, default=[0.0, 0.0], metavar=("BX", "BY"),
-                        help="cover offset in the hand, TCP x (jaw axis) / y, mm, from tasks.check_place; follows flips")
+    parser.add_argument("--hand-offset-mm", type=float, nargs=2, default=None, metavar=("BX", "BY"),
+                        help="fixed cover offset in the hand, TCP x (jaw axis) / y, mm; follows flips. Default: learned "
+                             "automatically from the last tasks.check_place measurements")
     parser.add_argument("--offset-mm", type=float, nargs=2, default=[0.0, 0.0], metavar=("DX", "DY"),
                         help="shift the place along the seat x (round end) / y axes, mm (from tasks.check_place)")
     parser.add_argument("--yaw-offset-deg", type=float, default=0.0,
@@ -453,10 +488,15 @@ def main():
         parser.error("--lower-mm must be 0-10 (more pushes the cover into the pins: no force control)")
     if max(abs(v) for v in args.offset_mm) > 15 or abs(args.yaw_offset_deg) > 10:
         parser.error("--offset-mm up to 15 mm and --yaw-offset-deg up to 10 deg: a bigger error is a wrong match, not an offset")
-    if max(abs(v) for v in args.hand_offset_mm) > 15:
+    args.auto_hand = args.hand_offset_mm is None
+    if args.auto_hand:
+        args.hand_offset_mm, n = learned_hand_offset()
+        print(f"  hand offset: AUTO, {args.hand_offset_mm[0]:+.1f} / {args.hand_offset_mm[1]:+.1f} mm (TCP x / y) from the "
+              f"last {n} check_place runs; updates after every check_place")
+    elif max(abs(v) for v in args.hand_offset_mm) > 15:
         parser.error("--hand-offset-mm up to 15 mm")
-    if args.hand_offset_mm != [0.0, 0.0]:
-        print(f"  hand offset: cover {args.hand_offset_mm[0]:+.1f} mm along TCP x, {args.hand_offset_mm[1]:+.1f} mm along TCP y")
+    else:
+        print(f"  hand offset: FIXED, cover {args.hand_offset_mm[0]:+.1f} mm along TCP x, {args.hand_offset_mm[1]:+.1f} mm along TCP y")
     if args.offset_mm != [0.0, 0.0] or args.yaw_offset_deg:
         print(f"  placement correction: {args.offset_mm[0]:+.1f} mm x, {args.offset_mm[1]:+.1f} mm y, "
               f"{args.yaw_offset_deg:+.1f} deg (seat frame)")
