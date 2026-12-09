@@ -12,7 +12,8 @@ WHERE they are comes from each pixel's camera ray hitting the known table height
 pixel's height). The overview camera sees the table at ~20 deg, where its depth is ~8 cm off but its
 pixel rays agree with the calibration board to ~2 px (1-2 cm on the table).
 
-  cover  = thin blob (top 6-30 mm), footprint ~98 x 74 mm (part of it may be missing in depth)
+  cover  = BRIGHT (silver on the black table) patch, ~98 x 74 mm, lying on the table (depth height
+           -15..30 mm, the cover's own depth is often missing). Falls back to a thin depth blob.
   engine = blob 80-250 mm tall, 150-700 mm long; its upper part is used
 Writes scene.yaml + scene.jpg into the capture and calibration/scene_latest.yaml, which
 tasks.look_at_cover reads (--target engine / cover) to move the wrist camera above each object.
@@ -78,7 +79,51 @@ def find_blobs(depth, K, T, table_z, min_mm=5.0, max_mm=300.0, min_area_px=150):
     return out, labels, tilt
 
 
-def classify(blobs):
+def in_area(xy_mm, area):
+    return area[0] <= xy_mm[0] <= area[1] and area[2] <= xy_mm[1] <= area[3]
+
+
+def bright_cover(bgr, depth, K, T, table_z, area, labels_shape=None):
+    """Silver cover on the black table: bright, grey, cover-sized, lying on the table."""
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY).astype(float)
+    sat = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)[..., 1]
+    XY, ahead = table_xy(depth, K, T, table_z + 0.007, np.zeros(depth.shape))
+    xmm, ymm = XY[..., 0] * 1000, XY[..., 1] * 1000
+    work = ahead & (xmm > area[0]) & (xmm < area[1]) & (ymm > area[2]) & (ymm < area[3])
+    table_gray = float(np.median(gray[work]))
+    mask = (work & (gray > table_gray + 45) & (sat < 70)).astype(np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
+    P = back_project(depth, K)
+    valid = np.isfinite(depth) & (depth > 0.1) & (depth < 2.5)
+    pts = P[valid]
+    n, d = ransac_plane(pts[np.random.default_rng(1).choice(len(pts), min(len(pts), 60000), replace=False)],
+                        threshold=0.006, iterations=800)
+    height = np.full(depth.shape, np.nan)
+    height[valid] = (pts @ n + d) * 1000
+    found = []
+    for i in range(1, count):
+        if stats[i, cv2.CC_STAT_AREA] < 60:
+            continue
+        sel = labels == i
+        rect = cv2.minAreaRect((XY[sel] * 1000).astype(np.float32))
+        size = sorted(rect[1], reverse=True)
+        h = float(np.nanmedian(height[sel])) if np.isfinite(height[sel]).any() else 0.0
+        ok = 75 <= size[0] <= 135 and 45 <= size[1] <= 105 and -15 <= h <= 30
+        print(f"  bright patch: {sel.sum():5d} px, {size[0]:.0f} x {size[1]:.0f} mm, height {h:5.1f} mm, "
+              f"world [{rect[0][0]:.0f}, {rect[0][1]:.0f}] mm{'  <- cover-like' if ok else ''}")
+        if ok:
+            found.append({"label": i, "pixels": int(sel.sum()), "top_mm": max(h, 0.0) + 14.0,
+                          "center_xy_mm": [float(rect[0][0]), float(rect[0][1])], "size_mm": [float(v) for v in size],
+                          "contrast": float(gray[sel].mean() - table_gray), "mask": sel})
+    if not found:
+        return None
+    return min(found, key=lambda b: abs(b["size_mm"][0] - 100) + abs(b["size_mm"][1] - 76) - 0.3 * b["contrast"])
+
+
+def classify(blobs, area):
+    blobs = [b for b in blobs if in_area(b["center_xy_mm"], area)]
     cover = [b for b in blobs if 6 <= b["top_mm"] <= 30 and 70 <= b["size_mm"][0] <= 130 and 40 <= b["size_mm"][1] <= 100]
     engine = [b for b in blobs if 80 <= b["top_mm"] <= 250 and 150 <= b["size_mm"][0] <= 700]
     cover = min(cover, key=lambda b: abs(b["size_mm"][0] - 98.0)) if cover else None
@@ -102,6 +147,8 @@ def main():
     parser.add_argument("folder", nargs="?", help="overview capture (default: newest overview_* capture)")
     parser.add_argument("--capture", action="store_true", help="take a fresh overview picture first")
     parser.add_argument("--table-z", type=float, default=0.082, help="table top in world (m); board samples say ~0.082")
+    parser.add_argument("--area", type=float, nargs=4, default=[300, 1500, 150, 1550], metavar=("XMIN", "XMAX", "YMIN", "YMAX"),
+                        help="only look for the cover and engine inside this world box (mm): the arms' work area")
     args = parser.parse_args()
     if args.capture:
         folder = capture()
@@ -120,7 +167,10 @@ def main():
         print(f"  blob {b['label']:3d}: {b['pixels']:6d} px, top {b['top_mm']:5.1f} mm, "
               f"footprint {b['size_mm'][0]:.0f} x {b['size_mm'][1]:.0f} mm, "
               f"centre world [{b['center_xy_mm'][0]:.0f}, {b['center_xy_mm'][1]:.0f}] mm")
-    cover, engine = classify(blobs)
+    cover, engine = classify(blobs, args.area)
+    bright = bright_cover(bgr, depth, K, T, args.table_z, args.area) if bgr is not None else None
+    if bright is not None:
+        cover = bright
     result = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "stamp": time.time(),
               "source": os.path.abspath(folder), "table_z_mm": round(args.table_z * 1000, 1)}
     view = bgr.copy() if bgr is not None else np.zeros(depth.shape + (3,), np.uint8)
@@ -135,7 +185,7 @@ def main():
                         "size_mm": [round(v, 1) for v in b["size_mm"]]}
         print(f"{name}: world x {xy[0]:.0f} y {xy[1]:.0f} mm, top {b['top_mm']:.0f} mm above the table, "
               f"footprint {b['size_mm'][0]:.0f} x {b['size_mm'][1]:.0f} mm")
-        sel = labels == b["label"]
+        sel = b["mask"] if "mask" in b else labels == b["label"]
         view[sel] = (0.5 * view[sel] + np.array(color) * 0.5).astype(np.uint8)
     with open(os.path.join(folder, "scene.yaml"), "w") as f:
         yaml.safe_dump(result, f, sort_keys=False)
