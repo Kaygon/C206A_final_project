@@ -56,6 +56,7 @@ def chain(*segments):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--execute', action='store_true')
+    p.add_argument('--yes', action='store_true', help='skip the START prompt (already authorized by tasks.auto_demo)')
     p.add_argument('--close-target', type=float, default=.82)
     p.add_argument('--contact-window', type=float, nargs=2, default=[.83, .90])
     p.add_argument('--gripper-speed', type=float, default=.1)
@@ -72,7 +73,7 @@ def main():
     limits = MotionLimits(a.velocity, a.acceleration, a.speed_scale)
     if not 0 <= a.close_target <= a.contact_window[0] <= a.contact_window[1] < .99 or not 0 < a.gripper_speed <= .2:
         p.error('Invalid jaw parameters')
-    if a.execute and not sys.stdin.isatty():
+    if a.execute and not a.yes and not sys.stdin.isatty():
         p.error('Physical execution requires an interactive terminal')
     urdf = str(Path(a.urdf).resolve())
     limits.check_urdf(urdf, RobotKinematics(urdf, 'arm_b_base', 'arm_b_tcp').names)
@@ -110,7 +111,8 @@ def main():
         node.create_subscription(PoseArray, '/place/base_waypoints', lambda m: got.update(wp=(time.time(), m)), latched)
         node.create_subscription(String, '/place/status', lambda m: got.update(status=(time.time(), m.data)), latched)
         print('Watch arm A, the engine and cables. Hold the E-stop.', flush=True)
-        gate(node, 'START')
+        if not a.yes:
+            gate(node, 'START')
         plan.verify_file(fresh=True)
 
         c = PlaceController(node, cfg, plan.state)

@@ -202,6 +202,11 @@ def fill_pose(pose, T):
 
 
 def lookup_fixture(node, world, name):
+    """The seat pose. Read from camera_calibration.yaml every time, so a new fixture_match --save is used
+    at once (no publish_calib restart). Falls back to tf if the file has no entry."""
+    entry = (yaml.safe_load(open(cc.RESULT_PATH)) or {}).get(name)
+    if entry and entry.get("parent") == world:
+        return cc.make_T(cc.quat_to_matrix(*entry["rotation_xyzw"]), np.array(entry["translation"], float))
     try:
         return node.lookup(world, name, timeout_s=2.0)
     except Exception:

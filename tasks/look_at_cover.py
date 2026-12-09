@@ -1,4 +1,8 @@
-"""Move Arm B so its wrist camera looks straight down at the cover from --height (default 0.28 m).
+"""Move Arm B so its wrist camera looks straight down at the cover (or, --target engine, the seat).
+
+Cover: from SAM3 (/grasp/object_cloud) or --xy, camera --height above (default 0.28 m).
+Engine: the last matched seat (place_fixture in calibration/camera_calibration.yaml) or --xy,
+camera 0.35 m above, for capture_view + fixture_match.
 
 Where the cover is comes from SAM3 (/grasp/object_cloud, even from far away: only the centre is used),
 or from --xy X Y (world, mm, e.g. from calibration/scene_locate.py).
@@ -52,7 +56,9 @@ def cloud_xyz(msg):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--execute', action='store_true')
-    p.add_argument('--height', type=float, default=.28, help='camera height above the cover top (m)')
+    p.add_argument('--target', choices=['cover', 'engine'], default='cover')
+    p.add_argument('--yes', action='store_true', help='skip the START prompt (already authorized by tasks.auto_demo)')
+    p.add_argument('--height', type=float, default=None, help='camera height above the target (m); cover 0.28, engine 0.35')
     p.add_argument('--xy', type=float, nargs=2, help='cover centre in world (mm) instead of SAM3')
     p.add_argument('--cover-z', type=float, default=.083, help='cover top height in world (m), used with --xy')
     p.add_argument('--velocity', type=float, default=.25)
@@ -61,7 +67,9 @@ def main():
     p.add_argument('--urdf', default='urdf/cell_robotiq.urdf')
     p.add_argument('--config', default='config.yaml')
     a = p.parse_args()
-    if a.execute and not sys.stdin.isatty():
+    if a.height is None:
+        a.height = .28 if a.target == 'cover' else .35
+    if a.execute and not a.yes and not sys.stdin.isatty():
         p.error('Physical execution requires an interactive terminal')
     limits = MotionLimits(a.velocity, a.acceleration, 1.)
     model = RobotKinematics(a.urdf, 'arm_b_base', 'arm_b_tcp')
@@ -87,6 +95,13 @@ def main():
         size = np.ptp(P[:, :2], axis=0) * 1000
         if 40 <= size.max() <= 160:  # roughly cover-sized (far views are noisy)
             seen.append((np.median(P, axis=0), len(P)))
+    seat = (yaml.safe_load(open('calibration/camera_calibration.yaml')) or {}).get('place_fixture')
+    if a.target == 'engine' and a.xy is None:
+        if seat is None:
+            raise SystemExit('No place_fixture in calibration/camera_calibration.yaml: give --xy X Y (mm)')
+        a.xy = [v * 1000 for v in seat['translation'][:2]]
+    if a.target == 'engine':
+        a.cover_z = seat['translation'][2] if seat else .186
     if a.xy is None:
         node.create_subscription(PointCloud2, '/grasp/object_cloud', on_cloud, 5)
     try:
@@ -100,7 +115,7 @@ def main():
                 break
         if a.xy is not None:
             target = np.array([a.xy[0] / 1000, a.xy[1] / 1000, np.nan])
-            src = 'given --xy'
+            src = 'last matched seat' if a.target == 'engine' else 'given --xy'
         else:
             if len(seen) < 3:
                 raise RuntimeError('SAM3 did not report the cover (/grasp/object_cloud). Is SAM3 running and the cover in view?')
@@ -151,9 +166,9 @@ def main():
         curve, dur = stage_curve(traj, 0, 1.)
         z_path = np.array([(np.linalg.inv(T_bw) @ T)[2, 3] for T in traj.tcp])  # TCP height in world
         dip = min(z_path[0], z_path[-1]) - z_path.min()
-        print(f'Cover (world, from {src}): x {target[0] * 1000:.0f} y {target[1] * 1000:.0f} z {target[2] * 1000:.0f} mm', flush=True)
+        print(f'{a.target.capitalize()} (world, from {src}): x {target[0] * 1000:.0f} y {target[1] * 1000:.0f} z {target[2] * 1000:.0f} mm', flush=True)
         print(f'Camera now x {T_wc[0, 3] * 1000:.0f} y {T_wc[1, 3] * 1000:.0f} z {T_wc[2, 3] * 1000:.0f} mm -> '
-              f'goal {a.height * 100:.0f} cm straight above the cover', flush=True)
+              f'goal {a.height * 100:.0f} cm straight above the {a.target}', flush=True)
         print(f'Joint move {dur:.1f} s, largest joint travel {travel:.0f} deg, end (deg) '
               f'{np.round(np.degrees(q1), 1).tolist()}. NOT collision checked.', flush=True)
         print(f'TCP lowest on the way {dip * 1000:.0f} mm below the lower end point.', flush=True)
@@ -164,11 +179,12 @@ def main():
         if not a.execute:
             print('READ ONLY (no --execute). No robot commands.', flush=True)
             return
-        gate(node, 'START')
+        if not a.yes:
+            gate(node, 'START')
         c.hold_before, c.hold_after, c.acquire_s, c.max_rate = .3, 2., .3, limits.execution_velocity
         c.acquire()
         c.move(curve, dur)
-        print('Camera above the cover. Check SAM3: thousands of points, object ~98 x 75 mm.', flush=True)
+        print(f'Camera above the {a.target}.', flush=True)
     except KeyboardInterrupt:
         print('Interrupted. Inspect robot.', flush=True)
     finally:
