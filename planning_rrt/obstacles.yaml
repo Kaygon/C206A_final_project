@@ -103,25 +103,35 @@ obstacles:
     size: [0.200, 0.200, 0.080]
 
   # ---- Wrist cameras: wider body and bracket (not in the URDF) ----------
-  # The URDF camera box is 37 x 57 x 32 mm. A ZED X Mini is about 94 mm
-  # wide (from memory, not from a datasheet I could open). y is the
-  # direction between the two lenses.
+  # The URDF camera box is 37 x 57 x 32 mm. Frame camera_center:
+  # x = viewing direction (along the gripper axis toward the fingers,
+  # tilted about 14 deg inward), y = line through the two lenses,
+  # z = radially away from the gripper axis.
+  # Arm B, read from photos (+/- 3 to 10 mm): housing 50 mm along x
+  # (bracket underside to bottom), 40 mm along z. y is NOT measured
+  # yet: 94 mm used (ZED X Mini width from memory, no datasheet).
+  # Each side + 12 mm for the CAD / hand-eye disagreement.
   - name: arm_b_camera_body
     UNMEASURED: true
     type: box
     frame: arm_b_wrist_camera_camera_center
-    xyz: [0.0, 0.0, 0.0]
+    xyz: [0.003, 0.0, 0.0]
     rpy_deg: [0, 0, 0]
-    size: [0.045, 0.100, 0.040]
-  # Bracket between the flange and the camera. In arm_b_tool0 the camera
-  # centre is near (0.004, -0.100, 0.031).
+    size: [0.075, 0.120, 0.064]
+  # Bracket between the flange and the camera. Frame arm_b_tool0:
+  # z = gripper axis toward the fingers (flange face at z = 0), the
+  # camera centre is near (0.004, -0.099, 0.032).
+  # Arm B, from photos: plate 10 mm thick (z), about 30 mm wide (x),
+  # reaching about 85 mm beyond the gripper coupling edge (-y);
+  # connector 22 mm behind the plate (-z).
+  # Box: x +-30, y -130..0, z -40..+20 mm. The cable is NOT covered.
   - name: arm_b_camera_bracket
     UNMEASURED: true
     type: box
     frame: arm_b_tool0
-    xyz: [0.0, -0.055, 0.020]
+    xyz: [0.0, -0.065, -0.010]
     rpy_deg: [0, 0, 0]
-    size: [0.060, 0.130, 0.070]
+    size: [0.060, 0.130, 0.060]
   - name: arm_a_camera_body
     UNMEASURED: true
     type: box
