@@ -188,6 +188,8 @@ def main():
               f"footprint {b['size_mm'][0]:.0f} x {b['size_mm'][1]:.0f} mm, "
               f"centre world [{b['center_xy_mm'][0]:.0f}, {b['center_xy_mm'][1]:.0f}] mm")
     cover, engine = classify(blobs, args.area)
+    if engine is not None and engine["size_mm"][0] > 600:  # merged with arm B / the frame / cables: too big
+        engine = None
     if engine is None:
         # the engine touches something taller in the picture (arm B hanging over it, the robot base, cables), so
         # it is part of a bigger blob: look again only at its top layer (85-165 mm above the table)
@@ -231,9 +233,11 @@ def main():
     with open(os.path.join(folder, "scene.yaml"), "w") as f:
         yaml.safe_dump(result, f, sort_keys=False)
     cv2.imwrite(os.path.join(folder, "scene.jpg"), view)
-    if cover is None or engine is None:
-        print(f"NOT saved as the latest scene (something missing). Check {folder}/scene.jpg")
+    if cover is None:
+        print(f"NOT saved as the latest scene (no cover). Check {folder}/scene.jpg")
         sys.exit(1)
+    if engine is None:
+        print("  (no engine in this scan: fine for picking; the place uses the matched seat)")
     with open(LATEST, "w") as f:
         yaml.safe_dump(result, f, sort_keys=False)
     print(f"saved {LATEST}\ncheck {folder}/scene.jpg (green = cover, orange = engine)")

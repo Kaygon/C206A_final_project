@@ -217,6 +217,12 @@ def main():
         check.destroy_node()
         print('Cameras, SAM3, grasp transformer, place planner running; jaw open.', flush=True)
 
+        # 0a. the last overview scan must have worked: an older saved scene points at where the cover used to be
+        caps = sorted(Path('calibration/captures').glob('overview_*'), key=lambda q: q.stat().st_mtime)
+        if not a.no_scene_check and caps and SCENE.exists() and caps[-1].stat().st_mtime > SCENE.stat().st_mtime + 5:
+            raise SystemExit(f'The last overview scan ({caps[-1].name}) did not find the cover, so the '
+                             f'saved cover position is old ({time.strftime("%H:%M", time.localtime(SCENE.stat().st_mtime))}). '
+                             'Fix the scan first (python3 calibration/scene_locate.py --capture), then run again.')
         # 0b. camera 17 cm above the cover (tasks.look_at_cover, its own START), so SAM3 sees it up close
         if a.execute and not a.no_look:
             import subprocess
