@@ -38,10 +38,11 @@ UNMEASURED_COLOUR = (1., .55, 0., .45)
 class Preview(Node):
     """Replays one plan as markers.
 
-    In: Plan, its file digest, playback speed factor (1 = execution speed).
+    In: Plan, its file digest, playback speed factor (1 = execution speed),
+    calibration frames (dict) or None = the live calibration file.
     """
 
-    def __init__(self, plan, digest, speed=1.):
+    def __init__(self, plan, digest, speed=1., calib=None):
         super().__init__('planning_rrt_preview')
         self.plan, self.digest, self.speed = plan, digest, speed
         self.curve, self.duration = plan.curve()
@@ -50,7 +51,7 @@ class Preview(Node):
         for p, c, j, _, _ in self.tree.joints:
             self.moving[c] = self.moving[p] or j.get('name') in ARM_JOINTS
         self.frozen = self.tree.transforms(plan.state)
-        self.calib = calibration_frames()
+        self.calib = calibration_frames() if calib is None else calib
         self.pubs = {k: self.create_publisher(MarkerArray, TOPIC + k, 1)
                      for k in ('robot', 'obstacles', 'path')}
         self.start = time.monotonic()
@@ -170,6 +171,8 @@ class Preview(Node):
                       f'{self.digest[:12]}')
         if self.plan.unmeasured:
             label.text += '\nUNMEASURED OBSTACLES'
+        if self.plan.sim:
+            label.text += f"\nSIM {self.plan.sim['name']}"
         self.pubs['robot'].publish(MarkerArray(markers=robot + [label]))
         if self.ticks % 10 == 0:
             fixed = self.link_markers('arm_a', self.frozen, False,
@@ -188,10 +191,19 @@ def main():
     p.add_argument('plan')
     p.add_argument('--speed', type=float, default=1.,
                    help='playback speed, 1 = the real execution speed')
+    p.add_argument('--sim', help='snapshot folder the plan was made from')
     a = p.parse_args()
     plan, digest = load_plan(a.plan)
+    calib = None
+    if plan.sim and not a.sim:
+        raise SystemExit(f'SIM plan ({plan.sim}): give --sim DIR')
+    if a.sim:
+        f = sim.files(a.sim)
+        pose = plan.sim['engine_pose'] if plan.sim else None
+        calib = sim.move_engine(
+            calibration_frames(f['camera_calibration.yaml']), pose)
     rclpy.init()
-    node = Preview(plan, digest, a.speed)
+    node = Preview(plan, digest, a.speed, calib)
     print(f'previewing {a.plan} ({node.duration:.1f} s at execution speed)')
     print('topics: ' + ', '.join(TOPIC + k for k in node.pubs))
     print('markers only; nothing is sent to the robot. Ctrl-C to stop.')

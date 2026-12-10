@@ -164,6 +164,39 @@ The preview publishes only on `/planning_rrt/preview/robot`,
 no publisher on `/joint_states` or `/tf` and no subscription. In the RViz
 config the real `RobotModel` display is present but switched off.
 
+## Simulation mode (no live cell)
+
+For planning while the real cell changes. Nothing live is read.
+
+```bash
+# once: copy /tmp/state.json, the calibration and obstacles.yaml
+python3 -m planning_rrt.sim snapshot NAME      # -> ~/rrt_data/sim/NAME/
+
+python3 -m planning_rrt.plan_cli --sim ~/rrt_data/sim/NAME \
+    --start-joints-deg ... --goal-joints-deg ... \
+    [--engine-pose X Y YAW_DEG] [--extra-obstacles FILE]
+python3 -m planning_rrt.check_trajectory PLAN.npz --sim ~/rrt_data/sim/NAME \
+    [--engine-pose X Y YAW_DEG] [--extra-obstacles FILE]
+python3 -m planning_rrt.preview PLAN.npz --sim ~/rrt_data/sim/NAME
+```
+
+- `--sim DIR` reads the state, the calibration and the obstacle list
+  from the snapshot. `--goal-topic`, `--state-json`, `--save-state`,
+  `--live` and `--current-json` are refused.
+- `--engine-pose X Y YAW_DEG` (with `--sim` only) puts `place_fixture`
+  at world X, Y with its +x axis (round end of the D) at YAW from world
+  +x. The height comes from the snapshot; the frame is made flat.
+- `--extra-obstacles FILE` adds a second obstacle file (for example
+  `obstacles_test.yaml`, a wall that does not exist). It works with and
+  without `--sim`. Repeat it, and `--engine-pose`, when checking.
+- A sim plan is saved in `DIR/plans/` and carries a SIM mark. The check
+  prints `[SKIP] live cell, not a simulation`, so its best result is
+  `RESULT: INCOMPLETE`, never `PASS`. It fails if the snapshot or the
+  engine pose differ from the ones used for planning. The preview reads
+  the engine pose from the plan file.
+- The URDF and the meshes are still read from the repository. The check
+  fails if the URDF changed since planning.
+
 ## How the output fits the team's controller
 
 The `.npz` has the team's keys (`time`, `q`, `tcp`, `stage`, `joint_names`,
