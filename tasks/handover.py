@@ -393,6 +393,7 @@ class Handover:
 
     def here(self):
         """Arm B controller ready at the current pose; both arms' references refreshed (arm A may have moved)."""
+        self.link.spin(.3)  # fresh feedback after any long computation
         set_state(self.c, self.state())
         self.c.acquire()
         return self.c.reference('arm_b')
@@ -490,6 +491,7 @@ class Handover:
 
     def a_move(self, traj):
         """Move arm A along a planned joint path (arm B frozen and checked by the same controller)."""
+        self.link.spin(.3)
         st = self.state()
         set_state(self.ca, st, swapped=True)
         self.ca.acquire()
@@ -535,9 +537,15 @@ class Handover:
 
     # ------------------------------------------------------------------ both arms at once
     def b_in_zone(self, st):
-        """Any arm B box over the engine (within --zone-r of the seat, horizontally)?"""
-        _, c, h, _ = self.boxes.boxes(st, 'arm_b')
-        return bool(np.any(np.linalg.norm(c[:, :2] - self.seat_xy, axis=1) - np.max(h, axis=1) < self.a.zone_r))
+        """Arm B's wrist or gripper over the engine (box centres within --zone-r of the seat, horizontally)?
+        Only the hand end counts: the long upper-arm boxes reach far and the box check keeps the arms apart."""
+        _, c, h, n = self.boxes.boxes(st, 'arm_b')
+        hand = np.array([any(k in name for k in ('rrq', 'gripper', 'wrist', 'rq_', 'tool', 'flange'))
+                         for name in n])
+        if not hand.any():
+            hand = np.zeros(len(n), bool)
+            hand[-max(1, len(n) // 3):] = True  # last third of the chain
+        return bool(np.any(np.linalg.norm(c[hand, :2] - self.seat_xy, axis=1) < self.a.zone_r))
 
     def a_in_zone(self, qa):
         T = self.T_wa @ self.model_a.fk(qa)
@@ -577,14 +585,17 @@ class Handover:
         apart and arm B is never over the engine while arm A is there. None if no delay works (the last tried
         is: arm B starts after arm A has finished, i.e. one at a time)."""
         st0 = self.state()
-        for d in np.arange(0., dur_a + dur_b + 2.01, .5):
+        for d in list(np.arange(0., dur_a + dur_b, 1.)) + [dur_a + dur_b + 1.]:
             ok = True
             da, db = (0., d) if wait == 'b' else (d, 0.)
-            for t in np.arange(0., max(da + dur_a, db + dur_b) + 1e-9, step):
+            for t in np.arange(0., max(da + dur_a, db + dur_b) + step, step):
                 qa, qb = curve_a(min(max(t - da, 0.), dur_a)), curve_b(min(max(t - db, 0.), dur_b))
                 st = {**st0, **{f'{PREFIX}arm_a_joint{i}': float(v) for i, v in enumerate(qa)},
                       **{f'{PREFIX}arm_b_joint{i}': float(v) for i, v in enumerate(qb)}}
-                if not self.boxes.clear(st) or (self.a_in_zone(qa) and self.b_in_zone(st)):
+                pairs = self.boxes.gap_pairs(st)
+                if pairs or (self.a_in_zone(qa) and self.b_in_zone(st)):
+                    self.pair_why = (f'boxes {pairs[0][0]} / {pairs[0][1]}' if pairs else 'arm B over the engine while '
+                                     'arm A is there') + f' at {t:.1f} s'
                     ok = False
                     break
             if ok:
@@ -595,13 +606,14 @@ class Handover:
         """Run both arms' planned curves at once; the `wait` arm starts as late as pair_delay says."""
         d = self.pair_delay(curve_b, dur_b, curve_a, dur_a, wait=wait)
         if d is None:
-            raise RuntimeError(f'{what}: no timing keeps the arms apart; doing it one arm at a time')
+            raise RuntimeError(f'{what}: no timing keeps the arms apart ({self.pair_why}); doing it one arm at a time')
         da, db = (0., d) if wait == 'b' else (d, 0.)
         ca0, dur0 = curve_a, dur_a
         curve_a, dur_a = (lambda t: ca0(min(max(t - da, 0.), dur0))), dur0 + da
         say(f'{what}: both arms together, arm {"B" if wait == "b" else "A"} starts {d:.1f} s after the other '
             f'({max(dur_a, db + dur_b):.1f} s).')
         d = db
+        self.link.spin(.3)  # fresh feedback after the timing search
         set_state(self.cd, self.state())
         self.cd.acquire()
         self.cd.max_rate = max(self.limits.execution_velocity, self.a.velocity_a)
