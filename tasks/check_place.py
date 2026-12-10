@@ -76,7 +76,11 @@ def main():
         P = cloud_xyz(msg) @ T[:3, :3].T + T[:3, 3]
         near = (np.abs(P[:, 2] - o[2]) < .03) & (np.linalg.norm(P[:, :2] - o[:2], axis=1) < .09)
         if near.sum() < 200:
-            print(f'  view skipped: {near.sum()} cover points on the seat (of {len(P)})', flush=True)
+            m = np.median(P, axis=0)
+            d = m - o
+            print(f'  view skipped: {near.sum()} cover points on the seat (of {len(P)}); SAM3\'s cover is at '
+                  f'x {m[0] * 1000:.0f} y {m[1] * 1000:.0f} z {m[2] * 1000:.0f} mm = {np.hypot(*d[:2]) * 1000:.0f} mm '
+                  f'sideways, {d[2] * 1000:+.0f} mm up from the matched seat', flush=True)
             return
         try:
             h = heading_xy(P[near, :2])
