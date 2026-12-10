@@ -35,64 +35,93 @@ def load_points(folder, step=2):
     return Pc @ T[:3, :3].T + T[:3, 3], T[:3, 3].copy(), meta.get('camera', '?')
 
 
-def connected_patch(Q, near, cell=.003):
-    """The connected group of points (3 mm raster, seen from above) nearest to `near` (xy, m), if it is cover-sized."""
-    from scipy import ndimage
-    ij = np.floor((Q[:, :2] - Q[:, :2].min(0)) / cell).astype(int)
-    occ = np.zeros(ij.max(0) + 1, bool)
-    occ[ij[:, 0], ij[:, 1]] = True
-    occ = ndimage.binary_closing(occ, iterations=2)  # bridge small holes and depth gaps on the face
-    lab, n = ndimage.label(occ)
-    lab_pt = lab[ij[:, 0], ij[:, 1]]
-    best, best_d = None, 1e9
-    for k in range(1, n + 1):
-        sel = lab_pt == k
-        if sel.sum() < 150:
-            continue
-        d = np.linalg.norm(Q[sel, :2].mean(0) - near)
-        if d < best_d:
-            best, best_d = sel, d
-    return Q[best] if best is not None else Q[:0]
+def image_face(folder, plane, near, cam, T, K, name):
+    """Cover face points (world) from the colour image: the shiny cover gives little depth, but its outline is sharp
+    in the image. The cover blob nearest `near` (bright or dark against the table, Otsu threshold in a window around
+    where the cover should be), its pixels' rays cut with the face plane (table plane + 13.2 mm)."""
+    import cv2
+    bgr = cv2.imread(os.path.join(folder, 'rgb.png'))
+    gray = cv2.GaussianBlur(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), (5, 5), 0)
+    n, d = plane  # face plane n . x = d (world), n up
+    # where the cover should be in the image
+    p_w = np.r_[near, (d - n[0] * near[0] - n[1] * near[1]) / n[2]]
+    p_c = np.linalg.inv(T) @ np.r_[p_w, 1]
+    u0, v0 = K[0, 0] * p_c[0] / p_c[2] + K[0, 2], K[1, 1] * p_c[1] / p_c[2] + K[1, 2]
+    mm_px = p_c[2] / K[0, 0] * 1000  # mm per pixel at the cover
+    half = int(110 / mm_px)  # window: about 22 cm across
+    H, W = gray.shape
+    x0, x1, y0, y1 = max(0, int(u0) - half), min(W, int(u0) + half), max(0, int(v0) - half), min(H, int(v0) + half)
+    if x1 - x0 < 20 or y1 - y0 < 20:
+        raise RuntimeError(f'{name}: the cover (x {near[0] * 1000:.0f} y {near[1] * 1000:.0f} mm) is outside the image')
+    win = gray[y0:y1, x0:x1]
+    t, _ = cv2.threshold(win, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    area_px = 6500 / mm_px ** 2  # D face area about 6500 mm^2
+    best = None
+    for polarity, m in (('bright', win > t), ('dark', win <= t)):
+        m = cv2.morphologyEx(m.astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        k, lab, stats, cents = cv2.connectedComponentsWithStats(m)
+        for c in range(1, k):
+            a = stats[c, cv2.CC_STAT_AREA]
+            if not .5 * area_px < a < 1.6 * area_px:
+                continue
+            if stats[c, cv2.CC_STAT_LEFT] == 0 or stats[c, cv2.CC_STAT_TOP] == 0 or \
+                    stats[c, cv2.CC_STAT_LEFT] + stats[c, cv2.CC_STAT_WIDTH] >= x1 - x0 or \
+                    stats[c, cv2.CC_STAT_TOP] + stats[c, cv2.CC_STAT_HEIGHT] >= y1 - y0:
+                continue  # touches the window edge: the table or something big, not the cover
+            dist = np.hypot(cents[c][0] + x0 - u0, cents[c][1] + y0 - v0)
+            if best is None or dist < best[0]:
+                best = (dist, polarity, lab == c, a)
+    if best is None:
+        raise RuntimeError(f'{name}: no cover-sized blob in the image near pixel ({u0:.0f}, {v0:.0f})')
+    dist, polarity, mask, a = best
+    mask = cv2.morphologyEx(mask.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8)) > 0
+    vs, us = np.nonzero(mask)
+    us, vs = us + x0, vs + y0
+    rays = np.column_stack([(us - K[0, 2]) / K[0, 0], (vs - K[1, 2]) / K[1, 1], np.ones(len(us))]) @ T[:3, :3].T
+    tt = (d - cam @ n) / (rays @ n)
+    P = cam + rays * tt[:, None]
+    # picture of what was used
+    over = bgr.copy()
+    over[vs, us] = (0.5 * over[vs, us] + [0, 110, 0]).astype(np.uint8)
+    cv2.rectangle(over, (x0, y0), (x1 - 1, y1 - 1), (0, 200, 255), 2)
+    cv2.imwrite(os.path.join(folder, 'cover_mask.jpg'), over)
+    print(f'  {name}: cover blob {polarity}, {a * mm_px ** 2:.0f} mm^2 (D face ~6500), {dist * mm_px:.0f} mm from '
+          f'where it should be; see {os.path.join(folder, "cover_mask.jpg")}')
+    return P
 
 
 def measure(folder, near, table_z, poly):
     """Cover pose and table height seen in one capture. near: rough cover xy (m)."""
     P, cam, name = load_points(folder)
+    meta = yaml.safe_load(open(os.path.join(folder, 'meta.yaml')))
+    T, K = np.asarray(meta['T_world_optical'], float), np.asarray(meta['K'], float)
     r = np.linalg.norm(P[:, :2] - near, axis=1)
-    ring = P[(r > .10) & (r < .18) & (np.abs(P[:, 2] - table_z) < .03)]
+    ring = P[(r > .09) & (r < .20) & (np.abs(P[:, 2] - table_z) < .04)]
     if len(ring) < 200:
         raise RuntimeError(f'{name}: only {len(ring)} table points around the cover (camera not looking at it?)')
-    table = float(np.median(ring[:, 2]))
-    # the cover's top face: the strongest height layer 4-45 mm above the table near the cover, as one connected
-    # patch (other small things on the table nearby are left out)
-    h = P[:, 2] - table
-    near_pts = (r < .10) & (h > .004) & (h < .045)
-    hist, edges = np.histogram(h[near_pts], bins=np.arange(.004, .0455, .0015))
-    top = [(f'{(edges[i] + .00075) * 1000:.0f} mm', int(hist[i])) for i in np.argsort(-hist)[:4]]
-    print(f'  {name}: table z {table * 1000:.1f} mm ({len(ring)} points); points above it near the cover, by height: '
-          + ', '.join(f'{a} x{b}' for a, b in top))
-    if hist.max() < 100:
-        raise RuntimeError(f'{name}: nothing cover-like above the table near x {near[0] * 1000:.0f} '
-                           f'y {near[1] * 1000:.0f} mm (camera {np.linalg.norm(cam[:2] - near) * 1000:.0f} mm '
-                           'sideways from it)')
-    face = edges[np.argmax(hist)] + .00075
-    band = P[(r < .12) & (np.abs(h - face) < .004)]
-    plate = connected_patch(band, near)
-    print(f'  {name}: cover face {face * 1000:.0f} mm above the table, {len(band)} points in that layer, '
-          f'{len(plate)} in the patch nearest the cover')
-    if len(plate) < 150:
-        raise RuntimeError(f'{name}: only {len(plate)} points on the cover near x {near[0] * 1000:.0f} '
-                           f'y {near[1] * 1000:.0f} mm')
+    # table plane z = a x + b y + c (robust: two passes)
+    for _ in range(2):
+        A = np.column_stack([ring[:, 0], ring[:, 1], np.ones(len(ring))])
+        coef = np.linalg.lstsq(A, ring[:, 2], rcond=None)[0]
+        res = ring[:, 2] - A @ coef
+        ring = ring[np.abs(res) < max(.003, 2.5 * np.std(res))]
+    n = np.array([-coef[0], -coef[1], 1.])
+    n /= np.linalg.norm(n)
+    table = float(coef @ [near[0], near[1], 1.])
+    tilt = float(np.degrees(np.arccos(n[2])))
+    d = n @ np.array([near[0], near[1], table]) + .0132  # face plane, 13.2 mm above the table
+    print(f'  {name}: table z {table * 1000:.1f} mm at the cover, tilt {tilt:.1f} deg ({len(ring)} points)')
+    plate = image_face(folder, (n, d), near, cam, T, K, name)
     T0, info = pg.frame_from_points(plate, cam)
     if T0 is None:
         raise RuntimeError(f'{name}: cover not found ({info})')
     scene = pg.voxel(plate, .002, mean=True)
-    T, q, margin = pg.fit_both_ways(scene, T0, poly)
-    if T is None:
+    Tp, q, margin = pg.fit_both_ways(scene, T0, poly)
+    if Tp is None:
         raise RuntimeError(f'{name}: no outline fit ({q})')
-    return {'camera': name, 'T': T, 'xyz': T[:3, 3], 'yaw': float(np.degrees(np.arctan2(T[1, 0], T[0, 0]))),
+    return {'camera': name, 'T': Tp, 'xyz': Tp[:3, 3], 'yaw': float(np.degrees(np.arctan2(Tp[1, 0], Tp[0, 0]))),
             'fit': float(q['fit']), 'margin': margin, 'table_z': table, 'points': len(plate),
-            'dist': float(np.linalg.norm(cam - T[:3, 3])), 'P': plate}
+            'dist': float(np.linalg.norm(cam - Tp[:3, 3])), 'P': plate}
 
 
 def main(argv=None):
