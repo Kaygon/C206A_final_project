@@ -316,7 +316,7 @@ def match(meta, depth, bgr, tpl, args):
             "rim_mm": rim_h, "hole_res": hole_res, "debug": dbg}
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("capture")
     parser.add_argument("--template", default=os.path.join(FOLDER, "cover_template.yaml"))
@@ -338,7 +338,12 @@ def main():
     parser.add_argument("--max-save-mm", type=float, default=1.5,
                         help="--save refuses a match worse than this (mean edge distance); --force overrides")
     parser.add_argument("--force", action="store_true")
-    args = parser.parse_args()
+    parser.add_argument("--cross-arm", help="validated Arm A to B model for a fresh Arm A match")
+    return parser.parse_args(argv)
+
+
+def main():
+    args = parse_args()
 
     meta, depth, bgr = load_capture(args.capture)
     tpl = yaml.safe_load(open(args.template))
@@ -367,6 +372,12 @@ def main():
         else:
             T[2, 3] = touch["translation"][2]
             print(f"rim height: touch-off z {T[2, 3] * 1000:.1f} mm (depth said {depth_z * 1000:.1f} mm)")
+    alignment = {}
+    if args.cross_arm:
+        if args.name != "place_fixture" or args.z_source != "touch" or touch is None:
+            raise SystemExit("Cross-arm alignment requires place_fixture and an existing touch-off")
+        from cross_arm import apply_file
+        T, alignment = apply_file(args.cross_arm, meta, T, r["score_mm"], args.capture)
     print(f"place_fixture (world): origin {np.round(T[:3, 3] * 1000, 1).tolist()} mm, "
           f"z axis {np.round(T[:3, 2], 3).tolist()}")
     holes_world = [(T @ np.array([*h["xy_mm"], 0.0, 1000.0]) / 1000)[:3] * 1000
@@ -388,7 +399,7 @@ def main():
             cc.save_result("place_fixture_touchoff", world, "place_fixture_touchoff", Tt,
                            {"method": touch.get("method", "touch_off"), "note": "backup of the touch-off frame"})
         cc.save_result(args.name, world, args.name, T,
-                       {"method": "fixture_match", "score_mm": round(float(r["score_mm"]), 3),
+                       {**alignment, "method": "fixture_match", "score_mm": round(float(r["score_mm"]), 3),
                         "z_source": args.z_source, "source": os.path.abspath(args.capture),
                         "holes_world_mm": [[round(float(v), 2) for v in h] for h in holes_world]})
         print(f"saved {args.name}. Re-launch publish_calib.launch.py; redo place_planner.py teach once "
