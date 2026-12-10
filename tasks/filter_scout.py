@@ -31,7 +31,7 @@ def observed_cloud(path, checker, tolerance):
     return xyz[~robot_candidates(xyz, checker, state, tolerance)]
 
 
-def view_support(query, views, urdf, tolerance, radius):
+def view_support(query, views, urdf, tolerance, radius, arm_a_only=False):
     from motion_planning.collision_checker import CollisionChecker
     names = [f'sb_shoulder45_bimanual_{arm}_joint{i}'
              for arm in ('arm_a', 'arm_b') for i in range(6)]
@@ -41,6 +41,10 @@ def view_support(query, views, urdf, tolerance, radius):
     support = np.zeros(len(query), dtype=np.int32)
     a_support = np.zeros(len(query), dtype=bool)
     for view in views:
+        if arm_a_only:
+            add_support(query, observed_cloud(view/'arm_a_wrist_camera.npz', checker, tolerance), radius, support)
+            print(f'{view}: support evaluated', flush=True)
+            continue
         # Arm B moves between stops; Arm A is stationary and votes at most once.
         cloud_a = observed_cloud(view/'arm_a_wrist_camera.npz', checker, tolerance)
         cloud_b = observed_cloud(view/'arm_b_wrist_camera.npz', checker, tolerance)
@@ -64,13 +68,14 @@ def main():
     p.add_argument('--min-neighbors', type=int, default=5)
     p.add_argument('--match-radius', type=float, default=.015)
     p.add_argument('--min-views', type=int, default=2)
+    p.add_argument('--arm-a-only', action='store_true', help='Arm A moves; count each Arm A snapshot once')
     p.add_argument('--resolution', type=float, default=.01)
     a = p.parse_args()
     if not all(np.isfinite(x) and x > 0 for x in (a.radius,a.match_radius,a.resolution)) or not np.isfinite(a.robot_tolerance) or a.robot_tolerance<0 or a.min_neighbors<0 or a.min_views<1:
         p.error('Invalid filter parameters')
     if a.out.exists():
         raise FileExistsError(f'Output already exists: {a.out}')
-    if a.views and (len(set(v.resolve() for v in a.views)) != len(a.views) or a.min_views>len(a.views)+1):
+    if a.views and (len(set(v.resolve() for v in a.views)) != len(a.views) or a.min_views>len(a.views)+(0 if a.arm_a_only else 1)):
         p.error('Use distinct view directories and feasible --min-views')
     with np.load(a.input, allow_pickle=False) as f:
         data = {k:f[k] for k in f.files}
@@ -86,7 +91,7 @@ def main():
     if not keep.any(): raise ValueError('Density filter removed everything; reduce --min-neighbors')
     support = None
     if a.views:
-        support = view_support(xyz, a.views, a.urdf, a.robot_tolerance, a.match_radius)
+        support = view_support(xyz, a.views, a.urdf, a.robot_tolerance, a.match_radius, a.arm_a_only)
     a.out.mkdir(parents=True)
     def save(name, mask, height=False):
         # Keep synthetic floor separate; never count it in density or view votes.

@@ -62,14 +62,14 @@ def preview(a):
     call('tasks.scout_workspace', 'scan', '--session', absolute(a.session), '--urdf', absolute(a.urdf), *extra)
 
 
-def get_views(session):
+def get_views(session, cameras=CAMERAS):
     # A preview contains only view_00; an interrupted run must not be treated as complete.
     views = [session / f'view_{i:02d}' for i in range(4)]
     actual = set(session.glob('view_*'))
     if actual != set(views) or not all(v.is_dir() for v in views):
         raise ValueError(f'{session}: expected exactly four capture directories view_00 through view_03')
     for view in views:
-        for camera in CAMERAS:
+        for camera in cameras:
             file = view / f'{camera}.npz'
             if not file.is_file():
                 raise FileNotFoundError(file)
@@ -97,7 +97,8 @@ def capture(a):
 def process(a):
     import numpy as np
     session = absolute(a.session)
-    views = get_views(session)
+    cameras = ('arm_a_wrist_camera',) if a.arm_a_only else CAMERAS
+    views = get_views(session, cameras)
     out = absolute(a.out) if a.out else session.with_name(session.name + '_analysis')
     urdf = absolute(a.urdf)
     if not urdf.is_file():
@@ -112,7 +113,7 @@ def process(a):
         min(a.radius,a.match_radius,a.min_area,a.voxel,a.resolution,a.eps) <= 0 or
         not 0 < a.floor_seed_height <= a.floor_height or a.floor_color_threshold <= 0 or
         (a.floor_rgb is not None and not all(0 <= v <= 255 for v in a.floor_rgb)) or
-        a.min_samples < 1 or a.min_points < 1 or a.min_neighbors < 0 or not 1 <= a.min_views <= 5 or not 0 <= a.gap_cells <= 5):
+        a.min_samples < 1 or a.min_points < 1 or a.min_neighbors < 0 or not 1 <= a.min_views <= (4 if a.arm_a_only else 5) or not 0 <= a.gap_cells <= 5):
         raise ValueError('Invalid processing parameters')
     if a.reference_only and (a.background_reference or a.skip_floor_removal):
         raise ValueError('--reference-only cannot be combined with background comparison or --skip-floor-removal')
@@ -124,7 +125,7 @@ def process(a):
         raise ValueError('Invalid background comparison settings')
     # Validate saved metadata before creating output. Nothing reads live TF or joint states.
     for view in views:
-        for camera in CAMERAS:
+        for camera in cameras:
             file = view / f'{camera}.npz'
             with np.load(file, allow_pickle=False) as f:
                 required = {'xyz','T_map_camera','state_names','state_values','map_frame'}
@@ -137,7 +138,7 @@ def process(a):
     # Keep full vertical cell bounds initially; slice in floor-relative coordinates after RANSAC.
     out.mkdir(parents=True)
     manifest = dict(source=str(session), views=list(map(str,views)), urdf=str(urdf),
-                    bounds_xy=list(XY), initial_z_bounds=[0,1.143],
+                    bounds_xy=list(XY), initial_z_bounds=[0,1.143], cameras=list(cameras),
                     parameters={k:getattr(a,k) for k in ('robot_tolerance','max_height','min_height','radius','min_neighbors','match_radius','min_views','min_area','voxel','resolution','gap_cells','method','eps','min_samples','min_points','cluster_source','floor_height','floor_seed_height','floor_color_threshold','floor_rgb','skip_floor_removal')},
                     status='running')
     def record():
@@ -146,12 +147,13 @@ def process(a):
     try:
         call('tasks.scout_workspace','process','--session',out,'--views',*views,
              '--urdf',urdf,'--bounds',*XY,0,1.143,'--robot-tolerance',a.robot_tolerance,
-             '--voxel',a.voxel,'--resolution',a.resolution,'--max-height',a.max_height)
+             '--voxel',a.voxel,'--resolution',a.resolution,'--max-height',a.max_height,
+             '--cameras',*cameras)
         floor = out/'processed/floor_sliced.npz'
         call('tasks.filter_scout','--input',floor,'--views',*views,'--urdf',urdf,
              '--robot-tolerance',a.robot_tolerance,'--radius',a.radius,'--min-neighbors',a.min_neighbors,
              '--match-radius',a.match_radius,'--min-views',a.min_views,'--resolution',a.resolution,
-             '--out',out/'filtered')
+             '--out',out/'filtered', *(['--arm-a-only'] if a.arm_a_only else []))
         cluster_input = out/'filtered'/f'{a.cluster_source}.npz'
         if a.reference_only:
             manifest['status'] = 'complete'
@@ -207,6 +209,7 @@ def main():
             s.add_argument('--execute',action='store_true')
         elif name=='process':
             s.add_argument('--out',type=Path)
+            s.add_argument('--arm-a-only',action='store_true',help='Process four moving Arm A wrist captures only')
             for flag,default in [('robot-tolerance',.05),('max-height',.40),('min-height',0.0),('radius',.020),('match-radius',.015),('min-area',.001),('voxel',.005),('resolution',.01),('eps',.020)]:
                 s.add_argument('--'+flag,type=float,default=default)
             for flag,default in [('min-neighbors',5),('min-views',2),('gap-cells',1),('min-samples',5),('min-points',50)]:

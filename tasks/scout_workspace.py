@@ -127,8 +127,9 @@ def process(a):
     if not np.isfinite([low,high]).all() or np.any(low>=high) or not np.isfinite(a.robot_tolerance) or a.robot_tolerance<0: raise ValueError('Invalid bounds/tolerance')
     raw=[]; clean=[]; removed=[]; sources=[]
     raw_rgb=[]; clean_rgb=[]; removed_rgb=[]
+    cameras = tuple(getattr(a, 'cameras', None) or WRISTS)
     for view in views:
-        for camera in WRISTS:
+        for camera in cameras:
             path=view/f'{camera}.npz'
             with np.load(path,allow_pickle=False) as f:
                 if str(f['map_frame'])!='world' or 'state_names' not in f: raise ValueError(f'{path}: recapture with --with-joint-state in world')
@@ -325,7 +326,8 @@ def main():
         s.add_argument('--voxel',type=float,default=.005); s.add_argument('--robot-tolerance',type=float,default=.003)
         s.add_argument('--max-height', type=float, default=.40, help='Maximum vertical height (m) above fitted floor for object search and height map')
         s.add_argument('--threshold',type=float,default=.008); s.add_argument('--max-tilt',type=float,default=12.); s.add_argument('--resolution',type=float,default=.01)
-        if cmd=='process': s.add_argument('--views',nargs='+'); s.set_defaults(func=process)
+        if cmd=='process':
+            s.add_argument('--views',nargs='+'); s.add_argument('--cameras',nargs='+',choices=WRISTS); s.set_defaults(func=process)
         else:
             s.add_argument('--config',default='config.yaml')
             s.add_argument('--reviewed-session',help='Directory of the reviewed RViz preview')
