@@ -225,6 +225,18 @@ def main():
             raise SystemExit(f'The last overview scan ({caps[-1].name}) did not find the cover, so the '
                              f'saved cover position is old ({time.strftime("%H:%M", time.localtime(SCENE.stat().st_mtime))}). '
                              'Fix the scan first (python3 calibration/scene_locate.py --capture), then run again.')
+        # 0a'. the matched seat must belong to where the engine is now (else the place is unreachable / wrong)
+        try:
+            eng = (yaml.safe_load(SCENE.read_text()) or {}).get('engine')
+            seat = (yaml.safe_load(open('calibration/camera_calibration.yaml')) or {}).get('place_fixture')
+            if eng and seat and not a.no_scene_check:
+                gap = float(np.hypot(*(np.array(eng['xy_mm']) - np.array(seat['translation'][:2]) * 1000)))
+                if gap > 150:
+                    raise SystemExit(f'The engine moved: the overview sees it {gap:.0f} mm from the matched seat. '
+                                     'Match the seat again first (overview terminal: look_at_cover --target engine '
+                                     '--source overview, capture_view --name engine, fixture_match --save).')
+        except (OSError, KeyError, TypeError):
+            pass
         # 0b. camera 17 cm above the cover (tasks.look_at_cover, its own START), so SAM3 sees it up close
         if a.execute and not a.no_look:
             import subprocess
@@ -313,6 +325,10 @@ def main():
         k = max(1., a.velocity / a.descent_velocity)  # the last few cm onto the cover stay slow
         c.move(*chain(seg(0), slowed(seg(1), k)))
         print(f'At the grasp pose (joint error {np.degrees(c.end_error):.2f} deg).', flush=True)
+        if a.slide_views > 0:  # SAM3 (~1 Hz) needs a view from here before the jaw closes, for the slide measurement
+            end = time.time() + 1.5
+            while rclpy.ok() and time.time() < end:
+                rclpy.spin_once(node, timeout_sec=.05)
         c.set_start(plan.curve(2, 0.), 1.); c.acquire()
         def close_once():
             _, g_now = c.snapshot('arm_b')
