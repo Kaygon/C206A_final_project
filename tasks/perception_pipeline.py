@@ -243,13 +243,20 @@ def run(a):
         stage('recognition', recognition=str(recognition))
         call('tasks.execute_inspection', '--session', inspection, '--clusters', a.clusters,
              '--names', *names, '--out', recognition, '--reviewed-sha256', report['sha256'],
-             '--urdf', a.urdf, '--config', a.config, '--frames', a.frames)
+             '--urdf', a.urdf, '--config', a.config, '--frames', a.frames,
+             '--depth-frames', a.depth_frames, '--table-z', a.table_z,
+             *(['--skip-geometry'] if a.skip_geometry else []),
+             *(['--skip-match'] if a.skip_match else []))
         result = json.loads((recognition / 'recognition.json').read_text())
         if not result.get('complete') or result.get('planned_order') != report['object_order']:
             stage('recognition', status='incomplete')
             print(f'Partial results retained at {recognition}', flush=True)
             return
+        geometry_path = recognition/'geometry'/'geometry_result.json'
+        geometry = json.loads(geometry_path.read_text()) if geometry_path.is_file() else None
         stage('complete', status='complete', scores=str(recognition/'scores.csv'),
+              geometry=str(geometry_path) if geometry else None,
+              geometry_status=geometry['status'] if geometry else 'skipped',
               duplicate_label_conflicts=result.get('duplicate_label_conflicts', {}))
         print('\nRecognition complete. Scores (provisional identities):', flush=True)
         print((recognition/'scores.csv').read_text())
@@ -276,10 +283,16 @@ def main():
     p.add_argument('--min-fill', type=float, default=.22, help='Common lower bound, planner still prefers ~50%% per axis')
     p.add_argument('--min-fills', nargs='+', type=float, help='Optional lower bound for each selected ID in input order')
     p.add_argument('--frames', type=int, default=3, help='RGB frames per close-up stop; infer after acquisition')
+    p.add_argument('--depth-frames', type=int, default=15, help='Registered depth frames per stop; 0 disables depth')
+    p.add_argument('--table-z', type=float, default=.082, help='Approximate table height in world (m)')
+    p.add_argument('--skip-geometry', action='store_true', help='Recognition only')
+    p.add_argument('--skip-match', action='store_true', help='Export features but skip expensive template matching')
     p.add_argument('--plan-only', action='store_true', help='Stop after inspection preview review; does not disable an explicitly requested fresh scout')
     a = p.parse_args()
     if not 1 <= a.frames <= 30:
         p.error('--frames must be between 1 and 30')
+    if not (a.depth_frames==0 or 3<=a.depth_frames<=30) or not math.isfinite(a.table_z):
+        p.error('--depth-frames must be 0 or 3..30; table height must be finite')
     if not all(math.isfinite(x) and x > 0 for x in (a.z_tolerance,a.eps)) or not all(math.isfinite(x) and 0 < x < .84 for x in [a.min_fill, *(a.min_fills or [])]):
         p.error('Invalid tolerance, epsilon or framing limits')
     if a.object_ids and a.min_fills and len(a.object_ids) != len(a.min_fills):

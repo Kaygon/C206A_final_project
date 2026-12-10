@@ -145,6 +145,12 @@ def capture_stop(node, controller, target, K, size, report, a, folder):
             controller.acquire()
         if len(saved) != a.frames:
             raise RuntimeError(f'RGB capture timed out ({len(saved)}/{a.frames} saved); no further movement')
+        if a.depth_frames:
+            from tasks.geometry_bridge import collect_depth
+            # One depth burst aligned to the last RGB frame at this stationary stop.
+            # Retain RGB if depth is unavailable; feedback checks still propagate.
+            collect_depth(node, controller, buf, bridge, folder/saved[-1], a)
+            controller.acquire()
     finally:
         for sub in subscriptions:
             node.destroy_subscription(sub)
@@ -176,7 +182,7 @@ def capture_route(a):
     a.out.mkdir(parents=True,exist_ok=False)
     manifest=dict(sequence=str(a.session.resolve()),sequence_sha256=a.reviewed_sha256,
                   clusters=str(a.clusters.resolve()),names=a.names,planned_order=ids,
-                  frames_per_object=a.frames,complete=False,captured_ids=[])
+                  frames_per_object=a.frames,depth_frames_requested=a.depth_frames,complete=False,captured_ids=[])
     dump(a.out/'capture_manifest.json',manifest)
     print('Capture phase: no SAM3 model loading or inference until physical acquisition ends.',flush=True)
     rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
@@ -301,6 +307,14 @@ def main():
     modes=p.add_mutually_exclusive_group(); modes.add_argument('--infer-only',action='store_true'); modes.add_argument('--capture-only',action='store_true')
     p.add_argument('--frames',type=int,default=3); p.add_argument('--frame-interval',type=float,default=.3)
     p.add_argument('--capture-timeout',type=float,default=20.); p.add_argument('--rgb-topic',default=RGB)
+    from tasks.geometry_bridge import DEPTH
+    p.add_argument('--depth-topic',default=DEPTH)
+    p.add_argument('--depth-frames',type=int,default=15,help='Registered depth frames per stop; 0 disables depth')
+    p.add_argument('--depth-timeout',type=float,default=8.)
+    p.add_argument('--skip-geometry',action='store_true')
+    p.add_argument('--skip-match',action='store_true',help='Export geometry and features, skip expensive matching')
+    p.add_argument('--table-z',type=float,default=.082,help='Approximate world table height for existing matcher (m)')
+    p.add_argument('--geometry-out',type=Path,help='Optional separate geometry output directory')
     p.add_argument('--inference-threshold',type=float,default=.1); p.add_argument('--accept-score',type=float,default=.3)
     p.add_argument('--min-margin',type=float,default=.1); p.add_argument('--min-coverage',type=float,default=.25)
     p.add_argument('--min-inside',type=float,default=.6); p.add_argument('--crop-padding',type=float,default=.3)
@@ -309,8 +323,17 @@ def main():
     if not a.infer_only and not a.reviewed_sha256: p.error('--reviewed-sha256 is required for capture')
     vals=[a.frame_interval,a.capture_timeout,a.inference_threshold,a.accept_score,a.min_margin,a.min_coverage,a.min_inside,a.crop_padding]
     if not np.isfinite(vals).all() or not 1<=a.frames<=30 or a.frame_interval<=0 or a.capture_timeout<=0 or not 0<a.inference_threshold<=a.accept_score<=1 or not all(0<=x<=1 for x in vals[4:]): p.error('Invalid capture/inference parameters')
+    if not (a.depth_frames==0 or 3<=a.depth_frames<=30) or not np.isfinite([a.depth_timeout,a.table_z]).all() or a.depth_timeout<=0:
+        p.error('--depth-frames must be 0 or 3..30; depth timeout must be positive')
     if not a.infer_only: capture_route(a)
-    if not a.capture_only: infer_saved(a)
+    if not a.capture_only:
+        infer_saved(a)
+        if not a.skip_geometry:
+            from tasks.geometry_bridge import analyze
+            out = a.geometry_out or a.out/'geometry'
+            if a.geometry_out is None and out.exists():
+                out = a.out/f'geometry_{time.time_ns()}'
+            analyze(a.out, out, table_z=a.table_z, skip_match=a.skip_match)
 
 
 if __name__=='__main__': main()
