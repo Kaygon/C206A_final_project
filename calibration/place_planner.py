@@ -43,8 +43,8 @@ from cover_heading import heading_xy, in_hand
 GOAL_PATH = os.path.join(cc.FOLDER, "place_goal.yaml")
 IN_HAND_PATH = os.path.join(cc.FOLDER, "last_cover_in_hand.yaml")
 CENTER_PATH = os.path.join(cc.FOLDER, "grasp_center.yaml")     # learned grasp centring, read by grasp_pose_transformer
-ERRORS_PATH = os.path.join(cc.FOLDER, "place_errors.yaml")
-APPLIED_PATH = os.path.join(cc.FOLDER, "grasp_shift_applied.yaml")  # written by grasp_pose_transformer     # written by tasks.check_place
+ERRORS_PATH = os.path.join(cc.FOLDER, "place_errors.yaml")         # written by tasks.check_place
+APPLIED_PATH = os.path.join(cc.FOLDER, "grasp_shift_applied.yaml")  # written by grasp_pose_transformer
 LEARN_RUNS = 5
 
 
