@@ -1,0 +1,23 @@
+{
+  "sequence": "/home/foundry/robot_starter_bimanual/scouting/pipeline_02_all/inspection",
+  "sequence_sha256": "e601c4e2e190319a6f24bba1afe2389ac4871c9dd4cc8ea81601c43ec7046b7f",
+  "clusters": "/home/foundry/robot_starter_bimanual/scouting/pipeline_02/analysis/objects",
+  "rgb_topic": "/arm_b_wrist_camera/zed_node/rgb/color/rect/image",
+  "parameters": {
+    "names": [
+      "engine",
+      "engine cover"
+    ],
+    "rgb_topic": "/arm_b_wrist_camera/zed_node/rgb/color/rect/image",
+    "inference_threshold": 0.1,
+    "accept_score": 0.3,
+    "min_margin": 0.1,
+    "min_coverage": 0.25,
+    "min_inside": 0.6,
+    "crop_padding": 0.3,
+    "position_tol": 0.008,
+    "angle_tol": 2.0,
+    "settle": 0.5,
+    "max_image_age": 0.7
+  }
+}

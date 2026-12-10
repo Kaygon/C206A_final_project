@@ -287,8 +287,11 @@ class Model:
 
 
 def calibration_frames(path=CALIB):
-    """In: camera_calibration.yaml. Out: dict frame -> world-from-frame,
-    for entries whose parent is world."""
+    """In: camera_calibration.yaml, or a ready dict (returned as is).
+    Out: dict frame -> world-from-frame, for entries whose parent is
+    world."""
+    if isinstance(path, dict):
+        return path
     frames = {}
     if Path(path).is_file():
         data = yaml.safe_load(Path(path).read_text()) or {}
@@ -566,7 +569,7 @@ def read_current(names, timeout=10.):
 def check(path, current=None, obstacles=None, ignore_pairs=None, enable=(),
           from_plan=False, step=.002, spacing=.006, min_clearance=.01,
           self_clearance=0., urdf=URDF, obstacles_file=OBSTACLES,
-          calib=CALIB, log=print, fast=True, extra_file=None):
+          calib=CALIB, log=print, fast=True, extra_file=None, sim=None):
     """Re-check one saved trajectory.
 
     In: path: the .npz. current: dict of the joints right now, or None.
@@ -577,6 +580,7 @@ def check(path, current=None, obstacles=None, ignore_pairs=None, enable=(),
         distance to everything else (m). self_clearance: arm B to itself.
         fast: False = the first, slower method (see Checker).
         extra_file: second obstacle file added to obstacles_file.
+        sim: SIM mark of this check (snapshot name, engine pose) or None.
     Out: dict with 'verdict' ('PASS', 'FAIL' or 'INCOMPLETE'), 'rows'
         (label, status, text), 'env' and 'own' (smallest distances).
     """
@@ -610,6 +614,14 @@ def check(path, current=None, obstacles=None, ignore_pairs=None, enable=(),
     same = str(d['urdf_sha256']) == hashlib.sha256(
         Path(urdf).read_bytes()).hexdigest()
     add('URDF unchanged since planning', same, Path(urdf).name)
+
+    stored = str(d['sim_json']) if 'sim_json' in d else ''
+    stored = json.loads(stored) if stored else None
+    if stored or sim:
+        add('same snapshot and engine pose as the planner used',
+            stored == sim, f'plan: {stored}, this check: {sim}')
+        add('live cell, not a simulation', None,
+            'SIM: this trajectory must never be executed')
 
     v_cap, a_cap, scale = d['motion_limits'].tolist()
     caps = (0 < v_cap <= CAP_VELOCITY and 0 < a_cap <= CAP_ACCELERATION
@@ -739,7 +751,12 @@ def main():
     p.add_argument('--live', action='store_true',
                    help='read the current joints from /joint_states')
     p.add_argument('--current-json', help='file with {joint name: value}')
-    p.add_argument('--obstacles', default=str(OBSTACLES))
+    p.add_argument('--obstacles',
+                   help='default: obstacles.yaml, or the snapshot copy')
+    p.add_argument('--sim', help='snapshot folder; nothing live is read')
+    p.add_argument('--engine-pose', type=float, nargs=3,
+                   metavar=('X', 'Y', 'YAW_DEG'),
+                   help='with --sim: the engine pose the plan was made with')
     p.add_argument('--extra-obstacles',
                    help='second obstacle file, added to --obstacles')
     p.add_argument('--enable', nargs='*', default=[])
@@ -752,6 +769,19 @@ def main():
                    help='hulls from sampled points, one ball per shape '
                         '(slow; only to compare with the default)')
     a = p.parse_args()
+    calib, mark = CALIB, None
+    if a.engine_pose is not None and not a.sim:
+        raise SystemExit('--engine-pose needs --sim')
+    if a.sim:
+        from . import sim
+        if a.live or a.current_json:
+            raise SystemExit('--sim reads the snapshot only: no --live, '
+                             '--current-json')
+        f = sim.files(a.sim)
+        a.obstacles = a.obstacles or str(f['obstacles.yaml'])
+        calib = sim.move_engine(
+            calibration_frames(f['camera_calibration.yaml']), a.engine_pose)
+        mark = sim.tag(a.sim, a.engine_pose)
     current = None
     if a.current_json:
         current = json.loads(Path(a.current_json).read_text())
@@ -760,8 +790,9 @@ def main():
     result = check(a.plan, current, enable=a.enable,
                    from_plan=a.obstacles_from_plan, step=a.step,
                    spacing=a.spacing, min_clearance=a.min_clearance,
-                   obstacles_file=a.obstacles, fast=not a.old_method,
-                   extra_file=a.extra_obstacles)
+                   obstacles_file=a.obstacles or OBSTACLES,
+                   fast=not a.old_method, extra_file=a.extra_obstacles,
+                   calib=calib, sim=mark)
     sys.exit({'PASS': 0, 'FAIL': 1, 'INCOMPLETE': 2}[result['verdict']])
 
 

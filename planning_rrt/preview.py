@@ -23,6 +23,7 @@ from visualization_msgs.msg import Marker, MarkerArray
 
 from motion_planning.frozen_preview import VisualTree
 
+from . import sim
 from .planner import load_plan
 from .scene import ARM_JOINTS, BASE, JAW, URDF, calibration_frames, pose
 

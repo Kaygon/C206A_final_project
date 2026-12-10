@@ -21,10 +21,10 @@ from scipy.spatial.transform import Rotation
 
 from motion_planning.motion_limits import MotionLimits
 
-from . import planner
+from . import planner, sim
 from .diagnose import report
-from .scene import ARM_JOINTS, BASE, JAW, OBSTACLES, PREFIX, Scene
-from .scene import load_obstacles, required_joints
+from .scene import ARM_JOINTS, BASE, CALIB, JAW, OBSTACLES, PREFIX, Scene
+from .scene import calibration_frames, load_obstacles, required_joints
 
 HERE = Path(__file__).resolve().parent
 
@@ -59,7 +59,13 @@ def parse_args():
                    help='override the arm B start joints (offline tests)')
     p.add_argument('--jaw', type=float, nargs='+',
                    help='arm B jaw fractions to check, default: measured')
-    p.add_argument('--obstacles', default=str(OBSTACLES))
+    p.add_argument('--obstacles',
+                   help='default: obstacles.yaml, or the snapshot copy')
+    p.add_argument('--sim', help='snapshot folder made by planning_rrt.sim;'
+                                 ' nothing live is read')
+    p.add_argument('--engine-pose', type=float, nargs=3,
+                   metavar=('X', 'Y', 'YAW_DEG'),
+                   help='with --sim: put place_fixture here (world, m, deg)')
     p.add_argument('--extra-obstacles',
                    help='second obstacle file, added to --obstacles '
                         '(e.g. planning_rrt/obstacles_test.yaml)')
@@ -125,20 +131,36 @@ def get_goal(a, poses):
                              [o.x, o.y, o.z, o.w])
 
 
-def diagnose(state, obstacles, pairs, a):
-    """In: state, obstacles, ignored pairs, arguments. Prints sphere and
-    mesh distances of every close pair, model facts and the verdict."""
-    scene = Scene(state, obstacles, a.jaw, a.margin, ignore_pairs=pairs)
+def diagnose(state, obstacles, pairs, a, frames=CALIB):
+    """In: state, obstacles, ignored pairs, arguments, calibration file
+    or frames. Prints sphere and mesh distances of every close pair,
+    model facts and the verdict."""
+    scene = Scene(state, obstacles, a.jaw, a.margin, ignore_pairs=pairs,
+                  calib=frames)
     report(scene, np.array([state[n] for n in ARM_JOINTS]))
 
 
 def main():
     """Reads the state and goal, plans, prints a summary, saves the file."""
     a = parse_args()
+    frames, mark = CALIB, None
+    if a.engine_pose is not None and not a.sim:
+        raise SystemExit('--engine-pose needs --sim')
+    if a.sim:
+        if a.goal_topic or a.state_json or a.save_state:
+            raise SystemExit('--sim reads the snapshot only: no '
+                             '--goal-topic, --state-json, --save-state')
+        f = sim.files(a.sim)
+        a.state_json = str(f['state.json'])
+        a.obstacles = a.obstacles or str(f['obstacles.yaml'])
+        frames = sim.move_engine(
+            calibration_frames(f['camera_calibration.yaml']), a.engine_pose)
+        mark = sim.tag(a.sim, a.engine_pose)
+        print(f'SIM {mark}: snapshot files only, nothing live is read')
     if a.joints_deg is not None and not a.diagnose:
         raise SystemExit('--joints-deg is for --diagnose; to plan from a '
                          'given pose use --state-json and --start-joints-deg')
-    obstacles, pairs = load_obstacles(a.obstacles, a.enable)
+    obstacles, pairs = load_obstacles(a.obstacles or OBSTACLES, a.enable)
     if a.extra_obstacles:
         obstacles = obstacles + load_obstacles(a.extra_obstacles)[0]
     state, poses = get_state(a)
@@ -152,7 +174,7 @@ def main():
           f'jaw {state[JAW]:.2f}')
     print('obstacles: ' + ', '.join(o['name'] for o in obstacles))
     if a.diagnose:
-        diagnose(state, obstacles, pairs, a)
+        diagnose(state, obstacles, pairs, a, frames)
         return
     goal_joints, goal_pose = get_goal(a, poses)
     limits = MotionLimits(a.velocity, a.acceleration, a.speed_scale)
@@ -160,10 +182,12 @@ def main():
         result = planner.plan(start, state, obstacles, goal_joints, goal_pose,
                               a.jaw, a.margin, limits=limits,
                               ignore_pairs=pairs, seed=a.seed,
-                              max_iter=a.max_iter)
+                              max_iter=a.max_iter, calib=frames)
     except planner.PlanningError as error:
         raise SystemExit(f'NO PLAN ({type(error).__name__}): {error}')
-    out = a.out or str(HERE / 'plans' /
+    result.sim = mark
+    folder = Path(a.sim).expanduser() if a.sim else HERE
+    out = a.out or str(folder / 'plans' /
                        time.strftime('plan_%m%d_%H%M%S.npz'))
     digest = planner.save_plan(result, out)
     _, duration = result.curve()
@@ -178,6 +202,9 @@ def main():
         print('PREVIEW ONLY, UNMEASURED obstacles: '
               + ', '.join(result.unmeasured))
     print(f'saved {out}\nsha256 {digest}')
+    if mark:
+        print('SIM PLAN: made from a snapshot. check_trajectory can never '
+              'give it RESULT: PASS.')
     print('Nothing was sent to the robot.')
 
 

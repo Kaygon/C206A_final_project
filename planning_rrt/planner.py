@@ -18,7 +18,7 @@ from motion_planning.motion_limits import MotionLimits
 from motion_planning.robot_kinematics import RobotKinematics
 
 from . import rrt, timing
-from .scene import ARM_JOINTS, BASE, TIP, URDF, Scene
+from .scene import ARM_JOINTS, BASE, CALIB, TIP, URDF, Scene
 
 IK_POSITION_TOL = .001
 IK_ROTATION_TOL = np.deg2rad(.2)
@@ -70,6 +70,7 @@ class Plan:
     ignore_pairs: list = field(default_factory=list)
     min_slack: float = float('nan')
     created: float = 0.
+    sim: dict = None      # SIM mark (see sim.tag), None for a live plan
 
     def curve(self):
         """Out: (curve, duration) at execution speed (time / speed_scale).
@@ -143,7 +144,7 @@ def solve_goal(model, scene, goal_pose, start, rng, tries=40, spread=1.5):
 def plan(start, state, obstacles=(), goal_joints=None, goal_pose=None,
          jaws=None, margin=.02, self_margin=0., limits=None,
          ignore_pairs=(), seed=0, pad=1.0, step=.2, edge_step=.005,
-         max_iter=3000, urdf=URDF, log=print):
+         max_iter=3000, urdf=URDF, log=print, calib=CALIB):
     """Plan arm B from start to goal around the obstacles.
 
     In: start: six arm B joints (rad). state: dict with every joint of the
@@ -154,6 +155,7 @@ def plan(start, state, obstacles=(), goal_joints=None, goal_pose=None,
         limits: MotionLimits (default 0.15 rad/s, 0.30 rad/s^2, 0.5).
         pad: the random samples stay within start/goal +- pad (rad).
         step / edge_step: tree growth and edge test resolution (rad).
+        calib: calibration file, or a dict frame -> 4x4 (simulation).
     Out: Plan. Raises a PlanningError subclass when there is no plan.
     """
     if (goal_joints is None) == (goal_pose is None):
@@ -167,7 +169,7 @@ def plan(start, state, obstacles=(), goal_joints=None, goal_pose=None,
     state = {k: float(v) for k, v in state.items()}
     state.update(zip(ARM_JOINTS, map(float, start)))
     scene = Scene(state, obstacles, jaws, margin, self_margin,
-                  ignore_pairs, urdf)
+                  ignore_pairs, urdf, calib)
     rng = np.random.default_rng(seed)
     try:
         return _search(model, scene, start, state, obstacles, goal_joints,
@@ -249,6 +251,7 @@ def save_plan(plan, path, urdf=URDF):
             margin=plan.margin, min_slack=plan.min_slack,
             obstacles_json=json.dumps(plan.obstacles, default=_plain),
             ignore_pairs_json=json.dumps(plan.ignore_pairs),
+            sim_json=json.dumps(plan.sim) if plan.sim else '',
             planner='planning_rrt')
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -266,4 +269,6 @@ def load_plan(path):
                     json.loads(str(f['obstacles_json'])),
                     json.loads(str(f['ignore_pairs_json'])),
                     float(f['min_slack']), float(f['created_unix']))
+        if 'sim_json' in f.files and str(f['sim_json']):
+            plan.sim = json.loads(str(f['sim_json']))
     return plan, hashlib.sha256(raw).hexdigest()

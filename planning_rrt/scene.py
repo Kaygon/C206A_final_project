@@ -69,8 +69,11 @@ def required_joints(urdf=URDF):
 
 
 def calibration_frames(path=CALIB):
-    """In: camera_calibration.yaml. Reads entries whose parent is world.
+    """In: camera_calibration.yaml, or a ready dict (returned as is).
+    Reads entries whose parent is world.
     Out: dict frame name -> 4x4 world-from-frame."""
+    if isinstance(path, dict):
+        return path
     frames = {}
     if not Path(path).is_file():
         return frames
