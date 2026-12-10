@@ -113,6 +113,14 @@ def process(a):
         (a.floor_rgb is not None and not all(0 <= v <= 255 for v in a.floor_rgb)) or
         a.min_samples < 1 or a.min_points < 1 or a.min_neighbors < 0 or not 1 <= a.min_views <= 5 or not 0 <= a.gap_cells <= 5):
         raise ValueError('Invalid processing parameters')
+    if a.reference_only and (a.background_reference or a.skip_floor_removal):
+        raise ValueError('--reference-only cannot be combined with background comparison or --skip-floor-removal')
+    if a.background_reference and a.skip_floor_removal:
+        raise ValueError('--background-reference replaces floor removal; do not combine with --skip-floor-removal')
+    if a.background_reference and not absolute(a.background_reference).is_file():
+        raise FileNotFoundError(absolute(a.background_reference))
+    if not all(math.isfinite(v) and v > 0 for v in (a.background_xy_radius, a.background_z_tolerance, a.background_color_threshold)):
+        raise ValueError('Invalid background comparison settings')
     # Validate saved metadata before creating output. Nothing reads live TF or joint states.
     for view in views:
         for camera in CAMERAS:
@@ -144,7 +152,17 @@ def process(a):
              '--match-radius',a.match_radius,'--min-views',a.min_views,'--resolution',a.resolution,
              '--out',out/'filtered')
         cluster_input = out/'filtered'/f'{a.cluster_source}.npz'
-        if not a.skip_floor_removal:
+        if a.reference_only:
+            manifest['status'] = 'complete'
+            manifest['reference_map'] = str(cluster_input)
+            print(f'Empty-workspace reference saved: {cluster_input}')
+            return
+        if a.background_reference:
+            call('tasks.subtract_background','--input',cluster_input,'--reference',absolute(a.background_reference),
+                 '--xy-radius',a.background_xy_radius,'--z-tolerance',a.background_z_tolerance,
+                 '--color-threshold',a.background_color_threshold,'--out',out/'background_removed')
+            cluster_input = out/'background_removed/foreground.npz'
+        elif not a.skip_floor_removal:
             extra = ['--floor-rgb', *a.floor_rgb] if a.floor_rgb is not None else []
             call('tasks.remove_floor','--input',cluster_input,'--out',out/'floor_removed',
                  '--floor-height',a.floor_height,'--seed-height',a.floor_seed_height,
@@ -196,6 +214,11 @@ def main():
             s.add_argument('--floor-seed-height',type=float,default=.008)
             s.add_argument('--floor-color-threshold',type=float,default=12.)
             s.add_argument('--floor-rgb',type=int,nargs=3,metavar=('R','G','B'))
+            s.add_argument('--reference-only',action='store_true',help='Build empty-workspace filtered reference without clustering')
+            s.add_argument('--background-reference',type=Path,help='Measured empty-workspace filtered NPZ; replaces color-plane floor removal')
+            s.add_argument('--background-xy-radius',type=float,default=.012)
+            s.add_argument('--background-z-tolerance',type=float,default=.005)
+            s.add_argument('--background-color-threshold',type=float,default=12.)
             s.add_argument('--skip-floor-removal',action='store_true',help='Compare with original geometry-only clustering')
     a = p.parse_args()
     a.func(a)

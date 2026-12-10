@@ -1,0 +1,28 @@
+dictionary: DICT_4X4_50
+table_marker_ids:
+- 0
+- 1
+- 2
+- 3
+overview_marker_size_m: 0.1
+board:
+  type: charuco
+  dictionary: DICT_6X6_100
+  squares_x: 5
+  squares_y: 7
+  square_size_m: 0.03557142857142857
+  marker_size_m: 0.0213
+small_charuco_board:
+  type: charuco
+  dictionary: DICT_6X6_100
+  squares_x: 5
+  squares_y: 7
+  square_size_m: 0.03
+  marker_size_m: 0.018
+tcp_tip_offset_m:
+- 0.0
+- 0.0
+- 0.0
+world_frame: world
+tcp_frame: '{arm}_tcp'
+camera_link_frame: '{camera}_camera_link'

@@ -1,6 +1,6 @@
 file planning_rrt/plans/plan_1210_031124.npz
 sha256 a61d81e40e12cdfdf064686e72f799096ffa611b388dd7b6b2d47f87addb95eb
-age 22 s
+age 578 s
 [PASS] file format: 1157 samples, 2 waypoints, 23.1 s at planning caps
 [PASS] URDF unchanged since planning: cell_robotiq.urdf
 [PASS] speed settings within team caps: 0.15 rad/s, 0.3 rad/s^2, scale 0.5 (caps 0.15, 0.3, 0.5)

@@ -1,0 +1,125 @@
+{
+  "object_order": [
+    1,
+    2
+  ],
+  "visits": [
+    {
+      "object_id": 1,
+      "sample_index": 671,
+      "camera_world_xyz": [
+        0.9003798093857627,
+        1.0271530397635285,
+        0.4018859646685558
+      ],
+      "image_fraction": [
+        0.4449982659506156,
+        0.5434913945382739
+      ],
+      "image_bounds": [
+        [
+          0.2851745351988606,
+          0.24478685748972728
+        ],
+        [
+          0.7301728011494762,
+          0.7882782520280012
+        ]
+      ],
+      "standoff_m": 0.20438596466794087,
+      "requested_min_fill": 0.4,
+      "object_extent_mm": [
+        260.0,
+        260.0,
+        125.0
+      ]
+    },
+    {
+      "object_id": 2,
+      "sample_index": 2055,
+      "camera_world_xyz": [
+        1.0049999998748635,
+        0.6049999999610604,
+        0.267499999809687
+      ],
+      "image_fraction": [
+        0.24474180241187676,
+        0.36201391605236016
+      ],
+      "image_bounds": [
+        [
+          0.3742779507142889,
+          0.36203609650558005
+        ],
+        [
+          0.6190197531261656,
+          0.7240500125579402
+        ]
+      ],
+      "standoff_m": 0.16999999980721164,
+      "requested_min_fill": 0.22,
+      "object_extent_mm": [
+        109.99999999999999,
+        74.99999999999996,
+        15.0
+      ]
+    }
+  ],
+  "segments": [
+    {
+      "label": "transfer_to_1_hover",
+      "object_id": 1,
+      "start_index": 0,
+      "end_index": 480,
+      "duration_s": 19.199252859937808
+    },
+    {
+      "label": "descend_to_1",
+      "object_id": 1,
+      "start_index": 480,
+      "end_index": 671,
+      "duration_s": 7.620578396798998
+    },
+    {
+      "label": "inspect_1_hold",
+      "object_id": 1,
+      "start_index": 671,
+      "end_index": 672,
+      "duration_s": 2.0
+    },
+    {
+      "label": "retract_from_1",
+      "object_id": 1,
+      "start_index": 672,
+      "end_index": 863,
+      "duration_s": 7.620578396798998
+    },
+    {
+      "label": "transfer_to_2_hover",
+      "object_id": 2,
+      "start_index": 863,
+      "end_index": 1857,
+      "duration_s": 39.75074169698503
+    },
+    {
+      "label": "descend_to_2",
+      "object_id": 2,
+      "start_index": 1857,
+      "end_index": 2055,
+      "duration_s": 7.900229686973694
+    },
+    {
+      "label": "inspect_2_hold",
+      "object_id": 2,
+      "start_index": 2055,
+      "end_index": 2056,
+      "duration_s": 2.0
+    }
+  ],
+  "trajectory_seconds": 86.09138103749453,
+  "camera_info_topic": "/arm_b_wrist_camera/zed_node/rgb/color/rect/image/camera_info",
+  "hover_m": 0.06,
+  "dwell_seconds": 2.0,
+  "sampled_screen": "skipped; preview only",
+  "sha256": "e00607d680edd8cf33a61e46e564883f2ac1881370a8005638ef0d57f128d4b3"
+}

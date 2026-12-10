@@ -1,0 +1,34 @@
+{
+  "object_id": 1,
+  "camera_world_xyz": [
+    0.9003798094093299,
+    1.0271530397818145,
+    0.4018859647354028
+  ],
+  "image_fraction": [
+    0.44499826582885565,
+    0.5434913943869083
+  ],
+  "image_bounds": [
+    [
+      0.28517453521085284,
+      0.24478685758264726
+    ],
+    [
+      0.7301728010397085,
+      0.7882782519695555
+    ]
+  ],
+  "standoff_m": 0.20438596473495615,
+  "hover_m": 0.06,
+  "image_size": [
+    1920,
+    1200
+  ],
+  "trajectory_seconds": 22.707999293032472,
+  "camera_info_topic": "/arm_b_wrist_camera/zed_node/rgb/color/rect/image/camera_info",
+  "sampled_screen": "skipped; preview only",
+  "camera_calibration": "live tool0-to-camera TF with URDF tool0-to-TCP",
+  "obstacle_source": null,
+  "sha256": "3223d67ec6e55a951c6772db8765444e96fbebf2784d7cd9dc19e587acd8bc8b"
+}

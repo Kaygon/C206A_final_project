@@ -1,0 +1,159 @@
+{
+  "object_order": [
+    2,
+    1
+  ],
+  "requested_object_ids": [
+    1,
+    2
+  ],
+  "order_strategy": "nearest",
+  "order_metric": "3D gripper TCP to object bounding-box center",
+  "visits": [
+    {
+      "object_id": 2,
+      "sample_index": 630,
+      "camera_world_xyz": [
+        1.0049999998721355,
+        0.605000000118304,
+        0.2674999995826508
+      ],
+      "image_fraction": [
+        0.24474180272950666,
+        0.36201391652665754
+      ],
+      "image_bounds": [
+        [
+          0.3742779510189895,
+          0.36713488344869033
+        ],
+        [
+          0.6190197537484962,
+          0.7291487999753479
+        ]
+      ],
+      "standoff_m": 0.16999999957869855,
+      "requested_min_fill": 0.22,
+      "object_extent_mm": [
+        109.99999999999999,
+        74.99999999999996,
+        15.0
+      ],
+      "selection_tcp_world_xyz": [
+        0.9960123296744948,
+        0.5733175719049042,
+        0.4018799419617596
+      ],
+      "selection_distances": [
+        {
+          "object_id": 1,
+          "distance_m": 0.5206538368020328
+        },
+        {
+          "object_id": 2,
+          "distance_m": 0.31348857652403994
+        }
+      ],
+      "selected_distance_m": 0.31348857652403994
+    },
+    {
+      "object_id": 1,
+      "sample_index": 1484,
+      "camera_world_xyz": [
+        0.900379809385766,
+        1.0271530397635247,
+        0.40188596466855325
+      ],
+      "image_fraction": [
+        0.4449982659506199,
+        0.543491394538277
+      ],
+      "image_bounds": [
+        [
+          0.28517453519885355,
+          0.24478685748971227
+        ],
+        [
+          0.7301728011494735,
+          0.7882782520279892
+        ]
+      ],
+      "standoff_m": 0.20438596466793849,
+      "requested_min_fill": 0.4,
+      "object_extent_mm": [
+        260.0,
+        260.0,
+        125.0
+      ],
+      "selection_tcp_world_xyz": [
+        0.9676439129598743,
+        0.5387768743413706,
+        0.19232848904351924
+      ],
+      "selection_distances": [
+        {
+          "object_id": 1,
+          "distance_m": 0.48035508384560777
+        }
+      ],
+      "selected_distance_m": 0.48035508384560777
+    }
+  ],
+  "segments": [
+    {
+      "label": "transfer_to_2_hover",
+      "object_id": 2,
+      "start_index": 0,
+      "end_index": 398,
+      "duration_s": 15.904433551364608
+    },
+    {
+      "label": "descend_to_2",
+      "object_id": 2,
+      "start_index": 398,
+      "end_index": 630,
+      "duration_s": 9.258664458993161
+    },
+    {
+      "label": "inspect_2_hold",
+      "object_id": 2,
+      "start_index": 630,
+      "end_index": 631,
+      "duration_s": 2.0
+    },
+    {
+      "label": "retract_from_2",
+      "object_id": 2,
+      "start_index": 631,
+      "end_index": 863,
+      "duration_s": 9.258664458993161
+    },
+    {
+      "label": "transfer_to_1_hover",
+      "object_id": 1,
+      "start_index": 863,
+      "end_index": 1293,
+      "duration_s": 17.178320828665125
+    },
+    {
+      "label": "descend_to_1",
+      "object_id": 1,
+      "start_index": 1293,
+      "end_index": 1484,
+      "duration_s": 7.620577222165192
+    },
+    {
+      "label": "inspect_1_hold",
+      "object_id": 1,
+      "start_index": 1484,
+      "end_index": 1485,
+      "duration_s": 2.0
+    }
+  ],
+  "trajectory_seconds": 63.220660520181255,
+  "camera_info_topic": "/arm_b_wrist_camera/zed_node/rgb/color/rect/image/camera_info",
+  "hover_m": 0.06,
+  "dwell_seconds": 2.0,
+  "sampled_screen": "skipped; preview only",
+  "sha256": "37da8515bea57eff99c708a7092d2128dcbe920b262b612d65c8320f5d05baed"
+}

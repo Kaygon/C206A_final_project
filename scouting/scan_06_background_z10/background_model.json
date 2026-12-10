@@ -1,0 +1,32 @@
+{
+  "model": "local empty-workspace XYZ + CIELAB reference",
+  "xy_radius_m": 0.012,
+  "z_tolerance_m": 0.01,
+  "color_threshold_delta_e76": 12.0,
+  "min_reference_neighbors": 3,
+  "max_reference_neighbors": 64,
+  "input_points": 79551,
+  "reference_points": 74815,
+  "background_points": 72983,
+  "foreground_points": 6153,
+  "uncertain_points": 415,
+  "foreground_above_local_reference_points": 5323,
+  "foreground_other_change_points": 830,
+  "foreground_below_reference_plane_points": 125,
+  "reference_plane": [
+    -0.012771420765402162,
+    0.007761279483083644,
+    0.9998883204400473,
+    -0.06696308031475519
+  ],
+  "current_plane": [
+    -0.011159200593995939,
+    0.006832967139779409,
+    0.999914387736355,
+    -0.06829198184598138
+  ],
+  "max_plane_height_difference_m": 0.0019138150955589142,
+  "reference_coverage_fraction": 0.9968322208394614,
+  "input": "/home/foundry/robot_starter_bimanual/scouting/scan_06_analysis/filtered/consensus.npz",
+  "reference": "/home/foundry/robot_starter_bimanual/scouting/reference/filtered/consensus.npz"
+}

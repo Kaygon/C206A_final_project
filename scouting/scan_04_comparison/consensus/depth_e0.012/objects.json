@@ -1,0 +1,243 @@
+{
+  "map_frame": "world",
+  "input": "/home/foundry/robot_starter_bimanual/scouting/scan_04_analysis_color/filtered/consensus.npz",
+  "search_bounds_xy": [
+    0.5,
+    1.3,
+    0.2,
+    1.5
+  ],
+  "map_bounds_xy": [
+    0.5,
+    1.3,
+    0.2,
+    1.5
+  ],
+  "plane": [
+    -0.009972154874009851,
+    0.005680254226149667,
+    0.9999341432509918,
+    -0.0698051576206126
+  ],
+  "resolution_m": 0.01,
+  "min_height_m": 0.0,
+  "max_height_m": 0.4,
+  "min_area_m2": 0.001,
+  "objects": [
+    {
+      "id": 1,
+      "centroid_xy": [
+        0.5201401869158871,
+        0.34556074766355144
+      ],
+      "centroid_xyz": [
+        0.518441780821917,
+        0.3603595890410961,
+        0.0858390410958901
+      ],
+      "bbox_min": [
+        0.5025000000000001,
+        0.20750000000000002,
+        0.0725
+      ],
+      "bbox_max": [
+        0.5525,
+        0.4925,
+        0.0925
+      ],
+      "dimensions": [
+        0.04999999999999993,
+        0.285,
+        0.020000000000000004
+      ],
+      "max_height_m": 0.020106741452653447,
+      "area_m2": 0.010700000000000001,
+      "point_count": 292,
+      "color": [
+        50,
+        145,
+        245
+      ],
+      "boundary_touching": true,
+      "within_search_margin": false,
+      "requires_review": true
+    },
+    {
+      "id": 2,
+      "centroid_xy": [
+        0.9477545056015745,
+        0.7964186556259147
+      ],
+      "centroid_xyz": [
+        0.981004720198942,
+        0.7929693792223195,
+        0.08808105758863427
+      ],
+      "bbox_min": [
+        0.5025000000000001,
+        0.2025,
+        0.0725
+      ],
+      "bbox_max": [
+        1.2975,
+        1.4975,
+        0.20750000000000002
+      ],
+      "dimensions": [
+        0.795,
+        1.295,
+        0.135
+      ],
+      "max_height_m": 0.13356278951157516,
+      "area_m2": 0.8212,
+      "point_count": 45443,
+      "color": [
+        235,
+        155,
+        45
+      ],
+      "boundary_touching": true,
+      "within_search_margin": false,
+      "requires_review": true
+    },
+    {
+      "id": 3,
+      "centroid_xy": [
+        0.5418421052631576,
+        1.4281578947368434
+      ],
+      "centroid_xyz": [
+        0.5414545454545457,
+        1.4249090909090916,
+        0.06750000000000031
+      ],
+      "bbox_min": [
+        0.5025000000000001,
+        1.3025,
+        0.0675
+      ],
+      "bbox_max": [
+        0.6175,
+        1.4975,
+        0.0675
+      ],
+      "dimensions": [
+        0.11499999999999999,
+        0.19500000000000006,
+        0.0
+      ],
+      "max_height_m": 0.0011572448695526937,
+      "area_m2": 0.013300000000000001,
+      "point_count": 220,
+      "color": [
+        35,
+        190,
+        125
+      ],
+      "boundary_touching": true,
+      "within_search_margin": false,
+      "requires_review": true
+    }
+  ],
+  "method": "dbscan",
+  "boundary_rejected": [],
+  "boundary_flagged": [
+    1,
+    2,
+    3
+  ],
+  "small_clusters_rejected": [
+    {
+      "component": 3,
+      "reason": "small_cluster",
+      "point_count": 5,
+      "area_m2": 0.0005,
+      "min": [
+        0.8425,
+        0.2475,
+        0.0775
+      ],
+      "max": [
+        0.8625,
+        0.2675,
+        0.0775
+      ]
+    },
+    {
+      "component": 4,
+      "reason": "small_cluster",
+      "point_count": 7,
+      "area_m2": 0.0007,
+      "min": [
+        0.9375,
+        0.3375,
+        0.0775
+      ],
+      "max": [
+        0.9625,
+        0.3525,
+        0.0775
+      ]
+    },
+    {
+      "component": 5,
+      "reason": "small_cluster",
+      "point_count": 19,
+      "area_m2": 0.0009000000000000001,
+      "min": [
+        0.9825,
+        1.2525,
+        0.08750000000000001
+      ],
+      "max": [
+        1.0075,
+        1.2875,
+        0.1075
+      ]
+    },
+    {
+      "component": 6,
+      "reason": "small_cluster",
+      "point_count": 31,
+      "area_m2": 0.0009000000000000001,
+      "min": [
+        1.1075,
+        1.2225,
+        0.14250000000000002
+      ],
+      "max": [
+        1.1325,
+        1.2475,
+        0.1675
+      ]
+    },
+    {
+      "component": 7,
+      "reason": "small_cluster",
+      "point_count": 13,
+      "area_m2": 0.001,
+      "min": [
+        1.1375,
+        0.3225,
+        0.0825
+      ],
+      "max": [
+        1.1675,
+        0.3625,
+        0.0825
+      ]
+    }
+  ],
+  "eps_m": 0.012,
+  "min_samples": 5,
+  "min_points": 50,
+  "counts": {
+    "input_points": 64064,
+    "inside_roi": 64064,
+    "above_height_points": 46106,
+    "dbscan_noise_points": 76,
+    "small_cluster_points": 75,
+    "accepted_points": 45955
+  },
+  "labels_note": "XY grid shows topmost accepted point; exact 3D IDs in point_labels.npz"
+}

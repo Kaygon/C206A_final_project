@@ -1,0 +1,8 @@
+source,mode,delta_e,eps_m,min_height_m,input_points,floor_removed_points,candidate_count,boundary_count,largest_points,largest_area_m2,largest_bbox_m,below_min_height_points,output,status
+consensus,legacy_xy,,,0.008,64064,0,2,3,3437,0.0539,"[0.28500000000000003, 0.42000000000000015, 0.125]",,/home/foundry/robot_starter_bimanual/scouting/scan_04_comparison/consensus/legacy_xy,complete
+consensus,depth_dbscan,,0.012,0.0,64064,0,3,3,45443,0.8212,"[0.795, 1.295, 0.135]",,/home/foundry/robot_starter_bimanual/scouting/scan_04_comparison/consensus/depth_e0.012,complete
+consensus,depth_dbscan,,0.02,0.0,64064,0,3,3,45531,0.8219000000000001,"[0.795, 1.295, 0.135]",,/home/foundry/robot_starter_bimanual/scouting/scan_04_comparison/consensus/depth_e0.02,complete
+consensus,color_dbscan,12,0.012,0.0,13628,50436,9,6,6311,0.1574,"[0.675, 0.42000000000000004, 0.03]",,/home/foundry/robot_starter_bimanual/scouting/scan_04_comparison/consensus/color_c12_e0.012,complete
+consensus,color_dbscan,12,0.02,0.0,13628,50436,9,6,6350,0.1598,"[0.675, 0.42000000000000004, 0.03]",,/home/foundry/robot_starter_bimanual/scouting/scan_04_comparison/consensus/color_c12_e0.02,complete
+consensus,color_dbscan,18,0.012,0.0,10080,53984,5,4,4850,0.11420000000000001,"[0.6500000000000001, 0.42000000000000004, 0.024999999999999994]",,/home/foundry/robot_starter_bimanual/scouting/scan_04_comparison/consensus/color_c18_e0.012,complete
+consensus,color_dbscan,18,0.02,0.0,10080,53984,5,4,4910,0.1174,"[0.6500000000000001, 0.42000000000000004, 0.024999999999999994]",,/home/foundry/robot_starter_bimanual/scouting/scan_04_comparison/consensus/color_c18_e0.02,complete
