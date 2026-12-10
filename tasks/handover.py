@@ -1201,15 +1201,18 @@ def cam_check(ho, a, node, link, cover, py):
     text = run([py, 'calibration/capture_view.py', '--camera', 'arm_b_wrist_camera', '--name', 'camcheck_b'],
                "capture with arm B's camera")
     fb = re.search(r'saved (\S+)', text).group(1)
+    link.spin(.5)  # fresh joint feedback after the capture
     say(f'Arm B moves {where}.')
     ho.move_traj(ho.planner.plan_joint_trajectory(ho.c.snapshot('arm_b')[0], qr))
     say('Arm A moves now.')
+    link.spin(.3)
     traj_a, _, info = ho.a_view_plan(target, ho.a_dirs(target[:2]), a.check_dist, [], 'above the cover')
     ho.a_move(traj_a)
     link.spin(1.5)
     text = run([py, 'calibration/capture_view.py', '--camera', 'arm_a_wrist_camera', '--name', 'camcheck_a'],
                "capture with arm A's camera")
     fa = re.search(r'saved (\S+)', text).group(1)
+    link.spin(.5)
     ho.a_park()
     say('Arm B stays where it is now.')
     run([py, '-m', 'tasks.compare_cameras', fb, fa, '--near', f'{target[0] * 1000:.1f}', f'{target[1] * 1000:.1f}',
