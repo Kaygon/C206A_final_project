@@ -425,15 +425,19 @@ class Handover:
         seeds = [q0] + [q0 + np.eye(6)[j] * d for j in (3, 4, 5) for d in (np.pi / 2, -np.pi / 2, np.pi)]
         if self.qa_park is not None:
             seeds.append(self.qa_park)
-        tried, found = 0, []
+        tried, found, why_not = 0, [], {}
+
+        def reject(k):
+            why_not[k] = why_not.get(k, 0) + 1
         for u in dirs:
             cam = target + u * dist
             if cam[2] < a.table_z + .15:
+                reject('camera too low')
                 continue
             z = -u
             x0 = np.cross([0., 0, 1], z)
             x0 = x0 / np.linalg.norm(x0) if np.linalg.norm(x0) > 1e-6 else np.array([1., 0, 0])
-            best = None
+            sols = []
             for j in range(12):
                 x = np.cos(j * np.pi / 6) * x0 + np.sin(j * np.pi / 6) * np.cross(z, x0)
                 T_wc = pg.make_T(np.column_stack([x, np.cross(z, x), z]), cam)
@@ -443,32 +447,43 @@ class Handover:
                         q = self.planner_a.ik(goal, seed)
                     except ValueError:
                         continue
-                    cost = np.max(np.abs(q - q0))
-                    if best is None or cost < best[0]:
-                        best = (cost, q)
-            if best is None:
+                    if not any(np.max(np.abs(q - s_)) < .05 for _, s_ in sols):
+                        sols.append((np.max(np.abs(q - q0)), q))
+            if not sols:
+                reject('no IK')
                 continue
             tried += 1
-            q1 = best[1]
-            if np.degrees(best[0]) > a.max_travel_deg:
-                continue
-            st = dict(st0)
-            st.update({f'{PREFIX}arm_a_joint{i}': float(v) for i, v in enumerate(q1)})
-            if any(not self.boxes.clear({**st, **{f'{PREFIX}arm_b_joint{i}': float(v) for i, v in enumerate(qb)}})
-                   for qb in b_states):
-                continue
-            traj = self.planner_a.plan_joint_trajectory(q0, q1)
-            pr = self.boxes.path_problem(traj.q, 'arm_a', st0)
-            top = max((self.T_wa @ T @ np.array([0, 0, -d, 1]))[2] for T in traj.tcp for d in (0., .25))
-            low = min((self.T_wa @ T)[2, 3] for T in traj.tcp)
-            if pr or top > a.max_wrist_z or low < a.table_z + .10:
-                continue
-            found.append((best[0], traj, q1, cam))
+            for cost, q1 in sorted(sols, key=lambda c: c[0])[:6]:  # cheapest few joint solutions of this view
+                if np.degrees(cost) > a.max_travel_deg:
+                    reject(f'joint travel > {a.max_travel_deg:.0f} deg')
+                    continue
+                st = dict(st0)
+                st.update({f'{PREFIX}arm_a_joint{i}': float(v) for i, v in enumerate(q1)})
+                if any(not self.boxes.clear({**st, **{f'{PREFIX}arm_b_joint{i}': float(v) for i, v in enumerate(qb)}})
+                       for qb in b_states):
+                    reject('too close to arm B')
+                    continue
+                traj = self.planner_a.plan_joint_trajectory(q0, q1)
+                pr = self.boxes.path_problem(traj.q, 'arm_a', st0)
+                top = max((self.T_wa @ T @ np.array([0, 0, -d, 1]))[2] for T in traj.tcp for d in (0., .25))
+                low = min((self.T_wa @ T)[2, 3] for T in traj.tcp)
+                if pr:
+                    reject('path too close to arm B')
+                    continue
+                if top > a.max_wrist_z:
+                    reject('wrist above the overhead beam')
+                    continue
+                if low < a.table_z + .10:
+                    reject('path dips near the table')
+                    continue
+                found.append((cost, traj, q1, cam))
+                break
             if len(found) >= 3:
                 break
         if not found:
             raise RuntimeError(f'arm A: no camera pose {why} that is reachable and clear of arm B '
-                               f'({tried} reachable directions tried)')
+                               f'({len(dirs)} view directions, {tried} with IK; rejected: '
+                               + ', '.join(f'{k} x{v}' for k, v in why_not.items()) + ')')
         cost, traj, q1, cam = min(found, key=lambda f: f[0])
         return traj, q1, f'arm A camera at x {cam[0] * 1000:.0f} y {cam[1] * 1000:.0f} z {cam[2] * 1000:.0f} mm, ' \
                          f'largest joint travel {np.degrees(cost):.0f} deg, {traj.time[-1]:.1f} s'
@@ -531,7 +546,15 @@ class Handover:
     def plan_a_to_seat(self):
         """Arm A's camera --seat-view-dist straight above the seat. Returns (curve, duration) or raises."""
         seat = np.r_[self.seat_xy, self.seat_z]
-        traj, q1, info = self.a_view_plan(seat, [np.array([0., 0, 1])], self.a.seat_view_dist,
+        to_a = self.T_wa[:3, 3][:2] - self.seat_xy
+        to_a /= max(np.linalg.norm(to_a), 1e-6)
+        dirs = [np.array([0., 0, 1])]
+        for tilt in (15, 30):  # camera may look at the seat at an angle (fixture_match uses the camera pose)
+            for az in sorted(range(0, 360, 30), key=lambda d: -np.cos(np.radians(d))):
+                c, s_ = np.cos(np.radians(az)), np.sin(np.radians(az))
+                h = np.array([c * to_a[0] - s_ * to_a[1], s_ * to_a[0] + c * to_a[1]])
+                dirs.append(np.r_[h * np.sin(np.radians(tilt)), np.cos(np.radians(tilt))])
+        traj, q1, info = self.a_view_plan(seat, dirs, self.a.seat_view_dist,
                                           [self.c.snapshot('arm_b')[0]], 'above the seat')
         say(f'  arm A: {info}')
         return stage_curve(traj, 0, 1.)
@@ -1268,7 +1291,7 @@ def main():
         say('Cameras, SAM3, plate tracker, place planner running; jaw open.')
 
         # 1. overview: engine yes, cover on the table no
-        if a.execute and not a.skip_overview:
+        if not a.skip_overview:  # camera only, no motion: also in read-only mode
             run([py, 'calibration/scene_locate.py', '--capture', '--allow-no-cover'], 'overview: find the engine')
         scene = yaml.safe_load(open(SCENE)) if os.path.exists(SCENE) else {}
         if not scene.get('engine'):
