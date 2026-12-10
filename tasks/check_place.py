@@ -140,7 +140,7 @@ def main():
         m, sd = sl.mean(axis=0), sl.std(axis=0)
         print(f'{len(sl)} runs in the gripper frame: cover off-centre {m[0]:+.1f} mm along the jaw closing axis '
               f'(+-{sd[0]:.1f}), {m[1]:+.1f} mm across it (+-{sd[1]:.1f})')
-        print(f'Fix (follows flips): python3 calibration/place_planner.py run --check --lower-mm 6 '
+        print(f'Fix (follows flips): python3 calibration/place_planner.py run --check --lower-mm 10 '
               f'--hand-offset-mm {m[0]:.1f} {m[1]:.1f}   (no --offset-mm)'
               + ('   (only 1 run: repeat first)' if len(sl) < 2 else ''))
 

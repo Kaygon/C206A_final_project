@@ -64,7 +64,7 @@ NEEDED = (
      'ros2 launch ./cameras.launch.py   (then restart SAM3)'),
     ('SAM3', '/sam3/arm_b/overlay', 'Image', 'SAM3 terminal: restart sam3_live_grasp.py'),
     ('grasp transformer', '/grasp/base_waypoints', 'PoseArray', 'grasp transformer terminal: restart it'),
-    ('place planner', '/place/status', 'String', 'place planner terminal: python3 calibration/place_planner.py run --check --lower-mm 6'),
+    ('place planner', '/place/status', 'String', 'place planner terminal: python3 calibration/place_planner.py run --check --lower-mm 10'),
 )
 
 

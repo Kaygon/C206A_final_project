@@ -47,17 +47,37 @@ ERRORS_PATH = os.path.join(cc.FOLDER, "place_errors.yaml")     # written by task
 LEARN_RUNS = 5
 
 
-def learn_center(seen_mm):
-    """After a grasp: the cover was seen_mm off the jaw centre (TCP x) with the shift then in use. Store
-    applied+seen and set the shift to the median of the last runs, so the next grasp is centred."""
+CAM = "arm_b_wrist_camera_left_camera_frame"   # frame of /grasp/object_cloud (x = viewing direction)
+
+
+def rot_deg(Ra, Rb):
+    return float(np.degrees(np.arccos(np.clip((np.trace(Ra.T @ Rb) - 1) / 2, -1, 1))))
+
+
+def learn_camera_bias(R_look, c_look, R_grasp, c_grasp):
+    """Wrist-camera centre bias, learned automatically.
+
+    The cover centre SAM3 reports is off by a fixed amount e in the wrist camera's own frame
+    (camera-to-flange calibration + segmentation edge bias): seen = true + R_world_cam @ e. The grasp is
+    computed from the view at the look pose, so the jaw centre lands R_look @ e off the cover and one finger
+    touches first. The same cover seen from the look pose and from the grasp orientation (camera turned)
+    differs by (R_grasp - R_look) @ e, which gives e. Least squares over the last runs; e = [y, z] lateral
+    to the viewing axis. grasp_pose_transformer subtracts R_cam @ e from every grasp."""
     d = (yaml.safe_load(open(CENTER_PATH)) if os.path.exists(CENTER_PATH) else None) or {}
-    applied = float(d.get("lateral_mm", 0.0))
-    hist = (d.get("history_mm") or []) + [round(applied + seen_mm, 1)]
-    hist = hist[-10:]
-    new = float(np.clip(np.median(hist[-LEARN_RUNS:]), -10.0, 10.0))
+    old = np.array(d.get("e_cam_mm", [0.0, 0.0]), float)
+    runs = d.get("runs") or []
+    A = (R_grasp - R_look)[:2, 1:3]
+    runs = (runs + [{"A": [[round(float(v), 4) for v in r] for r in A],
+                     "d_mm": [round(float(v), 2) for v in (np.array(c_grasp) - np.array(c_look))]}])[-8:]
+    M = np.array([r["A"] for r in runs]).reshape(-1, 2)
+    y = np.array([r["d_mm"] for r in runs]).reshape(-1)
+    e = np.linalg.solve(M.T @ M + 0.05 * np.eye(2), M.T @ y)
+    if np.linalg.norm(e) > 10:
+        e *= 10 / np.linalg.norm(e)
     with open(CENTER_PATH, "w") as f:
-        yaml.safe_dump({"lateral_mm": round(new, 1), "history_mm": hist, "time": time.strftime("%Y-%m-%d %H:%M:%S")}, f)
-    return applied, new
+        yaml.safe_dump({"e_cam_mm": [round(float(v), 2) for v in e], "runs": runs,
+                        "time": time.strftime("%Y-%m-%d %H:%M:%S")}, f)
+    return old, e, len(runs)
 
 
 def learned_hand_offset():
@@ -91,6 +111,7 @@ class AutoFlip:
         # jaw axis (TCP x), even if the camera saw it off-centre and it slid while closing. None = off.
         self.T_tool0_tcp = T_tool0_tcp
         self.jaw, self.votes, self.hand, self.info = None, [], None, ""
+        self.views = []  # (time, R_world_cam, centre xy mm) of every good view, for the camera bias
         self.rejected = 0
 
     def on_joints(self, names_positions):
@@ -124,6 +145,7 @@ class AutoFlip:
         if self.votes and np.linalg.norm(r["center_mm"] - self.votes[-1][2]) > 15:
             self.votes = []  # the cover moved (or another object): start over
         self.votes = (self.votes + [(r["axis"], r["contrast_mm"], r["center_mm"])])[-30:]
+        self.views = [v for v in self.views if time.time() - v[0] < 90][-150:] + [(time.time(), T[:3, :3], r["center_mm"])]
 
     def measured(self):
         """(world xy unit axis to the round end, centre xy mm, agreement 0..1, n) or None."""
@@ -155,15 +177,18 @@ class AutoFlip:
             a_tool = in_hand(h[0], T_now[:3, :3])
             c_tool = T_now[:3, :3].T @ (np.array([h[1][0] / 1000, h[1][1] / 1000, T_now[2, 3]]) - T_now[:3, 3])
             info = f"{h[3]} views of the cover before the grasp ({h[2]:.0%} agree)"
+            learned = self.camera_bias(T_now)
+            if learned is not None:
+                c_g, note = learned
+                c_tool = T_now[:3, :3].T @ (np.array([c_g[0] / 1000, c_g[1] / 1000, T_now[2, 3]]) - T_now[:3, 3])
+                info += "; " + note
             if self.T_tool0_tcp is not None:
                 x = self.T_tool0_tcp[:3, 0] / np.linalg.norm(self.T_tool0_tcp[:3, 0])
                 slide = float((c_tool - self.T_tool0_tcp[:3, 3]) @ x)
                 c_tool = c_tool - slide * x
                 info += f"; jaws centred it: seen {slide * 1000:+.1f} mm along the jaw axis"
-                if abs(slide) < .012:  # larger = a bad view, not a calibration error
-                    applied, new = learn_center(slide * 1000)
-                    print(f"  grasp: cover {slide * 1000:+.1f} mm off the jaw centre (TCP x) with {applied:+.1f} mm auto "
-                          f"centring; next grasps use {new:+.1f} mm (grasp_pose_transformer picks it up)", flush=True)
+                print(f"  grasp: cover {slide * 1000:+.1f} mm off the jaw centre when it closed (0 = both fingers together)",
+                      flush=True)
             self.hand = {"a": a_tool, "c": c_tool, "info": info}
             with open(IN_HAND_PATH, "w") as f:
                 yaml.safe_dump({"a_tool": [round(float(v), 6) for v in a_tool],
@@ -177,6 +202,38 @@ class AutoFlip:
             return
         self.info = ("UNDECIDED: cover held, but it was not seen before the grasp "
                      f"({len(self.votes)} views, {self.rejected} rejected). Keep place_planner running during the pick")
+
+    def camera_bias(self, T_now):
+        """Learn the wrist-camera bias from the look-pose views vs the grasp-orientation views of this pick.
+        Returns (bias-corrected cover centre xy mm seen at the grasp orientation, note) or None."""
+        try:
+            R_g = self.node.lookup(self.world, CAM)[:3, :3]
+        except Exception:
+            return None
+        recent = [v for v in self.views if time.time() - v[0] < 90]
+        grasp = [v for v in recent if rot_deg(v[1], R_g) < 8]
+        if len(grasp) < 3:
+            return None
+        cg = np.median([v[2] for v in grasp], axis=0)
+        recent = [v for v in recent if np.linalg.norm(np.array(v[2]) - cg) < 20]  # same cover
+        far = [v for v in recent if rot_deg(v[1], R_g) > 20]
+        d = (yaml.safe_load(open(CENTER_PATH)) if os.path.exists(CENTER_PATH) else None) or {}
+        e = np.array(d.get("e_cam_mm", [0.0, 0.0]), float)
+        note = "no look-pose views (camera bias kept)"
+        if len(far) >= 3:
+            R_l = far[0][1]  # the look pose: the first views, before the arm turned for the grasp
+            look = [v for v in far if rot_deg(v[1], R_l) < 5]
+            if len(look) >= 3:
+                cl = np.median([v[2] for v in look], axis=0)
+                old, e, n = learn_camera_bias(R_l, cl, R_g, cg)
+                turn = rot_deg(R_l, R_g)
+                print(f"  camera centre bias: look vs grasp view (camera turned {turn:.0f} deg) differ by "
+                      f"{np.linalg.norm(cg - cl):.1f} mm -> bias {e[0]:+.1f} {e[1]:+.1f} mm (camera y z; was "
+                      f"{old[0]:+.1f} {old[1]:+.1f}, {n} runs). grasp_pose_transformer corrects the next grasp.",
+                      flush=True)
+                note = f"camera bias {e[0]:+.1f} {e[1]:+.1f} mm"
+        corr = (R_g @ np.array([0.0, e[0], e[1]]))[:2]
+        return cg - corr, note
 
     def place(self, T_world_tool0_teach, T_world_fixture):
         """Tool0 place pose from the measured grasp, or (None, reason). Height and tilt from teach."""
@@ -470,7 +527,7 @@ def main():
                         help="shift the place along the seat x (round end) / y axes, mm (from tasks.check_place)")
     parser.add_argument("--yaw-offset-deg", type=float, default=0.0,
                         help="turn the place about the seat normal, deg (from tasks.check_place)")
-    parser.add_argument("--lower-mm", type=float, default=5.0,
+    parser.add_argument("--lower-mm", type=float, default=10.0,
                         help="release this much lower than taught, along the seat normal (0-10 mm)")
     parser.add_argument("--ik-urdf", default=os.path.join(STARTER, "urdf", "cell_robotiq.urdf"),
                         help="URDF the IK uses; defines which arm_b_tcp the waypoints are for")
@@ -484,8 +541,8 @@ def main():
     parser.add_argument("--cloud-topic", default="/grasp/object_cloud", help="SAM3 cover points (auto flip)")
     parser.add_argument("--check", action="store_true", help="solve IK + plan with motion_planning (read only)")
     args = parser.parse_args()
-    if not 0 <= args.lower_mm <= 10:
-        parser.error("--lower-mm must be 0-10 (more pushes the cover into the pins: no force control)")
+    if not 0 <= args.lower_mm <= 12:
+        parser.error("--lower-mm must be 0-12 (more pushes the cover into the pins: no force control)")
     if max(abs(v) for v in args.offset_mm) > 15 or abs(args.yaw_offset_deg) > 10:
         parser.error("--offset-mm up to 15 mm and --yaw-offset-deg up to 10 deg: a bigger error is a wrong match, not an offset")
     args.auto_hand = args.hand_offset_mm is None
