@@ -82,7 +82,7 @@ def main():
         np.save(os.path.join(folder, "depth.npy"), depth)
         valid = np.isfinite(depth)
         lo, hi = np.nanpercentile(depth, [2, 98])
-        view = np.clip((depth - lo) / max(hi - lo, 1e-6) * 255, 0, 255).astype(np.uint8)
+        view = np.nan_to_num(np.clip((depth - lo) / max(hi - lo, 1e-6) * 255, 0, 255)).astype(np.uint8)
         view = cv2.applyColorMap(view, cv2.COLORMAP_JET)
         view[~valid] = 0
         cv2.imwrite(os.path.join(folder, "depth_view.jpg"), view)

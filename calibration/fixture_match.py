@@ -237,6 +237,9 @@ def match(meta, depth, bgr, tpl, args):
         fine = chamfer_search_dir(maps, tpts, normals, weights, args.res,
                                   th0 + np.radians(np.arange(-args.step, args.step + 1e-9, args.step / 8)))
         score, th, c_px = fine
+        if c_px is None:
+            raise SystemExit("no match: the engine rim is not fully in the picture. Move the camera above the engine "
+                             "first: python -u -m tasks.look_at_cover --target engine --source overview --velocity 0.4 --execute")
         R = rot(th)
         t_mm = c_px * args.res  # template origin in ortho mm (relative to box corner)
 

@@ -83,8 +83,11 @@ def in_area(xy_mm, area):
     return area[0] <= xy_mm[0] <= area[1] and area[2] <= xy_mm[1] <= area[3]
 
 
-def bright_cover(bgr, depth, K, T, table_z, area, near=None):
-    """Silver cover on the black table: bright, grey, cover-sized, lying on the table."""
+def bright_cover(bgr, depth, K, T, table_z, area, near=None, engine_mask=None, previous=None):
+    """Silver cover on the black table: bright, grey, cover-sized, lying on the table.
+
+    Several cover-like patches are sorted out automatically: patches touching the engine (its shiny
+    base / brackets) are dropped, then the one nearest the last saved cover (or the best size match) wins."""
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY).astype(float)
     sat = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)[..., 1]
     XY, ahead = table_xy(depth, K, T, table_z + 0.007, np.zeros(depth.shape))
@@ -111,8 +114,10 @@ def bright_cover(bgr, depth, K, T, table_z, area, near=None):
         size = sorted(rect[1], reverse=True)
         h = float(np.nanmedian(height[sel])) if np.isfinite(height[sel]).any() else 0.0
         ok = 75 <= size[0] <= 135 and 45 <= size[1] <= 105 and -15 <= h <= 30
+        near_engine = ok and engine_mask is not None and bool((engine_mask & sel).any())
+        ok = ok and not near_engine
         print(f"  bright patch: {sel.sum():5d} px, {size[0]:.0f} x {size[1]:.0f} mm, height {h:5.1f} mm, "
-              f"world [{rect[0][0]:.0f}, {rect[0][1]:.0f}] mm{'  <- cover-like' if ok else ''}")
+              f"world [{rect[0][0]:.0f}, {rect[0][1]:.0f}] mm{'  <- cover-like' if ok else ''}{'  (touches the engine: ignored)' if near_engine else ''}")
         if ok:
             found.append({"label": i, "pixels": int(sel.sum()), "top_mm": max(h, 0.0) + 14.0,
                           "center_xy_mm": [float(rect[0][0]), float(rect[0][1])], "size_mm": [float(v) for v in size],
@@ -122,9 +127,16 @@ def bright_cover(bgr, depth, K, T, table_z, area, near=None):
     if near is not None:
         return min(found, key=lambda b: np.hypot(b["center_xy_mm"][0] - near[0], b["center_xy_mm"][1] - near[1]))
     if len(found) > 1:
-        print("  MORE THAN ONE cover-like patch: " + "; ".join(f"[{b['center_xy_mm'][0]:.0f}, {b['center_xy_mm'][1]:.0f}]" for b in found)
-              + "  -> remove the other bright object, or give --cover-near X Y (mm)")
-        return "ambiguous"
+        names = "; ".join(f"[{b['center_xy_mm'][0]:.0f}, {b['center_xy_mm'][1]:.0f}]" for b in found)
+        if previous is not None:
+            pick = min(found, key=lambda b: np.hypot(b["center_xy_mm"][0] - previous[0], b["center_xy_mm"][1] - previous[1]))
+            why = f"nearest the last cover [{previous[0]:.0f}, {previous[1]:.0f}]"
+        else:
+            pick = min(found, key=lambda b: abs(b["size_mm"][0] - 98) + abs(b["size_mm"][1] - 74))
+            why = "closest to the cover size 98 x 74 mm"
+        print(f"  several cover-like patches ({names}): took [{pick['center_xy_mm'][0]:.0f}, "
+              f"{pick['center_xy_mm'][1]:.0f}], {why}. Wrong? give --cover-near X Y (mm)")
+        return pick
     return found[0]
 
 
@@ -176,7 +188,17 @@ def main():
               f"footprint {b['size_mm'][0]:.0f} x {b['size_mm'][1]:.0f} mm, "
               f"centre world [{b['center_xy_mm'][0]:.0f}, {b['center_xy_mm'][1]:.0f}] mm")
     cover, engine = classify(blobs, args.area)
-    bright = bright_cover(bgr, depth, K, T, args.table_z, args.area, args.cover_near) if bgr is not None else None
+    engine_mask = None
+    if engine is not None:  # engine pixels grown by ~25 px (~6 cm at the overview distance)
+        engine_mask = cv2.dilate((labels == engine["label"]).astype(np.uint8), np.ones((51, 51), np.uint8)) > 0
+    previous = None
+    if os.path.exists(LATEST):
+        try:
+            previous = yaml.safe_load(open(LATEST))["cover"]["xy_mm"]
+        except Exception:
+            previous = None
+    bright = (bright_cover(bgr, depth, K, T, args.table_z, args.area, args.cover_near, engine_mask, previous)
+              if bgr is not None else None)
     if bright == "ambiguous":
         cover = None
     elif bright is not None:
