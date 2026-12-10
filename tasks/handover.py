@@ -620,18 +620,49 @@ class Handover:
                 return float(d)
         return None
 
-    def pair_curves(self, curve_b, dur_b, curve_a, dur_a, what, wait='b', zone=True):
+    def check_camera_return(self, curve_b, dur_b, curve_a, dur_a):
+        """Predict a_park with B held above the cover. a_move still checks the actual return."""
+        self.link.spin(.3)
+        st = self.state().copy()
+        st.update({f'{PREFIX}arm_b_joint{i}': float(v) for i, v in enumerate(curve_b(dur_b))})
+        qa = curve_a(dur_a)
+        if self.qa_park is None:
+            raise RuntimeError('Camera approach: no arm A return pose')
+        if np.max(np.abs(qa - self.qa_park)) < .01:  # same no-motion case as a_park
+            return
+        back = self.planner_a.plan_joint_trajectory(qa, self.qa_park)
+        pr = (self.boxes.path_problem(back.q, 'arm_a', st, every=1) or
+              self.boxes.ceiling_problem(back.q, 'arm_a', st, self.a.frame_margin, every=1))
+        if pr:
+            raise RuntimeError(f'Arm A return preflight: {pr}. Choose a different starting pose.')
+
+    def pair_curves(self, curve_b, dur_b, curve_a, dur_a, what, wait='b', zone=True,
+                    table_views=False, plan_only=False):
         """Run both arms' planned curves at once; the `wait` arm starts as late as pair_delay says.
-        zone=False: only the box gap counts (arm B is not going to the engine)."""
+        zone=False skips the engine zone. Keep frame and inter-arm checks in all modes."""
+        if table_views:
+            self.check_camera_return(curve_b, dur_b, curve_a, dur_a)
+            self.link.spin(.3)
         st0 = self.state()
         for arm, cv, du in (('arm_a', curve_a, dur_a), ('arm_b', curve_b, dur_b)):
             qs = np.array([cv(t) for t in np.linspace(0., du, 60)])
             pr = self.boxes.ceiling_problem(qs, arm, st0, self.a.frame_margin, every=1)
             if pr:
                 raise RuntimeError(f'{what}: {pr}; not moving')
+        # The frame checks can outlast the feedback age limit. Service ROS before
+        # pair_delay reads state again. Never extend the controller's age limit.
+        if table_views:
+            self.link.spin(.3)
         d = self.pair_delay(curve_b, dur_b, curve_a, dur_a, wait=wait, zone=zone)
+        if table_views and (d is None or d >= dur_a):
+            reason = getattr(self, 'pair_why', 'no overlap')
+            raise RuntimeError(f'{what}: no overlapping camera move ({reason})')
         if d is None:
             raise RuntimeError(f'{what}: no timing keeps the arms apart ({self.pair_why}); doing it one arm at a time')
+        if plan_only:
+            say(f'READ ONLY: {what}, arm B delay {d:.1f} s, overlap {min(dur_b, dur_a - d):.1f} s. '
+                'Arm A return checked. No motion.')
+            return
         da, db = (0., d) if wait == 'b' else (d, 0.)
         ca0, dur0 = curve_a, dur_a
         curve_a, dur_a = (lambda t: ca0(min(max(t - da, 0.), dur0))), dur0 + da
@@ -639,7 +670,13 @@ class Handover:
             f'({max(dur_a, db + dur_b):.1f} s).')
         d = db
         self.link.spin(.3)  # fresh feedback after the timing search
-        set_state(self.cd, self.state())
+        st = self.state().copy()
+        if table_views:
+            for arm, cv in (('arm_a', curve_a), ('arm_b', curve_b)):
+                q = np.array([st[f'{PREFIX}{arm}_joint{i}'] for i in range(6)])
+                if np.max(np.abs(cv(0.) - q)) > .003:
+                    raise RuntimeError(f'{what}: {arm} moved since planning')
+        set_state(self.cd, st)
         self.cd.acquire()
         self.cd.max_rate = max(self.limits.execution_velocity, self.a.velocity_a)
         res, qb, qa = self.cd.pair(lambda q, t: curve_b(min(max(t - d, 0.), dur_b)),
@@ -1242,24 +1279,24 @@ def table_pick(ho, a, node, link, cover, engine_xy_mm, out_dir, py):
                          'perception/grasp_oop_documented/grasp_pose_transformer.py --ros-args -p depth_correction_mm:=3.0')
     target = np.r_[np.array(cover['xy_mm']) / 1000, a.table_z + .01]
     traj_b = ho.b_look_down(target, a.cover_view_h)
-    ca, da = ho.plan_a_to_seat() if not a.skip_seat else (None, None)
-    if not a.execute:
-        say(f'READ ONLY: arm B camera {a.cover_view_h * 100:.0f} cm above the cover ({traj_b.time[-1]:.1f} s)'
-            + ('' if ca is None else f', arm A camera above the seat ({da:.1f} s), together') + '. Not moving.')
-        return
-    say('Arm B: camera above the cover. Arm A: camera above the seat. Both move together. Step back.')
-    gate(node, '')
     cb, db = stage_curve(traj_b, 0, 1.)
+    ho.link.spin(.3)  # refresh after B inverse kinematics
+    ca, da = ho.plan_a_to_seat() if not a.skip_seat else (None, None)
+    if ca is not None:
+        # Run the same preflight before approval and again after the operator wait.
+        ho.pair_curves(cb, db, ca, da, 'Cover + seat cameras', zone=False,
+                       table_views=True, plan_only=True)
+    if not a.execute:
+        say(f'READ ONLY: arm B camera {a.cover_view_h * 100:.0f} cm above the cover ({db:.1f} s)'
+            + ('' if ca is None else f', arm A camera above the seat ({da:.1f} s)') + '. Not moving.')
+        return
+    say('Arm B: camera above the cover.' + (' Arm A: camera above the seat.' if ca is not None else '')
+        + ' Step back.')
+    gate(node, '')
     if ca is not None:
         ho.a_zone = True
-        try:
-            ho.pair_curves(cb, db, ca, da, 'Cover + seat cameras', zone=False)  # arm B stays at the cover
-        except RuntimeError as e:
-            if 'stopped' in str(e):
-                raise
-            say(f'  {e}')
-            ho.move_traj(traj_b)
-            ho.a_move(ho.planner_a.plan_joint_trajectory(ho.qa(), ca(da)))
+        # Never convert stale feedback or a rejected trajectory into sequential motion.
+        ho.pair_curves(cb, db, ca, da, 'Cover + seat cameras', zone=False, table_views=True)
         ho.start_seat_job(out_dir)
         say('Arm A: seat picture...')
         while ho.seat_job.poll() is None and not ho.seat_job_state().get('captured'):
