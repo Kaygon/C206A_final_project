@@ -43,7 +43,8 @@ from cover_heading import heading_xy, in_hand
 GOAL_PATH = os.path.join(cc.FOLDER, "place_goal.yaml")
 IN_HAND_PATH = os.path.join(cc.FOLDER, "last_cover_in_hand.yaml")
 CENTER_PATH = os.path.join(cc.FOLDER, "grasp_center.yaml")     # learned grasp centring, read by grasp_pose_transformer
-ERRORS_PATH = os.path.join(cc.FOLDER, "place_errors.yaml")     # written by tasks.check_place
+ERRORS_PATH = os.path.join(cc.FOLDER, "place_errors.yaml")
+APPLIED_PATH = os.path.join(cc.FOLDER, "grasp_shift_applied.yaml")  # written by grasp_pose_transformer     # written by tasks.check_place
 LEARN_RUNS = 5
 
 
@@ -86,7 +87,10 @@ def learn_slide(slide_mm):
     while closing with shift `applied`, so that grasp should have been shifted applied - slide_mm. New shift =
     median of the last 5 of those."""
     d = (yaml.safe_load(open(CENTER_PATH)) if os.path.exists(CENTER_PATH) else None) or {}
-    applied = float(d.get("lateral_mm", 0.0)) if "slides" in d else 0.0
+    try:  # the shift grasp_pose_transformer really used (it may still have been the check_place fallback)
+        applied = float((yaml.safe_load(open(APPLIED_PATH)) or {})["lateral_mm"])
+    except (OSError, KeyError, TypeError, ValueError):
+        applied = float(d.get("lateral_mm", 0.0)) if "slides" in d else 0.0
     hist = ((d.get("slides") or []) + [round(applied - slide_mm, 1)])[-10:]
     new = float(np.clip(np.median(hist[-LEARN_RUNS:]), -10.0, 10.0))
     with open(CENTER_PATH, "w") as f:

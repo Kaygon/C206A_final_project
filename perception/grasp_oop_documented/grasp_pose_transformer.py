@@ -66,6 +66,7 @@ class GraspPoseTransformer(Node):
         self.center_file = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
                                         'calibration', 'grasp_center.yaml')
         self.errors_file = os.path.join(os.path.dirname(self.center_file), 'place_errors.yaml')
+        self.applied_file = os.path.join(os.path.dirname(self.center_file), 'grasp_shift_applied.yaml')
         self.center_mtime, self.learned = None, 0.0  # learned shift along TCP x (m)
         self.timer = self.create_timer(0.1, self.update)
         self.get_logger().info(f'Visualization only: /grasp/base_waypoints in {self.base}; depth correction {self.depth*1000:+.1f} mm, lateral correction {self.lateral*1000:+.1f} mm (TCP x)')
@@ -188,6 +189,11 @@ class GraspPoseTransformer(Node):
             return
         self.learned = float(np.clip(v, -10.0, 10.0)) / 1000.0
         self.get_logger().info(f'auto centre: grasp shifted {self.learned*1000:+.1f} mm along TCP x ({src})')
+        try:  # tell place_planner which shift the next grasps really use, so its slide learning starts from it
+            with open(self.applied_file, 'w') as f:
+                yaml.safe_dump({'lateral_mm': round((self.learned + self.lateral) * 1000, 2), 'source': src}, f)
+        except OSError:
+            pass
 
     def update(self):
         """Retry exact-time TF without blocking the listener's executor."""
