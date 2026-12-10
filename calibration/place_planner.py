@@ -81,6 +81,19 @@ def learn_camera_bias(R_look, c_look, R_grasp, c_grasp):
     return old, e, len(runs)
 
 
+def learn_slide(slide_mm):
+    """Grasp shift along TCP x so the jaw centre lands on the cover. The cover moved slide_mm (toward the jaw centre)
+    while closing with shift `applied`, so that grasp should have been shifted applied - slide_mm. New shift =
+    median of the last 5 of those."""
+    d = (yaml.safe_load(open(CENTER_PATH)) if os.path.exists(CENTER_PATH) else None) or {}
+    applied = float(d.get("lateral_mm", 0.0)) if "slides" in d else 0.0
+    hist = ((d.get("slides") or []) + [round(applied - slide_mm, 1)])[-10:]
+    new = float(np.clip(np.median(hist[-LEARN_RUNS:]), -10.0, 10.0))
+    with open(CENTER_PATH, "w") as f:
+        yaml.safe_dump({"lateral_mm": round(new, 1), "slides": hist, "time": time.strftime("%Y-%m-%d %H:%M:%S")}, f)
+    return applied, new, len(hist)
+
+
 def learned_hand_offset():
     """Median in-hand offset (TCP x, y mm) of the last placements measured by tasks.check_place."""
     try:
@@ -113,6 +126,7 @@ class AutoFlip:
         self.T_tool0_tcp = T_tool0_tcp
         self.jaw, self.votes, self.hand, self.info = None, [], None, ""
         self.views = []  # (time, R_world_cam, centre xy mm) of every good view, for the camera bias
+        self.before, self.after, self.closed_at, self.slide_done, self.tcp_x = [], [], None, True, None
         self.rejected = 0
 
     def on_joints(self, names_positions):
@@ -120,8 +134,11 @@ class AutoFlip:
             self.jaw = float(names_positions[self.jaw_name])
 
     def on_cloud(self, msg):
-        if self.jaw is None or self.jaw <= JAW_OPEN or msg.width < 80:
-            return  # only measure while the cover is on the table (jaw open)
+        if self.jaw is None or msg.width < 80:
+            return
+        closed = self.jaw <= JAW_OPEN
+        if closed and (self.closed_at is None or time.time() - self.closed_at > 8):
+            return  # in the hand / carried: only the few seconds at the grasp pose right after closing are used
         from rclpy.duration import Duration
         from rclpy.time import Time
         try:
@@ -136,6 +153,13 @@ class AutoFlip:
         if not 0.03 <= float(np.median(P[:, 2])) <= 0.15:  # not lying on the table (engine, arm, ...)
             self.rejected += 1
             return
+        # same-pose before/after views for the slide measurement: plain point median (fingers cover both sides alike)
+        snap = (time.time(), T[:3, 3].copy(), np.median(P[:, :2], axis=0) * 1000)
+        if closed:
+            self.after.append(snap)
+            self.measure_slide()
+            return
+        self.before = [v for v in self.before if time.time() - v[0] < 10][-20:] + [snap]
         try:
             r = heading_xy(P[:, :2])
         except ValueError:
@@ -163,6 +187,7 @@ class AutoFlip:
             self.info = "UNDECIDED: no gripper state on /joint_states yet"
             return
         if self.jaw > JAW_OPEN:
+            self.closed_at, self.after = None, []
             self.hand = None
             if os.path.exists(IN_HAND_PATH):  # nothing in the hand: a saved grasp is stale
                 os.remove(IN_HAND_PATH)
@@ -175,6 +200,9 @@ class AutoFlip:
         h = self.measured()
         if h is not None and h[2] >= MIN_AGREE:
             T_now = self.node.lookup(self.world, self.tool0)  # the grasp pose (the arm holds still while closing)
+            self.closed_at, self.slide_done, self.after = time.time(), False, []
+            if self.T_tool0_tcp is not None:
+                self.tcp_x = T_now[:3, :3] @ self.T_tool0_tcp[:3, 0]
             a_tool = in_hand(h[0], T_now[:3, :3])
             c_tool = T_now[:3, :3].T @ (np.array([h[1][0] / 1000, h[1][1] / 1000, T_now[2, 3]]) - T_now[:3, 3])
             info = f"{h[3]} views of the cover before the grasp ({h[2]:.0%} agree)"
@@ -202,6 +230,31 @@ class AutoFlip:
             return
         self.info = ("UNDECIDED: cover held, but it was not seen before the grasp "
                      f"({len(self.votes)} views, {self.rejected} rejected). Keep place_planner running during the pick")
+
+    def measure_slide(self):
+        """How far the cover really moved while the jaw closed, seen by the wrist camera from the same pose before
+        and after (so camera calibration errors cancel). Along the jaw axis this is how far the first finger
+        pushed it. Learns the grasp shift that makes both fingers touch together (grasp_pose_transformer)."""
+        if self.slide_done or self.tcp_x is None or len(self.after) < 2:
+            return
+        cam = self.after[-1][1]
+        pre = [v for v in self.before if np.linalg.norm(v[1] - cam) < 0.005 and self.closed_at - v[0] < 6]
+        if not pre:
+            self.slide_done = True
+            print("  slide: no view of the cover at the grasp pose before closing (SAM3 too slow?); not measured",
+                  flush=True)
+            return
+        self.slide_done = True
+        move = np.median([v[2] for v in self.after], axis=0) - np.median([v[2] for v in pre], axis=0)
+        x = self.tcp_x[:2] / max(np.linalg.norm(self.tcp_x[:2]), 1e-9)
+        slide = float(move @ x)
+        across = float(np.linalg.norm(move - slide * x))
+        if abs(slide) > 15 or across > 8:
+            print(f"  slide: {slide:+.1f} mm along the jaw, {across:.1f} mm across: implausible, not used", flush=True)
+            return
+        applied, new, n = learn_slide(slide)
+        print(f"  slide: the cover moved {slide:+.1f} mm along the jaw axis while closing (grasp shift was "
+              f"{applied:+.1f} mm) -> next grasp shift {new:+.1f} mm ({n} grasps)", flush=True)
 
     def camera_bias(self, T_now):
         """Learn the wrist-camera bias from the look-pose views vs the grasp-orientation views of this pick.

@@ -164,6 +164,8 @@ def main():
     p.add_argument('--close-target', type=float, default=.82)
     p.add_argument('--contact-window', type=float, nargs=2, default=[.83, .90])
     p.add_argument('--gripper-speed', type=float, default=.1)
+    p.add_argument('--slide-views', type=float, default=2.5,
+                   help='seconds to hold after closing so place_planner can measure the slide (0 = off)')
     p.add_argument('--open-target', type=float, default=1.)
     p.add_argument('--velocity', type=float, default=.25, help='joint velocity cap (rad/s); was 0.15')
     p.add_argument('--acceleration', type=float, default=.40)
@@ -320,6 +322,10 @@ def main():
         g = jaw_retry(c, plan.curve(2, 0.), close_once)
         t_closed = time.time()
         print(f'Closed on the cover (jaw {g:.3f}).', flush=True)
+        if a.slide_views > 0:  # hold at the grasp pose so SAM3 sees how far the cover moved while closing
+            end = time.time() + a.slide_views
+            while rclpy.ok() and time.time() < end:
+                rclpy.spin_once(node, timeout_sec=.05)
 
         # 3. place decision from place_planner (measured grasp), then plan from the lift end
         place = None

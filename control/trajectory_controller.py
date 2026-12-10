@@ -40,7 +40,9 @@ class TrajectoryController:
         a=self.arms[arm]; q=a.snapshot(.3)
         if a.hardware[2]!=NAMES: raise RuntimeError('Unexpected hardware joint names')
         if a.external is None or time.monotonic()-a.external[0]>.3: raise RuntimeError('Stale external joint feedback '+arm)
-        if np.max(np.abs(a.external[1]-q))>.03: raise RuntimeError('External/hardware disagreement '+arm)
+        # the two feedback streams are sampled at slightly different times: at speed they differ by speed x lag
+        tol=.03+(getattr(self,'max_rate',None) or 0.)*.12
+        if np.max(np.abs(a.external[1]-q))>tol: raise RuntimeError(f'External/hardware disagreement {arm} ({np.max(np.abs(a.external[1]-q)):.3f} rad > {tol:.3f})')
         if a.gripper is None or time.monotonic()-a.gripper[0]>.3: raise RuntimeError('Stale gripper feedback '+arm)
         if not 0<=a.gripper[1]<=1: raise RuntimeError('Unexpected gripper feedback')
         return q,a.gripper[1]

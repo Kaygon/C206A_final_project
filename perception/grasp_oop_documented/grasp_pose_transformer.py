@@ -157,31 +157,37 @@ class GraspPoseTransformer(Node):
             self.invalidate()
 
     def read_center(self):
-        """Jaw-centre offset learned from the placements (calibration/place_errors.yaml, tasks.check_place).
+        """Grasp shift along TCP x (jaw axis) so both fingers touch the cover together.
 
-        After every place, check_place measures where the cover really sat in the hand: along the jaw closing
-        axis (TCP x) it is consistently ~+5 mm from the TCP, with or without a flip, so the real centre between
-        the fingers is that far from the URDF TCP and one finger touches first. The grasp is moved the other
-        way by the median of the last 5 placements, so both fingers touch together. Re-read when the file changes."""
+        Preferred: calibration/grasp_center.yaml, written by place_planner from how far the wrist camera saw the
+        cover move while the jaw closed (same camera pose before/after, so it measures the push of the first
+        finger directly). Fallback before any such measurement: -median in-hand offset from check_place
+        (calibration/place_errors.yaml). Re-read when either file changes."""
         if not self.auto_center:
             return
-        try:
-            m = os.path.getmtime(self.errors_file)
-        except OSError:
+        mt = []
+        for f in (self.center_file, self.errors_file):
+            try:
+                mt.append(os.path.getmtime(f))
+            except OSError:
+                mt.append(None)
+        if mt == self.center_mtime:
             return
-        if m == self.center_mtime:
-            return
-        self.center_mtime = m
+        self.center_mtime = mt
         try:
-            runs = yaml.safe_load(open(self.errors_file)) or []
-            xs = [float(r['slide_x_mm']) for r in runs if 'slide_x_mm' in r][-5:]
+            d = (yaml.safe_load(open(self.center_file)) or {}) if mt[0] else {}
+            if d.get('slides'):
+                v, src = float(d['lateral_mm']), f'measured slide while closing, {len(d["slides"])} grasps'
+            else:
+                runs = (yaml.safe_load(open(self.errors_file)) or []) if mt[1] else []
+                xs = [float(r['slide_x_mm']) for r in runs if 'slide_x_mm' in r][-5:]
+                if not xs:
+                    return
+                v, src = -float(np.median(xs)), f'in-hand offset from {len(xs)} placements'
         except Exception:
             return
-        if not xs:
-            return
-        self.learned = -float(np.clip(np.median(xs), -10.0, 10.0)) / 1000.0
-        self.get_logger().info(f'auto centre: jaw centre is {-self.learned*1000:+.1f} mm along TCP x (median of '
-                               f'{len(xs)} placements) -> grasp shifted {self.learned*1000:+.1f} mm')
+        self.learned = float(np.clip(v, -10.0, 10.0)) / 1000.0
+        self.get_logger().info(f'auto centre: grasp shifted {self.learned*1000:+.1f} mm along TCP x ({src})')
 
     def update(self):
         """Retry exact-time TF without blocking the listener's executor."""
