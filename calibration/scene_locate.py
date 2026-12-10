@@ -188,9 +188,18 @@ def main():
               f"footprint {b['size_mm'][0]:.0f} x {b['size_mm'][1]:.0f} mm, "
               f"centre world [{b['center_xy_mm'][0]:.0f}, {b['center_xy_mm'][1]:.0f}] mm")
     cover, engine = classify(blobs, args.area)
+    if engine is None:
+        # the engine touches something taller in the picture (arm B hanging over it, the robot base, cables), so
+        # it is part of a bigger blob: look again only at its top layer (85-165 mm above the table)
+        top_blobs, top_labels, _ = find_blobs(depth, K, T, args.table_z, min_mm=85.0, max_mm=165.0, min_area_px=1500)
+        engine = classify([b for b in top_blobs if b["size_mm"][0] <= 700], args.area)[1]
+        if engine is not None:
+            engine["mask"] = top_labels == engine["label"]
+            print(f"  engine found in its top layer only (it touches a taller object in the overview picture)")
     engine_mask = None
     if engine is not None:  # engine pixels grown by ~25 px (~6 cm at the overview distance)
-        engine_mask = cv2.dilate((labels == engine["label"]).astype(np.uint8), np.ones((51, 51), np.uint8)) > 0
+        engine_mask = cv2.dilate((engine["mask"] if "mask" in engine else labels == engine["label"]).astype(np.uint8),
+                                  np.ones((51, 51), np.uint8)) > 0
     previous = None
     if os.path.exists(LATEST):
         try:

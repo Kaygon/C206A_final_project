@@ -125,11 +125,11 @@ def jaw_retry(c, q_hold, action, tries=3):
         try:
             return action()
         except RuntimeError as e:
-            if 'Streaming deadline missed' not in str(e) or k == tries - 1:
+            if not any(m in str(e) for m in ('Streaming deadline missed', 'did not settle')) or k == tries - 1:
                 raise
             time.sleep(.5)
             _, g_now = c.snapshot('arm_b')
-            print(f'  stream hiccup during the jaw move (jaw at {g_now:.3f}); retrying ({k + 2}/{tries})', flush=True)
+            print(f'  jaw move interrupted ({e}; jaw at {g_now:.3f}); retrying ({k + 2}/{tries})', flush=True)
             c.set_start(q_hold, g_now)
             c.acquire()
 
