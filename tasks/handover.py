@@ -31,7 +31,8 @@ Needs running: cameras, model, publish_calib, SAM3, perception.plate_tracker, pl
 (+ grasp transformer for a table pick). --arm-a off: arm B alone does everything, one step at a time.
 Two arms at once: one controller streams both (control/two_arms.py DualController); every joint move is timed so
 the arms' collision boxes stay --arm-gap (5 cm) apart, checked again live every ~40 ms (both stop if not).
-NOT checked against the table, engine, frame or a person. Hold the E-stop.
+Every arm part is also kept --frame-margin (3 cm) below the overhead frame beams (URDF boxes).
+NOT checked against the table, engine or a person. Hold the E-stop.
 
   python -u -m tasks.handover                     # read only: checks, search, plans; no motion
   python -u -m tasks.handover --execute
