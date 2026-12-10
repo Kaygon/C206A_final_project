@@ -35,8 +35,10 @@ def main():
         with open(a.out, 'w') as f:  # the camera may move from here on
             yaml.safe_dump(res, f)
         shutil.copy(CAL, CAL + '.before_handover')
+        model = os.environ.get('C106A_SEAT_ALIGNMENT')
+        extra = ['--cross-arm', model] if model and a.camera == 'arm_a_wrist_camera' else []
         m = subprocess.run(['nice', '-n', '19', sys.executable, 'calibration/fixture_match.py', res['folder'],
-                            '--step', '4', '--save'], capture_output=True, text=True, timeout=600)
+                            '--step', '4', '--save', *extra], capture_output=True, text=True, timeout=600)
         s = re.search(r'mean edge distance ([\d.]+) mm', m.stdout or '')
         if m.returncode or s is None:
             shutil.copy(CAL + '.before_handover', CAL)
@@ -46,7 +48,11 @@ def main():
             shutil.copy(CAL + '.before_handover', CAL)
             raise RuntimeError(f"match {res['score_mm']:.2f} mm > {a.max_match_mm}: kept the previous seat "
                                f"(see {os.path.join(res['folder'], 'match.jpg')})")
-        res.update(ok=True, message=f"seat matched ({res['score_mm']:.2f} mm)")
+        alignment = next((line for line in m.stdout.splitlines() if line.startswith('Cross-arm A->B:')), '')
+        if extra and not alignment:
+            shutil.copy(CAL + '.before_handover', CAL)
+            raise RuntimeError('Arm A alignment requested but missing')
+        res.update(ok=True, message=f"seat matched ({res['score_mm']:.2f} mm)" + (" " + alignment if alignment else ""))
     except Exception as e:  # noqa: BLE001 - reported to the parent through the file
         res['message'] = str(e)
     with open(a.out, 'w') as f:
