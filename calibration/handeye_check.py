@@ -10,6 +10,8 @@ angle does not depend on where the camera sits). So for every pair of samples it
   picture and the arm pose were taken at different moments.
 
 Usage:  python3 calibration/handeye_check.py --arm arm_a
+        python3 calibration/handeye_check.py --arm arm_a --drop            (leave out the samples that disagree)
+        python3 calibration/handeye_check.py --arm arm_a --drop --save     (and save it if the spread is < 5 mm)
 """
 import argparse
 import itertools
@@ -30,6 +32,10 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument('--arm', required=True, choices=['arm_a', 'arm_b'])
     p.add_argument('--samples', help='samples yaml (default: calibration/<arm>_wrist_camera_handeye_samples.yaml)')
+    p.add_argument('--drop', type=int, nargs='*', default=None,
+                   help='sample numbers to leave out; with no numbers, leave out the ones that disagree (> 5 deg)')
+    p.add_argument('--save', action='store_true',
+                   help='save the solve (without the dropped samples) to camera_calibration.yaml if the spread is < 5 mm')
     a = p.parse_args()
     path = a.samples or os.path.join(cc.FOLDER, f'{a.arm}_wrist_camera_handeye_samples.yaml')
     data = yaml.safe_load(open(path))
@@ -69,6 +75,29 @@ def main():
             best = (r[0], s)
     print(f'board size scan: best spread {best[0]:.1f} mm at {best[1]:.2f} x the configured size')
 
+    if a.drop is not None:
+        drop = set(a.drop) if a.drop else {k for m, k in bad if m > 5}
+        keep = [smp for k, smp in enumerate(samples) if k not in drop]
+        print(f'\nwithout samples {sorted(drop)}: {len(keep)} left')
+        if len(keep) < 8:
+            raise SystemExit('  fewer than 8 samples left: record again')
+        r = solve_handeye(keep)
+        spread2, name2, X2, rot2 = r[0]
+        turns = max(angle_deg(np.linalg.inv(g1) @ g2) for (g1, _), (g2, _) in itertools.combinations(keep, 2))
+        print(f'  solve: {name2}, board spread {spread2:.1f} mm, rotation spread {rot2:.1f} deg, '
+              f'camera {np.linalg.norm(X2[:3, 3]) * 1000:.1f} mm from the TCP, largest turn between poses {turns:.0f} deg')
+        if a.save:
+            if spread2 >= 5:
+                raise SystemExit(f'  NOT saved: spread {spread2:.1f} mm is still >= 5 mm')
+            camera = f'{a.arm}_wrist_camera'
+            cfg = cc.load_config()
+            cc.save_result(f'{camera}_handeye', cfg['tcp_frame'].format(arm=a.arm),
+                           f'{camera}_left_camera_frame_optical', X2,
+                           {'method': f'handeye_{name2}', 'samples': len(keep), 'dropped': sorted(drop),
+                            'board_spread_mm': round(spread2, 3), 'publish': False})
+            print('  saved. Restart the calibration publisher so it is used.')
+        return
+
     print('\nVERDICT:')
     if np.median(np.abs(diff)) > 1.5:
         print(f'  TCP and camera turns disagree (median {np.median(np.abs(diff)):.1f} deg). The tf of '
@@ -79,7 +108,8 @@ def main():
               'black_square_m and gap_m again.')
     elif spread > 5:
         print('  The turns agree, so the arm and camera are fine: the board most likely moved during the '
-              f'recording (or a few bad samples: {", ".join("#" + str(k) for _, k in bad[:3])}). Tape it down and record again.')
+              f'recording (or a few bad samples: {", ".join("#" + str(k) for _, k in bad[:3])}). Try without them: '
+              f'python3 calibration/handeye_check.py --arm {a.arm} --drop   (add --save to keep it if the spread is < 5 mm)')
     else:
         print(f'  Looks fine ({spread:.1f} mm).')
     _ = board_spread_mm
