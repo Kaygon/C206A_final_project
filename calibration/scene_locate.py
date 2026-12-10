@@ -48,13 +48,35 @@ def table_xy(depth, K, T, table_z, height_mm):
     return o[:2] + t[..., None] * rays[..., :2], t > 0
 
 
+def table_plane(pts, T, table_z, band=0.04, max_tilt=5.0):
+    """Table plane in the camera frame (n.p + d = 0, n towards the camera = up) and its tilt (deg).
+
+    Fits only points within `band` of the known table height (world), so a big flat thing closer to the
+    camera (a person, a board, an arm, the frame) cannot win the fit. If too few points are left or the fit is
+    tilted more than max_tilt, the known plane z = table_z is used (printed)."""
+    R, t = T[:3, :3], T[:3, 3]
+    zw = pts @ R[2] + t[2]
+    near = pts[np.abs(zw - table_z) < band]
+    known = (R[2].copy(), float(t[2] - table_z))          # world z - table_z, in camera coordinates
+    if len(near) < 3000:
+        print(f"  table fit: only {len(near)} depth points near the table height; using the known table z")
+        return known[0], known[1], 0.0, True
+    n, d = ransac_plane(near[np.random.default_rng(1).choice(len(near), min(len(near), 60000), replace=False)],
+                        threshold=0.006, iterations=800)
+    if (R @ n)[2] < 0:
+        n, d = -n, -d
+    tilt = float(np.degrees(np.arccos(min(1.0, (R @ n)[2]))))
+    if tilt > max_tilt:
+        print(f"  table fit tilted {tilt:.1f} deg (something big in view?); using the known table z")
+        return known[0], known[1], tilt, True
+    return n, d, tilt, False
+
+
 def find_blobs(depth, K, T, table_z, min_mm=5.0, max_mm=300.0, min_area_px=150):
     P = back_project(depth, K)
     valid = np.isfinite(depth) & (depth > 0.1) & (depth < 2.5)
     pts = P[valid]
-    sample = pts[np.random.default_rng(1).choice(len(pts), min(len(pts), 60000), replace=False)]
-    n, d = ransac_plane(sample, threshold=0.006, iterations=800)
-    tilt = np.degrees(np.arccos(min(1.0, abs((T[:3, :3] @ n)[2]))))
+    n, d, tilt, _ = table_plane(pts, T, table_z)
     height = np.full(depth.shape, np.nan)
     height[valid] = (pts @ n + d) * 1000
     XY, ahead = table_xy(depth, K, T, table_z, height)
@@ -101,8 +123,7 @@ def bright_cover(bgr, depth, K, T, table_z, area, near=None, engine_mask=None, p
     P = back_project(depth, K)
     valid = np.isfinite(depth) & (depth > 0.1) & (depth < 2.5)
     pts = P[valid]
-    n, d = ransac_plane(pts[np.random.default_rng(1).choice(len(pts), min(len(pts), 60000), replace=False)],
-                        threshold=0.006, iterations=800)
+    n, d, _, _ = table_plane(pts, T, table_z)
     height = np.full(depth.shape, np.nan)
     height[valid] = (pts @ n + d) * 1000
     found = []
