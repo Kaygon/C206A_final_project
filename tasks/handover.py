@@ -400,7 +400,9 @@ class Handover:
 
     def check_b_path(self, qs):
         if self.use_a:
-            pr = self.boxes.path_problem(np.asarray(qs), 'arm_b', self.state())
+            st = self.state()
+            pr = self.boxes.path_problem(np.asarray(qs), 'arm_b', st) or \
+                self.boxes.ceiling_problem(np.asarray(qs), 'arm_b', st, self.a.frame_margin)
             if pr:
                 raise RuntimeError(pr)
 
@@ -477,6 +479,9 @@ class Handover:
                 if top > a.max_wrist_z:
                     reject('wrist above the overhead beam')
                     continue
+                if self.boxes.ceiling_problem(traj.q, 'arm_a', st0, a.frame_margin):
+                    reject('arm rises above the overhead frame')
+                    continue
                 if low < a.table_z + .10:
                     reject('path dips near the table')
                     continue
@@ -499,7 +504,8 @@ class Handover:
         curve, dur = stage_curve(traj, 0, 1.)
         if np.max(np.abs(curve(0.) - self.qa())) > .003:
             raise RuntimeError('arm A move does not start where arm A is')
-        pr = self.boxes.path_problem(traj.q, 'arm_a', st)  # slow: before the controller takes its fresh state
+        pr = self.boxes.path_problem(traj.q, 'arm_a', st) or \
+            self.boxes.ceiling_problem(traj.q, 'arm_a', st, self.a.frame_margin)  # slow: before fresh state
         if pr:
             raise RuntimeError(pr)
         self.link.spin(.3)
@@ -616,6 +622,12 @@ class Handover:
     def pair_curves(self, curve_b, dur_b, curve_a, dur_a, what, wait='b', zone=True):
         """Run both arms' planned curves at once; the `wait` arm starts as late as pair_delay says.
         zone=False: only the box gap counts (arm B is not going to the engine)."""
+        st0 = self.state()
+        for arm, cv, du in (('arm_a', curve_a, dur_a), ('arm_b', curve_b, dur_b)):
+            qs = np.array([cv(t) for t in np.linspace(0., du, 60)])
+            pr = self.boxes.ceiling_problem(qs, arm, st0, self.a.frame_margin, every=1)
+            if pr:
+                raise RuntimeError(f'{what}: {pr}; not moving')
         d = self.pair_delay(curve_b, dur_b, curve_a, dur_a, wait=wait, zone=zone)
         if d is None:
             raise RuntimeError(f'{what}: no timing keeps the arms apart ({self.pair_why}); doing it one arm at a time')
@@ -1315,6 +1327,8 @@ def main():
                    'YMIN', 'YMAX', 'ZMIN', 'ZMAX'), help='while following, the TCP stays in here (world m)')
     p.add_argument('--min-grasp-h', type=float, default=.10, help='plate face at least this high above the table (m)')
     p.add_argument('--max-wrist-z', type=float, default=.85)
+    p.add_argument('--frame-margin', type=float, default=.03,
+                   help='closest any arm part may get to the overhead frame beams (m, box check from the URDF)')
     p.add_argument('--grasp-fit', type=float, default=.7, help='tracker outline fit needed to grasp')
     # approach + grasp
     p.add_argument('--pre-gap', type=float, default=.06)
