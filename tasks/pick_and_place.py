@@ -127,7 +127,9 @@ def jaw_retry(c, q_hold, action, tries=3):
         except RuntimeError as e:
             if not any(m in str(e) for m in ('Streaming deadline missed', 'did not settle')) or k == tries - 1:
                 raise
-            time.sleep(.5)
+            end = time.monotonic() + 1.0  # let the feedback streams catch up (they are read by spinning, not sleeping)
+            while rclpy.ok() and time.monotonic() < end:
+                rclpy.spin_once(c.node, timeout_sec=.02)
             _, g_now = c.snapshot('arm_b')
             print(f'  jaw move interrupted ({e}; jaw at {g_now:.3f}); retrying ({k + 2}/{tries})', flush=True)
             c.set_start(q_hold, g_now)
