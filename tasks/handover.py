@@ -1166,6 +1166,7 @@ def cam_check(ho, a, node, link, cover, py):
     plan = None
     why = []
     for spot in spots:
+        link.spin(.3)  # fresh joint feedback: each try plans for a few seconds
         if spot is None:
             qr, traj_r, where = qb0, ho.planner.plan_joint_trajectory(q_look, qb0), 'back to its start pose'
         else:
@@ -1186,7 +1187,7 @@ def cam_check(ho, a, node, link, cover, py):
     if plan is None:
         raise SystemExit('No way found for arm A to look at the cover with arm B out of its way. Put the cover '
                          'nearer arm A (its base is at y %.0f mm, arm B\'s at y %.0f mm).\n  '
-                         % (ho.T_wa[1, 3] * 1000, b_base[1] * 1000) + '\n  '.join(why[-2:]))
+                         % (ho.T_wa[1, 3] * 1000, b_base[1] * 1000) + '\n  '.join(why))
     traj_r, qr, where = plan
     say(f'  then arm B moves {where} ({traj_r.time[-1]:.1f} s).')
     say(f'  then arm A: {info}, capture, back.')
