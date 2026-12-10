@@ -73,11 +73,16 @@ def rot_angle(R):
     return float(np.arccos(np.clip((np.trace(R) - 1) / 2, -1, 1)))
 
 
-def voxel(P, size):
+def voxel(P, size, mean=False):
+    """One point per voxel: the first one, or (mean=True) the average, which smooths depth noise."""
     if not len(P):
         return P
-    _, idx = np.unique(np.floor(P / size).astype(np.int64), axis=0, return_index=True)
-    return P[idx]
+    _, idx, inv = np.unique(np.floor(P / size).astype(np.int64), axis=0, return_index=True, return_inverse=True)
+    if not mean:
+        return P[idx]
+    inv = inv.reshape(-1)
+    n = np.bincount(inv)
+    return np.column_stack([np.bincount(inv, weights=P[:, k]) / n for k in range(3)])
 
 
 def frame_from_points(P, cam_pos, size_range=((0.075, 0.130), (0.050, 0.100))):
@@ -397,3 +402,83 @@ def in_hand(views, T_tool0_tcp, thickness=0.0132, insertion=0.007):
     return {'a_tool': np.array([a[0], a[1], 0.0]), 'c_tool_m': c_tool, 'dz_m': face - face_nominal,
             'tilt_deg': tilt, 'jaw_offset_mm': jaw * 1000, 'contrast_mm': float(np.median([r[1] for r in res])),
             'agree': agree, 'n': len(res)}
+
+
+def bottom_frame(T_top, thickness=0.0132):
+    """Frame of the plate's OTHER face (seen from the far side): same x, z turned round, origin through the plate."""
+    R = T_top[:3, :3] @ np.diag([1., -1., -1.])
+    return make_T(R, T_top[:3, 3] - T_top[:3, 2] * thickness)
+
+
+def top_from_bottom(T_bottom, thickness=0.0132):
+    """Inverse of bottom_frame."""
+    return make_T(T_bottom[:3, :3] @ np.diag([1., -1., -1.]), T_bottom[:3, 3] - T_bottom[:3, 2] * thickness)
+
+
+def tool_plate(T_tool0_top, T_tool0_tcp, insertion=0.007):
+    """a_tool, c_tool, dz, tilt (deg) from the top-face frame of the plate in tool0 (same meaning as in_hand)."""
+    a = T_tool0_top[:3, 0].copy()
+    a[2] = 0.0
+    a /= np.linalg.norm(a)
+    c = np.array([T_tool0_top[0, 3], T_tool0_top[1, 3], 0.0])
+    dz = float(T_tool0_top[2, 3] - (T_tool0_tcp[2, 3] - insertion))
+    tilt = float(np.degrees(np.arccos(np.clip(-T_tool0_top[2, 2], -1, 1))))  # top normal should be tool -z
+    return a, c, dz, tilt
+
+
+def tool0_top_frame(a_tool, c_tool, dz, T_tool0_tcp, insertion=0.007):
+    """Top-face plate frame in tool0 from a measured in-hand pose (normal = tool -z, towards the flange)."""
+    z = np.array([0., 0., -1.])
+    x = np.array([a_tool[0], a_tool[1], 0.])
+    x /= np.linalg.norm(x)
+    return make_T(np.column_stack([x, np.cross(z, x), z]),
+                  np.array([c_tool[0], c_tool[1], T_tool0_tcp[2, 3] - insertion + dz]))
+
+
+def fit_both_ways(scene, T_pred, poly, outline=None):
+    """Outline fit from T_pred and from T_pred turned 180 deg about its normal; the better one (round end).
+    Returns (T, quality, margin) or (None, reason, 0)."""
+    outline = outline_points(poly) if outline is None else outline
+    flip = np.diag([-1., -1., 1., 1.])
+    r1 = track(scene, T_pred, '?', poly, outline, passes=3)
+    r2 = track(scene, T_pred @ flip, '?', poly, outline, passes=3)
+    ok = [r for r in (r1, r2) if r[0] is not None]
+    if not ok:
+        return None, r1[1], 0.0
+    ok.sort(key=lambda r: -r[1]['fit'])
+    margin = ok[0][1]['fit'] - (ok[1][1]['fit'] if len(ok) > 1 else 0.0)
+    return ok[0][0], ok[0][1], float(margin)
+
+
+def find_flat_plate(P, cam_pos, iters=300, band=0.006, seed=0):
+    """Is there a plate-sized flat patch among these points (e.g. the tip of an arm seen by the overview camera)?
+    RANSAC plane, biggest connected flat patch, then frame_from_points' size check.
+    Returns (T_world_plate, info) or (None, reason)."""
+    from scipy import ndimage
+    P = np.asarray(P, float)
+    if len(P) < 150:
+        return None, f'{len(P)} points'
+    rng = np.random.default_rng(seed)
+    best = None
+    for _ in range(iters):
+        a, b, c = P[rng.choice(len(P), 3, replace=False)]
+        n = np.cross(b - a, c - a)
+        if np.linalg.norm(n) < 1e-9:
+            continue
+        n /= np.linalg.norm(n)
+        inl = np.abs((P - a) @ n) < band
+        if best is None or inl.sum() > best.sum():
+            best = inl
+    Q = P[best]
+    # biggest connected patch in a 5 mm raster of the plane
+    c = Q.mean(0)
+    _, V = np.linalg.eigh(np.cov((Q - c).T))
+    uv = (Q - c) @ V[:, 1:]
+    ij = np.floor((uv - uv.min(0)) / 0.005).astype(int)
+    occ = np.zeros(ij.max(0) + 1, bool)
+    occ[ij[:, 0], ij[:, 1]] = True
+    lab, nl = ndimage.label(occ)
+    if nl == 0:
+        return None, 'no flat patch'
+    keep = lab[ij[:, 0], ij[:, 1]] == 1 + int(np.argmax(ndimage.sum(np.ones_like(occ), lab, range(1, nl + 1))))
+    return frame_from_points(Q[keep], cam_pos)

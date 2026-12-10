@@ -186,6 +186,33 @@ def test_servo_profile():
     assert max(lag) < .06 and np.abs(q - .3).max() < 2e-3
 
 
+
+def test_overview_grip():
+    """Plate in the gripper shown bottom-up to a far camera (4 mm depth noise): grip recovered from the outline."""
+    T_tool0_tcp = pg.make_T(np.eye(3), np.array([0, 0, 0.1422]))
+    true = pg.tool0_top_frame([0.1, 1.0, 0], [0.004, -0.016, 0], -0.002, T_tool0_tcp)
+    est = pg.tool0_top_frame([0.0, 1.0, 0], [0.0, -0.010, 0], 0.0, T_tool0_tcp)  # wrist estimate, a bit off
+    T_w_tool0 = pg.make_T(Rotation.from_euler('xyz', [160, 20, 40], degrees=True).as_matrix(), np.array([.9, .8, .55]))
+    m, _, _ = pg.plate_model(2.0)
+    face = m[m[:, 2] == 0]
+    Tb = pg.bottom_frame(T_w_tool0 @ true)
+    pts = face @ Tb[:3, :3].T + Tb[:3, 3]
+    fing = RNG.uniform([-0.011, -0.05, -0.02], [0.011, 0.05, 0.03], (800, 3))  # pads on the long edges, in TCP
+    fing = fing[np.abs(fing[:, 1]) > 0.039]
+    Ttcp = T_w_tool0 @ T_tool0_tcp
+    pts = np.vstack([pts, fing @ Ttcp[:3, :3].T + Ttcp[:3, 3]])
+    view = Tb[:3, 2]  # camera looks along the face normal: ZED noise is mostly along the ray
+    frames = [pts + RNG.normal(0, .004, (len(pts), 1)) * view + RNG.normal(0, .001, pts.shape) for _ in range(5)]
+    P = pg.voxel(np.vstack(frames), 0.003, mean=True)
+    T_fit, q, margin = pg.fit_both_ways(P, pg.bottom_frame(T_w_tool0 @ est), POLY)
+    meas = np.linalg.inv(T_w_tool0) @ pg.top_from_bottom(T_fit)
+    a, c, dz, tilt = pg.tool_plate(meas, T_tool0_tcp)
+    a_t, c_t, dz_t, _ = pg.tool_plate(true, T_tool0_tcp)
+    print(f'overview grip: centre err {np.linalg.norm(c - c_t) * 1000:.1f} mm, round end err '
+          f'{np.degrees(np.arccos(np.clip(a @ a_t, -1, 1))):.1f} deg, dz {dz * 1000:+.1f} (true {dz_t * 1000:+.1f}) mm, '
+          f'tilt {tilt:.1f} deg, fit {q["fit"]:.2f}, margin {margin:.2f}')
+    assert np.linalg.norm(c - c_t) < 0.003 and a @ a_t > np.cos(np.radians(3)) and abs(dz - dz_t) < 0.003
+
 if __name__ == '__main__':
     for name, f in list(globals().items()):
         if name.startswith('test_'):

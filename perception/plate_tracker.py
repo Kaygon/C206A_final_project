@@ -13,7 +13,8 @@ Publishes
                           source, lost, ...}. tasks.handover follows this.
   /handover/plate_pose    PoseStamped (world) and /handover/plate_marker (D outline) for RViz.
 
-  python3 -u -m perception.plate_tracker              # own terminal ("plate tracker"), next to SAM3
+  python3 -u -m perception.plate_tracker                    # "plate tracker" terminal (arm B camera + SAM3)
+  python3 -u -m perception.plate_tracker --camera arm_a     # "plate tracker A" terminal: arm A camera
 """
 import argparse
 import collections
@@ -59,7 +60,7 @@ def T_of(tf):
 
 class PlateTracker(Node):
     def __init__(self, a):
-        super().__init__('plate_tracker')
+        super().__init__(a.name)
         self.a = a
         self.buf = Buffer(cache_time=Duration(seconds=20.))
         self.tfl = TransformListener(self.buf, self)
@@ -76,13 +77,31 @@ class PlateTracker(Node):
         self.sam3_miss, self.sam3_seen = 0, 0.0
         self.d_checked, self.d_margin = False, 0.0  # D direction (+x = round end) checked against the free end
         self.last_reason, self.last_lost_pub = '', 0.0
-        self.pub = self.create_publisher(String, '/handover/plate', 10)
-        self.pose_pub = self.create_publisher(PoseStamped, '/handover/plate_pose', 10)
-        self.marker_pub = self.create_publisher(Marker, '/handover/plate_marker', 10)
-        self.create_subscription(PointCloud2, a.sam3_topic, self.on_sam3, 2)
+        self.pub = self.create_publisher(String, a.out_topic, 10)
+        self.pose_pub = self.create_publisher(PoseStamped, a.out_topic + '_pose', 10)
+        self.marker_pub = self.create_publisher(Marker, a.out_topic + '_marker', 10)
+        if a.sam3_topic != 'none':
+            self.create_subscription(PointCloud2, a.sam3_topic, self.on_sam3, 2)
+        if a.seed_topic:  # start from another tracker's pose (arm A's camera has no SAM3 of its own)
+            self.create_subscription(String, a.seed_topic, self.on_seed, 10)
         self.create_subscription(PointCloud2, a.raw_topic, self.on_raw, qos_profile_sensor_data)
         self.create_timer(0.5, self.watchdog)
-        self.get_logger().info(f'plate tracker: SAM3 {a.sam3_topic} + {a.raw_topic} at <= {a.rate:g} Hz -> /handover/plate')
+        self.get_logger().info(f'plate tracker: SAM3 {a.sam3_topic}, seed {a.seed_topic or "-"} + {a.raw_topic} '
+                               f'at <= {a.rate:g} Hz -> {a.out_topic}')
+
+    def on_seed(self, msg):
+        try:
+            d = json.loads(msg.data)
+        except ValueError:
+            return
+        if d.get('lost') or self.T is not None or 'T' not in d:
+            return
+        self.sam3_seen = time.time()  # the seeding tracker vouches for the plate (it has SAM3)
+        self.reset(np.array(d['T']).reshape(4, 4), d['stamp'], f"seeded from {self.a.seed_topic}")
+        if d.get('hand') in ('+x', '-x'):
+            self.sides.extend([d['hand']] * 4)
+            self.side = d['hand']
+            self.d_checked = bool(d.get('d_checked'))
 
     # ------------------------------------------------------------------ helpers
     def lookup(self, frame, stamp):
@@ -232,7 +251,8 @@ class PlateTracker(Node):
 
     def watchdog(self):
         now = time.time()
-        if self.T is not None and now - self.last_ok > self.a.lost_s and now - self.sam3_seen > self.a.lost_s:
+        if self.T is not None and now - self.last_ok > self.a.lost_s and (now - self.sam3_seen > self.a.lost_s
+                                                                           or self.a.sam3_topic == 'none'):
             self.lose(self.last_reason or 'no update')
         if self.T is None and now - self.last_lost_pub > 0.5:
             self.last_lost_pub = now
@@ -242,9 +262,13 @@ class PlateTracker(Node):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('--camera', choices=['arm_b', 'arm_a'], default='arm_b',
+                   help="arm_a: arm A's wrist camera, started from arm B's tracker (no SAM3), publishes /handover/plate_a")
     p.add_argument('--rate', type=float, default=10., help='max tracking updates per second')
     p.add_argument('--sam3-topic', default='/grasp/object_cloud')
-    p.add_argument('--raw-topic', default=RAW)
+    p.add_argument('--raw-topic', default=None)
+    p.add_argument('--out-topic', default=None)
+    p.add_argument('--seed-topic', default=None)
     p.add_argument('--gate-m', type=float, default=0.12, help='only camera points this close to the predicted plate')
     p.add_argument('--min-fit', type=float, default=0.55, help='share of the outline that must match')
     p.add_argument('--lost-s', type=float, default=1.0, help='no good update this long = lost (SAM3 re-acquires)')
@@ -255,6 +279,12 @@ def main():
     p.add_argument('--table-z', type=float, default=.082)
     p.add_argument('--min-height', type=float, default=.04, help='a face lower than this above the table = on the table')
     a = p.parse_args()
+    a.raw_topic = a.raw_topic or RAW.replace('arm_b', a.camera)
+    a.out_topic = a.out_topic or ('/handover/plate' if a.camera == 'arm_b' else '/handover/plate_a')
+    if a.camera == 'arm_a':
+        a.seed_topic = a.seed_topic or '/handover/plate'
+        a.sam3_topic = 'none'  # SAM3 points are arm B's camera; arm A's tracker starts from arm B's tracker
+    a.name = 'plate_tracker' if a.camera == 'arm_b' else 'plate_tracker_a'
     rclpy.init()
     node = PlateTracker(a)
     try:
