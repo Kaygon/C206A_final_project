@@ -56,6 +56,15 @@ def table_plane(pts, T, table_z, band=0.04, max_tilt=5.0):
     tilted more than max_tilt, the known plane z = table_z is used (printed)."""
     R, t = T[:3, :3], T[:3, 3]
     zw = pts @ R[2] + t[2]
+    # where does the depth put the table? (camera moved or calibration stale -> not at table_z)
+    near15 = zw[np.abs(zw - table_z) < 0.15]
+    if len(near15) > 3000:
+        hist, edges = np.histogram(near15, bins=60, range=(table_z - 0.15, table_z + 0.15))
+        peak = float(edges[np.argmax(hist)] + 0.0025)
+        print(f"  table seen by depth at z {peak * 1000:.0f} mm (expected {table_z * 1000:.0f} mm)")
+        if abs(peak - table_z) > 0.015:
+            print("  WARNING: the overview camera's pose does not match its depth: was it bumped? Check "
+                  "/calib_check/overview_camera and redo the overview calibration if the dots are off.")
     near = pts[np.abs(zw - table_z) < band]
     known = (R[2].copy(), float(t[2] - table_z))          # world z - table_z, in camera coordinates
     if len(near) < 3000:
