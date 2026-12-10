@@ -64,7 +64,7 @@ NEEDED = (
      'ros2 launch ./cameras.launch.py   (then restart SAM3)'),
     ('SAM3', '/sam3/arm_b/overlay', 'Image', 'SAM3 terminal: restart sam3_live_grasp.py'),
     ('grasp transformer', '/grasp/base_waypoints', 'PoseArray', 'grasp transformer terminal: restart it'),
-    ('place planner', '/place/status', 'String', 'place planner terminal: python3 calibration/place_planner.py run --check --lower-mm 10'),
+    ('place planner', '/place/status', 'String', 'place planner terminal: python3 calibration/place_planner.py run --check'),
 )
 
 
@@ -164,7 +164,7 @@ def main():
     p.add_argument('--close-target', type=float, default=.82)
     p.add_argument('--contact-window', type=float, nargs=2, default=[.83, .90])
     p.add_argument('--gripper-speed', type=float, default=.1)
-    p.add_argument('--slide-views', type=float, default=2.5,
+    p.add_argument('--slide-views', type=float, default=3.5,
                    help='seconds to hold after closing so place_planner can measure the slide (0 = off)')
     p.add_argument('--open-target', type=float, default=1.)
     p.add_argument('--velocity', type=float, default=.25, help='joint velocity cap (rad/s); was 0.15')

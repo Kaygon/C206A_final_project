@@ -127,6 +127,7 @@ class AutoFlip:
         self.jaw, self.votes, self.hand, self.info = None, [], None, ""
         self.views = []  # (time, R_world_cam, centre xy mm) of every good view, for the camera bias
         self.before, self.after, self.closed_at, self.slide_done, self.tcp_x = [], [], None, True, None
+        self.R_close = None
         self.rejected = 0
 
     def on_joints(self, names_positions):
@@ -203,6 +204,7 @@ class AutoFlip:
             self.closed_at, self.slide_done, self.after = time.time(), False, []
             if self.T_tool0_tcp is not None:
                 self.tcp_x = T_now[:3, :3] @ self.T_tool0_tcp[:3, 0]
+            self.R_close = T_now[:3, :3]
             a_tool = in_hand(h[0], T_now[:3, :3])
             c_tool = T_now[:3, :3].T @ (np.array([h[1][0] / 1000, h[1][1] / 1000, T_now[2, 3]]) - T_now[:3, 3])
             info = f"{h[3]} views of the cover before the grasp ({h[2]:.0%} agree)"
@@ -211,13 +213,14 @@ class AutoFlip:
                 c_g, note = learned
                 c_tool = T_now[:3, :3].T @ (np.array([c_g[0] / 1000, c_g[1] / 1000, T_now[2, 3]]) - T_now[:3, 3])
                 info += "; " + note
+            c_before_centring = c_tool.copy()
             if self.T_tool0_tcp is not None:
                 x = self.T_tool0_tcp[:3, 0] / np.linalg.norm(self.T_tool0_tcp[:3, 0])
                 slide = float((c_tool - self.T_tool0_tcp[:3, 3]) @ x)
                 c_tool = c_tool - slide * x
                 info += f"; jaws centred it: seen {slide * 1000:+.1f} mm along the jaw axis"
                 print(f"  grasp: camera saw the cover {slide * 1000:+.1f} mm from the TCP along the jaw axis", flush=True)
-            self.hand = {"a": a_tool, "c": c_tool, "info": info}
+            self.hand = {"a": a_tool, "c": c_tool, "c_seen": c_before_centring, "info": info}
             with open(IN_HAND_PATH, "w") as f:
                 yaml.safe_dump({"a_tool": [round(float(v), 6) for v in a_tool],
                                 "c_tool_m": [round(float(v), 6) for v in c_tool], "time": time.time(),
@@ -241,8 +244,10 @@ class AutoFlip:
         pre = [v for v in self.before if np.linalg.norm(v[1] - cam) < 0.005 and self.closed_at - v[0] < 6]
         if not pre:
             self.slide_done = True
-            print("  slide: no view of the cover at the grasp pose before closing (SAM3 too slow?); not measured",
-                  flush=True)
+            msg = "slide not measured (no view at the grasp pose before closing)"
+            print("  " + msg, flush=True)
+            if self.hand is not None:
+                self.hand["info"] += "; " + msg
             return
         self.slide_done = True
         move = np.median([v[2] for v in self.after], axis=0) - np.median([v[2] for v in pre], axis=0)
@@ -255,6 +260,12 @@ class AutoFlip:
         applied, new, n = learn_slide(slide)
         print(f"  slide: the cover moved {slide:+.1f} mm along the jaw axis while closing (grasp shift was "
               f"{applied:+.1f} mm) -> next grasp shift {new:+.1f} mm ({n} grasps)", flush=True)
+        if self.hand is not None and self.R_close is not None and "c_seen" in self.hand:
+            # where the cover really is in the hand: where it was seen before closing + how far it moved (both axes);
+            # replaces the "jaws centre it" assumption for this place
+            self.hand["c"] = self.hand["c_seen"] + self.R_close.T @ np.array([move[0] / 1000, move[1] / 1000, 0.0])
+            self.hand["info"] += (f"; SLIDE measured: cover moved {slide:+.1f} mm along the jaw, "
+                                  f"{across:.1f} mm across; next grasp shift {new:+.1f} mm")
 
     def camera_bias(self, T_now):
         """Learn the wrist-camera bias from the look-pose views vs the grasp-orientation views of this pick.
@@ -580,7 +591,7 @@ def main():
                         help="shift the place along the seat x (round end) / y axes, mm (from tasks.check_place)")
     parser.add_argument("--yaw-offset-deg", type=float, default=0.0,
                         help="turn the place about the seat normal, deg (from tasks.check_place)")
-    parser.add_argument("--lower-mm", type=float, default=10.0,
+    parser.add_argument("--lower-mm", type=float, default=11.0,
                         help="release this much lower than taught, along the seat normal (0-10 mm)")
     parser.add_argument("--ik-urdf", default=os.path.join(STARTER, "urdf", "cell_robotiq.urdf"),
                         help="URDF the IK uses; defines which arm_b_tcp the waypoints are for")
