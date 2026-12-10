@@ -1,43 +1,41 @@
-"""Human-to-robot handover: arm B takes the cover ("plate") out of your hand and places it on the engine.
+"""Arm B takes the cover ("plate") out of your hand and places it on the engine, while arm A works over the
+engine at the same time. If the cover lies on the table instead, arm B picks it from there (tasks.pick_and_place)
+while arm A takes the seat picture.
 
   0. checks: cameras, SAM3, plate tracker, place planner running; jaw open
-  1. overview finds the engine; the cover must NOT be on the table           calibration/scene_locate.py
-  2. seat: camera above the engine, capture, match (skip: --skip-seat)       look_at_cover / capture_view / fixture_match
-  3. search: no cover on the table, so where is it? Chaewon's point clouds: one snapshot of all three cameras
-     (overview + both wrist cameras, her scout_map capture, arms still), each view minus the robot at its own
-     joint state; then minus her scanned environment (scouting/*/processed) and the engine, above the table.
-     If that finds no plate and --scout-session is given, her full taught 4-pose scan runs next.
-     -> clusters (her DBSCAN) = your
-     arm. At the inner tip of each cluster: is there a flat ~98 x 74 mm patch (the plate)? A cluster that shows
-     one comes first and the camera aims at the plate itself, else at the tip (your hand). Arm B points its
-     wrist camera there (Enter). SAM3 + perception.plate_tracker then confirm it IS the cover and that it is
-     held: face above the table and a hand next to one end.
-  4. follow: the gripper keeps --standoff (18 cm) from the plate along its face normal, turned so the jaws go
-     across the plate, like the ArUco follower. Speed capped (--follow-mps). Enter stops.
-  5. plate still for --still-s (2 s), held by one END -> ARM A turns its wrist camera to the plate from the side
-     (25-60 deg off the face, out of arm B's approach line; arm B stands still). Then arm B approaches to 6 cm
-     (follows small moves; a big move seen by EITHER camera -> back to following) and goes straight in while
-     arm A watches (any move > 10 mm -> back out), close
-  6. "let go" + Enter -> first estimate of the grip from arm B's wrist camera, back out 8 cm
-  6b. Enter -> arm A parks; arm B holds the plate up between the two arms, bottom face towards arm A; arm A's
-     camera looks at it from 30 cm and the D outline (5 averaged clouds) gives the grip: centre, round end,
-     depth, tilt; arm A parks again. If that fails: the same with the overview camera. Tilted > 8 deg or
-     > 15 mm from the wrist estimate -> not placed. --grip-check overview|wrist to change.
-     -> place_planner turns the grip into the place (same seat, flip, --lower-mm as the table pick)
-  7. carry to the seat, lower, open, retreat, check_place --no-log
+  1. overview: engine found. Cover ON the table -> table pick (below). Cover not on the table -> handover:
+  2. search: Chaewon's point clouds, one snapshot of all three cameras (her scout_map capture, arms still), each
+     view minus the robot at its own joint state, minus her scanned environment (scouting/*/processed) and the
+     engine -> clusters (her DBSCAN) = your arm; a flat ~98 x 74 mm patch at its tip = the plate. (Her taught
+     4-pose scan as a second try with --scout-session.) Arm B points its wrist camera there (Enter); SAM3 +
+     perception.plate_tracker confirm it is the cover and that it is held.
+  3. BOTH ARMS: arm B follows the plate at --standoff (18 cm, Enter starts, Enter stops) while arm A goes above
+     the engine, takes the seat picture and the match runs in the background (tasks/seat_job.py). Arm B may not
+     enter the engine zone (--zone-r 30 cm) while arm A works there.
+  4. plate still 2 s, held by one END -> arm B approaches to 6 cm (a move > 15 mm -> back to following), straight
+     in, close
+  5. "let go" + Enter -> first grip estimate (arm B's camera), back out 8 cm
+  6. Enter -> arm B brings the plate to the edge of the engine zone, bottom face towards arm A; arm A turns its
+     camera from the seat to the plate (--engine-view-dist 38 cm) and fits the D outline: centre, round end,
+     depth, tilt. Fails -> overview camera. Tilted > 8 deg or > 15 mm from the wrist estimate -> not placed.
+  7. BOTH ARMS: arm A leaves the engine while arm B carries the plate in (arm B starts as late as needed to stay
+     clear; waits for the seat match), lowers, opens
+  8. BOTH ARMS: arm B backs away while arm A comes back above the seat for a picture of the placed plate
 
-How to hold it: TOP face towards the robot (the side that must end up on top), roughly flat (< 50 deg tilt),
-by one END (fingers on the last 2-3 cm only), above the table at chest height. Keep still when it comes in.
-Needs running: cameras, model, publish_calib, SAM3, perception.plate_tracker (arm B camera),
-perception.plate_tracker --camera arm_a, place_planner run --check. --arm-a off: arm B alone.
-Two arms: only ONE arm moves at a time. Every arm A move and every arm B move or follow target is checked
-against the other arm's collision boxes (control/two_arms.py, --arm-gap 5 cm). NOT checked against the table,
-engine, frame or a person. Hold the E-stop. Enter during any following move stops the arm.
+  Table pick: BOTH ARMS: arm B's camera above the cover, arm A's above the seat; arm A captures the seat and parks;
+  when the match is done, tasks.pick_and_place --no-look picks and places with arm B (needs the grasp transformer).
 
-  python -u -m tasks.handover                                  # read only: checks, search, plans; no motion
+How to hold it: TOP face towards the robot, roughly flat (< 50 deg tilt), by one END (fingers on the last 2-3 cm),
+at least 10 cm above the table, away from the engine. Keep still when it comes in.
+Needs running: cameras, model, publish_calib, SAM3, perception.plate_tracker, place_planner run --check
+(+ grasp transformer for a table pick). --arm-a off: arm B alone does everything, one step at a time.
+Two arms at once: one controller streams both (control/two_arms.py DualController); every joint move is timed so
+the arms' collision boxes stay --arm-gap (5 cm) apart, checked again live every ~40 ms (both stop if not).
+NOT checked against the table, engine, frame or a person. Hold the E-stop.
+
+  python -u -m tasks.handover                     # read only: checks, search, plans; no motion
   python -u -m tasks.handover --execute
-  python -u -m tasks.handover --execute --skip-overview --skip-seat    # engine has not moved
-  python -u -m tasks.handover --execute --look-at 900 800 450          # skip the search: look there (world mm)
+  python -u -m tasks.handover --execute --look-at 900 800 450     # skip the search: look there (world mm)
 """
 import argparse
 import glob
@@ -87,8 +85,6 @@ NEEDED = (
     ('place planner', '/place/status', String,
      'place planner terminal: python3 calibration/place_planner.py run --check'),
 )
-NEEDED_A = ('plate tracker A', '/handover/plate_a', String,
-            'plate tracker A terminal: python3 -u -m perception.plate_tracker --camera arm_a')
 
 
 def T_of(tf):
@@ -191,7 +187,7 @@ def preflight(link, wait_s=4.):
     while time.monotonic() < end and not ('cameras' in seen and JAW_B in link.joints and link.msg is not None):
         rclpy.spin_once(link.node, timeout_sec=.1)
     problems = []
-    for what, topic, typ, fix in NEEDED + ((NEEDED_A,) if link.need_a else ()):
+    for what, topic, typ, fix in NEEDED:
         if link.node.count_publishers(topic) == 0:
             problems.append(f'{what} is NOT running ({topic} has no publisher). Fix: {fix}')
         elif what == 'cameras' and what not in seen:
@@ -309,8 +305,8 @@ class Handover:
             T_tool0a_tcp = urdf_chain(a.urdf, 'arm_a_tool0', 'arm_a_tcp')
             self.T_c_tcp_a = np.linalg.inv(link.lookup('arm_a_tool0', CAM_A_OPT)) @ T_tool0a_tcp
         self.ca, self.qa_park = None, None
-        # --mode parallel: arm A works over the engine (seat picture, check) while arm B works on your side
-        self.parallel = a.mode == 'parallel' and self.use_a
+        # arm A works over the engine (seat picture, grip check, check picture) while arm B works on your side
+        self.parallel = self.use_a
         self.seat_xy, self.a_zone, self.pending_a, self.seat_job = None, False, None, None
 
     def alive(self, seconds=120.):
@@ -500,7 +496,29 @@ class Handover:
         say(f'Arm A back to its start pose ({traj.time[-1]:.1f} s).')
         self.a_move(traj)
 
-    # ------------------------------------------------------------------ --mode parallel (option 2)
+    def b_look_down(self, target, height):
+        """Joint move putting arm B's wrist camera `height` straight above `target` (world). Returns the trajectory."""
+        q0, _ = self.c.snapshot('arm_b')
+        seeds = [q0] + [q0 + np.eye(6)[j] * d for j in (3, 5) for d in (np.pi / 2, -np.pi / 2, np.pi)]
+        best = None
+        for k in range(12):
+            ang = k * np.pi / 6
+            x = np.array([np.cos(ang), np.sin(ang), 0.])
+            z = np.array([0., 0, -1])
+            T_wc = pg.make_T(np.column_stack([x, np.cross(z, x), z]), np.asarray(target) + [0, 0, height])
+            for seed in seeds:
+                try:
+                    q = self.ik_world(T_wc @ self.T_c_tcp, seed)
+                except ValueError:
+                    continue
+                cost = np.max(np.abs(q - q0))
+                if best is None or cost < best[0]:
+                    best = (cost, q)
+        if best is None:
+            raise RuntimeError('arm B: no IK for a camera above the cover')
+        return self.planner.plan_joint_trajectory(q0, best[1])
+
+    # ------------------------------------------------------------------ both arms at once
     def b_in_zone(self, st):
         """Any arm B box over the engine (within --zone-r of the seat, horizontally)?"""
         _, c, h, _ = self.boxes.boxes(st, 'arm_b')
@@ -573,57 +591,6 @@ class Handover:
         if res != 'done':
             raise RuntimeError(f'{what} stopped: {res}')
 
-    def watch_dirs(self, T_p):
-        """Camera directions for arm A watching the plate: 25-60 deg off its face normal (sees the face, stays out
-        of arm B's approach line), arm A's side first."""
-        n = T_p[:3, 2]
-        to_a = self.T_wa[:3, 3] - T_p[:3, 3]
-        to_a[2] = 0
-        to_a /= max(np.linalg.norm(to_a), 1e-6)
-        dirs = []
-        for el in (15, 30, 45, 60, 75):
-            for az in range(0, 360, 20):
-                u = np.array([np.cos(np.radians(el)) * np.cos(np.radians(az)),
-                              np.cos(np.radians(el)) * np.sin(np.radians(az)), np.sin(np.radians(el))])
-                ang = np.degrees(np.arccos(np.clip(u @ n, -1, 1)))
-                if 25 <= ang <= 60:
-                    dirs.append((-(u[:2] @ to_a[:2]), u))
-        return [u for _, u in sorted(dirs, key=lambda x: x[0])]
-
-    def watch(self, d):
-        """Arm A turns its camera to the plate (arm B stands still), out of arm B's approach. True if its tracker
-        then sees the plate."""
-        if not self.use_a:
-            return False
-        qb, _ = self.c.snapshot('arm_b')
-        b_states = [qb]
-        for gap in (self.a.pre_gap, 0.0):  # arm B's coming pre-grasp and grasp
-            r = self.target_q(d['T'], d['hand'], gap, qb, check_a=False)
-            if r[0] is not None:
-                b_states.append(r[0])
-        try:
-            traj, q1, info = self.a_view_plan(d['T'][:3, 3], self.watch_dirs(d['T']), self.a.watch_dist, b_states,
-                                              'to watch the plate')
-        except RuntimeError as e:
-            say(f'  {e}: arm B goes in with its own camera only')
-            return False
-        say(f'Arm A turns to watch the plate ({info}). Keep holding still.')
-        self.a_move(traj)
-        end = time.monotonic() + 3.
-        while time.monotonic() < end:
-            rclpy.spin_once(self.link.node, timeout_sec=.05)
-            if self.link.plate(cam='a') is not None:
-                say('  arm A sees the plate.')
-                return True
-        say('  arm A does not see the plate: arm B goes in with its own camera only')
-        return False
-
-    def monitor(self, max_age=0.6):
-        """Plate as seen now: arm A's camera if it has it (it sees the approach from the side), else arm B's."""
-        d = self.link.plate(max_age, cam='a') if self.use_a else None
-        return (d, 'A') if d is not None else (self.link.plate(max_age), 'B')
-
-    # ------------------------------------------------------------------ 3. look at the person
     def look_plan(self, target, q0):
         a = self.a
         base = self.T_wb[:3, 3]
@@ -729,7 +696,7 @@ class Handover:
             return None
 
         self.here()
-        if self.pending_a is not None:  # --mode parallel: arm A goes to the engine while arm B follows you
+        if self.pending_a is not None:  # arm A goes to the engine while arm B follows you
             curve_a, dur_a = self.pending_a
             say(f'Arm A goes above the engine for the seat picture while arm B follows ({dur_a:.1f} s).')
             set_state(self.cd, self.state())
@@ -759,8 +726,6 @@ class Handover:
         if d0 is None:
             return 'lost', None
         side, T0 = d0['hand'], d0['T']
-        da = self.link.plate(cam='a') if self.use_a else None
-        T0a = da['T'] if da is not None else None
         st = {'stamp': None, 'q': None, 'd': d0}
         say(f'Plate still {d0["still_s"]:.1f} s, held at its {side} end: coming in to {a.pre_gap * 100:.0f} cm. '
             'Keep still (Enter stops).')
@@ -782,11 +747,6 @@ class Handover:
             dist, ang = pg.pose_delta(d['T'], T0)
             if dist > a.abort_move_m or np.degrees(ang) > 10:
                 return f'moved {dist * 1000:.0f} mm (arm B camera)'
-            da = link.plate(cam='a') if T0a is not None else None
-            if da is not None:
-                dist, ang = pg.pose_delta(da['T'], T0a)
-                if dist > a.abort_move_m or np.degrees(ang) > 10:
-                    return f'moved {dist * 1000:.0f} mm (arm A camera)'
             if d['hand'] not in (side, '?'):
                 return 'hand moved to the other end'
             self.status(d, 'approach')
@@ -818,9 +778,7 @@ class Handover:
         scale = min(1., float(traj.time[-1]) / (dist / a.insert_mps))
         curve, dur = stage_curve(traj, 0, scale)
         self.check_b_path(traj.q)
-        da0 = link.plate(cam='a') if self.use_a else None
-        say(f'Going in: {dist * 1000:.0f} mm in {dur:.1f} s, jaws across {width * 1000:.0f} mm of plate'
-            + (', arm A watching.' if da0 is not None else '.'))
+        say(f'Going in: {dist * 1000:.0f} mm in {dur:.1f} s, jaws across {width * 1000:.0f} mm of plate.')
 
         def goal_fn(q, t):
             return curve(t)
@@ -831,11 +789,6 @@ class Handover:
                 dist2, ang = pg.pose_delta(d2['T'], T_p0)
                 if dist2 > a.abort_insert_m or np.degrees(ang) > 8:
                     return f'plate moved {dist2 * 1000:.0f} mm while going in (arm B camera)'
-            da = link.plate(max_age=1.0, cam='a') if da0 is not None else None
-            if da is not None:  # arm A sees the plate from the side the whole way in
-                dist2, ang = pg.pose_delta(da['T'], da0['T'])
-                if dist2 > a.abort_insert_m or np.degrees(ang) > 8:
-                    return f'plate moved {dist2 * 1000:.0f} mm while going in (arm A camera)'
             if t >= dur and np.max(np.abs(curve(dur) - q)) < .0015 and np.max(np.abs(v)) < .003:
                 return 'in'
             return None
@@ -1031,52 +984,8 @@ class Handover:
                 f'{margin:.2f}, {shift * 1000:.0f} mm from the wrist estimate')
         return a_t, c_t, dz, tilt, margin, info
 
-    def grip_with_arm_a(self, T_est, scene):
-        """Arm B holds the plate up between the two arms, bottom face towards arm A; arm A's camera looks at it from
-        --grip-view-dist and the D outline gives the grip. One arm moves at a time, every move checked against the
-        other arm. Returns the measure_overview tuple, or raises."""
-        a = self.a
-        self.a_park()
-        pa, pb = self.T_wa[:3, 3], self.T_wb[:3, 3]
-        mid = (pa + pb) / 2
-        side = np.cross([0., 0, 1], pb - pa)
-        side /= max(np.linalg.norm(side), 1e-6)
-        eng = np.array((scene.get('engine') or {}).get('xy_mm', [1e4, 1e4])) / 1000
-        M = None
-        for off in (0., .15, -.15, .3, -.3):
-            cand = np.array([mid[0], mid[1], a.table_z + a.present_h]) + side * off
-            if np.linalg.norm(cand[:2] - eng) >= .25:
-                M = cand
-                break
-        if M is None:
-            raise RuntimeError('no free spot between the arms away from the engine')
-        h = pa - M
-        h[2] = 0
-        h /= np.linalg.norm(h)
-        el = np.radians(20)
-        u = np.cos(el) * h + np.sin(el) * np.array([0., 0, 1])      # plate -> arm A camera
-        cam = M + u * a.grip_view_dist
-        traj, F, ang, travel = self.show_plan(T_est, cam, M)
-        say(f'Arm B holds the plate up between the arms at x {M[0] * 1000:.0f} y {M[1] * 1000:.0f} z {M[2] * 1000:.0f} mm '
-            f'({traj.time[-1]:.1f} s, {travel:.0f} deg).')
-        self.move_traj(traj)
-        n_b = F[:3, 2]  # gripper axis = towards arm A
-        dirs = [n_b] + [np.cos(np.radians(t)) * n_b + np.sin(np.radians(t)) * w
-                        for t in (12, 24) for w in (np.cross(n_b, [0., 0, 1]) / max(np.linalg.norm(np.cross(n_b, [0., 0, 1])), 1e-6),
-                                                    -np.cross(n_b, [0., 0, 1]) / max(np.linalg.norm(np.cross(n_b, [0., 0, 1])), 1e-6),
-                                                    np.array([0., 0, 1]))]
-        dirs = [d / np.linalg.norm(d) for d in dirs]
-        T_center = self.tcp_world(self.c.snapshot('arm_b')[0]) @ np.linalg.inv(self.T_tool0_tcp) @ T_est
-        traj_a, qa, info = self.a_view_plan(T_center[:3, 3], dirs, a.grip_view_dist, (), 'to look at the grip')
-        say(f'Arm A looks at the grip ({info}).')
-        self.a_move(traj_a)
-        self.link.spin(1.0)
-        res = self.measure_overview(T_est, self.camera_frames(RAW_A, a.overview_views), "arm A's camera")
-        self.a_park()
-        return res
-
     def grip_with_arm_a_at_engine(self, T_est):
-        """--mode parallel: arm A is still over the engine (seat picture done). Arm B brings the plate to the edge of
+        """Arm A is still over the engine (seat picture done). Arm B brings the plate to the edge of
         the engine zone, bottom face towards arm A's camera, and arm A only turns its camera to it (a short move,
         it stays where it is). Returns the measure_overview tuple, or raises."""
         a = self.a
@@ -1179,6 +1088,63 @@ class Handover:
                                f'(> {self.a.max_dz * 1000:.0f}): not placing (no force control)')
 
 
+def table_pick(ho, a, node, link, cover, engine_xy_mm, out_dir, py):
+    """The cover is on the table: arm B picks it up and places it (tasks.pick_and_place, the tested table pick),
+    while arm A takes the seat picture. Together: arm B's camera goes above the cover while arm A's goes above the
+    seat. Arm A captures the seat and parks (the match runs in the background); when the match is done,
+    pick_and_place picks and places with arm B (its own Enter, its own check)."""
+    if node.count_publishers('/grasp/base_waypoints') == 0:
+        raise SystemExit('Table pick needs the grasp transformer terminal: python3 '
+                         'perception/grasp_oop_documented/grasp_pose_transformer.py --ros-args -p depth_correction_mm:=3.0')
+    target = np.r_[np.array(cover['xy_mm']) / 1000, a.table_z + .01]
+    traj_b = ho.b_look_down(target, a.cover_view_h)
+    ca, da = ho.plan_a_to_seat() if not a.skip_seat else (None, None)
+    if not a.execute:
+        say(f'READ ONLY: arm B camera {a.cover_view_h * 100:.0f} cm above the cover ({traj_b.time[-1]:.1f} s)'
+            + ('' if ca is None else f', arm A camera above the seat ({da:.1f} s), together') + '. Not moving.')
+        return
+    say('Arm B: camera above the cover. Arm A: camera above the seat. Both move together. Step back.')
+    gate(node, '')
+    cb, db = stage_curve(traj_b, 0, 1.)
+    if ca is not None:
+        ho.a_zone = True
+        try:
+            ho.pair_curves(cb, db, ca, da, 'Cover + seat cameras')
+        except RuntimeError as e:
+            if 'stopped' in str(e):
+                raise
+            say(f'  {e}')
+            ho.move_traj(traj_b)
+            ho.a_move(ho.planner_a.plan_joint_trajectory(ho.qa(), ca(da)))
+        ho.start_seat_job(out_dir)
+        say('Arm A: seat picture...')
+        while ho.seat_job.poll() is None and not ho.seat_job_state().get('captured'):
+            link.spin(.3)
+        ho.a_zone = False
+        ho.a_park()  # out of arm B's way before the pick and place
+        say('Seat match running (1-3 min); arm B waits for it before it places...')
+        while ho.seat_job.poll() is None:
+            link.spin(.5)
+        sj = ho.seat_job_state()
+        say('  ' + str(sj.get('message')))
+        seat = (yaml.safe_load(open(CAL)) or {}).get('place_fixture')
+        if not sj.get('ok') or not seat:
+            raise SystemExit('No good seat match. Check ' + str(sj.get('folder')))
+        gap = float(np.hypot(*(np.array(engine_xy_mm) - np.array(seat['translation'][:2]) * 1000)))
+        if gap > 150:
+            raise SystemExit(f'The matched seat is {gap:.0f} mm from the engine: not placing.')
+    else:
+        ho.move_traj(traj_b)
+    link.spin(2.0)  # SAM3 + grasp transformer see the cover from above
+    say('\n=== pick and place with arm B (tasks.pick_and_place, camera already above the cover)')
+    cmd = [py, '-u', '-m', 'tasks.pick_and_place', '--no-look', '--velocity', str(a.table_velocity),
+           '--acceleration', str(a.table_acceleration), '--execute']
+    say('$ ' + ' '.join(cmd))
+    r = subprocess.run(cmd)
+    if r.returncode:
+        raise SystemExit(f'pick_and_place stopped (exit {r.returncode}).')
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--execute', action='store_true')
@@ -1234,24 +1200,23 @@ def main():
     p.add_argument('--max-hand-tilt', type=float, default=8.)
     p.add_argument('--max-dz', type=float, default=.008)
     p.add_argument('--grip-check', choices=['arm_a', 'overview', 'wrist'], default='arm_a',
-                   help="second look at the grip: arm A's camera (else overview), overview only, or wrist only")
+                   help="second look at the grip: arm A's camera from over the engine (else overview), overview only, "
+                        "or arm B's wrist camera only")
     p.add_argument('--require-overview', action='store_true', help='stop if the second camera cannot measure the grip')
     # arm A
-    p.add_argument('--arm-a', choices=['on', 'off'], default='on', help='use arm A')
-    p.add_argument('--mode', choices=['camera', 'parallel'], default='camera',
-                   help='camera: arm A watches the grab and measures the grip, one arm moving at a time (option 1). '
-                        'parallel: arm A does the seat picture over the engine WHILE arm B follows you, then looks at '
-                        'the grip from there (arm B brings the plate to the edge of the engine zone), leaves while '
-                        'arm B carries the plate in, and comes back for the check picture (option 2)')
+    p.add_argument('--arm-a', choices=['on', 'off'], default='on',
+                   help='on: arm A works over the engine (seat picture, grip check, check picture) WHILE arm B works '
+                        'on your side. off: arm B alone does everything')
     p.add_argument('--zone-r', type=float, default=.30, help='engine zone radius (m): arm A\'s while it works there')
     p.add_argument('--seat-view-dist', type=float, default=.30, help="arm A's camera above the seat (m)")
+    p.add_argument('--cover-view-h', type=float, default=.25, help="table pick: arm B's camera above the cover (m)")
+    p.add_argument('--table-velocity', type=float, default=.5, help='table pick: pick_and_place --velocity')
+    p.add_argument('--table-acceleration', type=float, default=.8)
     p.add_argument('--engine-view-dist', type=float, default=.38,
                    help="parallel: arm A's camera to the plate shown next to the engine (m; closer brings the arms "
                         "too near each other)")
     p.add_argument('--arm-gap', type=float, default=.05, help='closest the two arms (collision boxes) may come (m)')
     p.add_argument('--velocity-a', type=float, default=.2, help='arm A joint speed (rad/s)')
-    p.add_argument('--watch-dist', type=float, default=.40, help="arm A's camera to the plate while B goes in (m)")
-    p.add_argument('--grip-view-dist', type=float, default=.30, help="arm A's camera to the held plate (m)")
     p.add_argument('--present-h', type=float, default=.30, help='plate height above the table for the grip check (m)')
     p.add_argument('--overview-views', type=int, default=5, help='overview clouds averaged at the show pose')
     p.add_argument('--show-dist', type=float, default=.8, help='plate at most this far from the overview camera (m)')
@@ -1289,7 +1254,6 @@ def main():
     holding = False
     try:
         # 0. checks
-        link.need_a = a.arm_a != 'off'
         problems = preflight(link)
         for pr in problems:
             say('PROBLEM: ' + pr)
@@ -1310,14 +1274,19 @@ def main():
         if not scene.get('engine'):
             raise SystemExit('The overview did not find the engine (calibration/scene_locate.py --capture).')
         cover = scene.get('cover')
-        if cover and cover.get('height_mm', 99) < 30:
-            raise SystemExit(f'The overview sees the cover ON THE TABLE at x {cover["xy_mm"][0]:.0f} y {cover["xy_mm"][1]:.0f} '
-                             'mm. That is a table pick: python -u -m tasks.pick_and_place. For a handover pick it up first.')
+        on_table = bool(cover and cover.get('height_mm', 99) < 30)
         e = scene['engine']['xy_mm']
-        say(f'Engine at x {e[0]:.0f} y {e[1]:.0f} mm; no cover on the table -> it must be in someone\'s hand.')
+        if on_table and a.arm_a == 'off':
+            raise SystemExit(f'The overview sees the cover ON THE TABLE at x {cover["xy_mm"][0]:.0f} y {cover["xy_mm"][1]:.0f} '
+                             'mm. That is a table pick: python -u -m tasks.pick_and_place.')
+        if on_table:
+            say(f'Engine at x {e[0]:.0f} y {e[1]:.0f} mm; the cover is ON THE TABLE at x {cover["xy_mm"][0]:.0f} '
+                f'y {cover["xy_mm"][1]:.0f} mm -> table pick by arm B, seat picture by arm A at the same time.')
+        else:
+            say(f'Engine at x {e[0]:.0f} y {e[1]:.0f} mm; no cover on the table -> it must be in someone\'s hand.')
 
         # 2. seat
-        parallel = a.mode == 'parallel' and a.arm_a != 'off'
+        parallel = a.arm_a != 'off'
         if parallel:
             say('Parallel mode: arm A will take the seat picture while arm B works on the plate.')
         if a.execute and not a.skip_seat and not parallel:
@@ -1343,13 +1312,16 @@ def main():
             raise SystemExit(f'The matched seat is {gap:.0f} mm from the engine: match it again (no --skip-seat).')
 
         ho = Handover(a, link, model, planner, limits)
-        if a.execute:  # from here the place planner treats the cover as handed over (no table views, nothing learned)
-            ho.alive()
         c = ho.controller(cfg)
         q_now, _ = c.snapshot('arm_b')
         ho.out_dir = out_dir
         ho.seat_xy = np.array(e, float) / 1000 if parallel else np.array(seat['translation'][:2])
         ho.seat_z = float(seat['translation'][2])
+        if on_table:
+            table_pick(ho, a, node, link, cover, e, out_dir, py)
+            return
+        if a.execute:  # from here the place planner treats the cover as handed over (no table views, nothing learned)
+            ho.alive()
 
         # 3. search
         for attempt in range(3):
@@ -1431,7 +1403,7 @@ def main():
                 ho.pending_a = ho.plan_a_to_seat()
                 ho.a_zone = True
             except RuntimeError as e:
-                raise SystemExit(f'Parallel mode: {e}. Run without --mode parallel.')
+                raise SystemExit(f'Arm A cannot get above the seat: {e}. Run with --arm-a off.')
         say('\n=== follow: arm B keeps its distance and follows the plate. Hold it by one END, top face to the robot. '
             f'Hold still {a.still_s:.0f} s and it comes to take it. Enter stops the arm.')
         gate(node, '')
@@ -1449,9 +1421,6 @@ def main():
                 if ho.wait_lock(10.) is None:
                     raise SystemExit('Plate not found again. Run again (the search starts from the overview).')
                 continue
-            d_still = link.plate()
-            if d_still is not None and ho.use_a and not parallel and link.plate(cam='a') is None:
-                ho.watch(d_still)  # arm A turns its camera to the plate first (arm B stands still)
             res, d_ready = ho.approach()
             say(f'Approach: {res}.')
             if res == 'abort':
@@ -1488,14 +1457,15 @@ def main():
         # 6b. measure the grip with a second camera: arm A's (close), else the overview's
         T_est = pg.tool0_top_frame(hand['a_tool'], hand['c_tool_m'], hand['dz_m'], ho.T_tool0_tcp, a.insertion)
         modes = {'arm_a': ['arm_a', 'overview'], 'overview': ['overview'], 'wrist': []}[a.grip_check]
-        if parallel and 'arm_a' in modes:
+        if 'arm_a' in modes:
             # arm A is over the engine: it looks at the grip from there (arm B brings the plate to the zone's edge)
-            modes[modes.index('arm_a')] = 'arm_a_engine' if ho.seat_job is not None else 'arm_a'
-        if not ho.use_a and 'arm_a' in modes:
-            modes.remove('arm_a')
+            if ho.seat_job is not None:
+                modes[modes.index('arm_a')] = 'arm_a_engine'
+            else:
+                modes.remove('arm_a')
         if modes:
             say('Next: the grip is measured with ' + ' (else '.join(
-                {'arm_a': "arm A's camera", 'arm_a_engine': "arm A's camera (from over the engine)",
+                {'arm_a_engine': "arm A's camera (from over the engine)",
                  'overview': 'the overview camera'}[m] for m in modes)
                 + ')' * (len(modes) - 1) + '. Step back from the robot.')
             ho.alive(600.)
@@ -1503,9 +1473,7 @@ def main():
         measured = None
         for mode in modes:
             try:
-                if mode == 'arm_a':
-                    measured = ho.grip_with_arm_a(T_est, scene)
-                elif mode == 'arm_a_engine':
+                if mode == 'arm_a_engine':
                     measured = ho.grip_with_arm_a_at_engine(T_est)
                 else:
                     cam = ho.overview_frames(1)[0][1]
@@ -1520,8 +1488,7 @@ def main():
                 if 'not placing' in str(e) or a.require_overview:
                     raise
                 say(f'  grip check with {mode} failed ({e})')
-                if mode != 'arm_a_engine':
-                    ho.a_park()
+                pass
         if measured is None and modes:
             say('  using the wrist camera estimate only')
         if measured is not None:

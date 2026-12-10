@@ -14,7 +14,7 @@ Publishes
   /handover/plate_pose    PoseStamped (world) and /handover/plate_marker (D outline) for RViz.
 
   python3 -u -m perception.plate_tracker                    # "plate tracker" terminal (arm B camera + SAM3)
-  python3 -u -m perception.plate_tracker --camera arm_a     # "plate tracker A" terminal: arm A camera
+  (--camera arm_a: arm A's camera, started from arm B's tracker; not used by tasks.handover now)
 """
 import argparse
 import collections
