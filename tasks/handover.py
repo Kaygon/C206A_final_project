@@ -405,11 +405,12 @@ class Handover:
                 raise RuntimeError(pr)
 
     def move_traj(self, traj, scale=1.):
+        self.link.spin(.3)
+        self.check_b_path(traj.q)  # slow: before the controller takes its fresh state
         q, g = self.here()
         curve, dur = stage_curve(traj, 0, scale)
         if np.max(np.abs(curve(0.) - q)) > .003:
             raise RuntimeError('planned move does not start where the arm is')
-        self.check_b_path(traj.q)
         self.c.max_rate = self.limits.execution_velocity
         self.c.move(curve, dur)
         q2, g2 = self.here()
@@ -493,14 +494,15 @@ class Handover:
         """Move arm A along a planned joint path (arm B frozen and checked by the same controller)."""
         self.link.spin(.3)
         st = self.state()
-        set_state(self.ca, st, swapped=True)
-        self.ca.acquire()
         curve, dur = stage_curve(traj, 0, 1.)
         if np.max(np.abs(curve(0.) - self.qa())) > .003:
             raise RuntimeError('arm A move does not start where arm A is')
-        pr = self.boxes.path_problem(traj.q, 'arm_a', st)
+        pr = self.boxes.path_problem(traj.q, 'arm_a', st)  # slow: before the controller takes its fresh state
         if pr:
             raise RuntimeError(pr)
+        self.link.spin(.3)
+        set_state(self.ca, self.state(), swapped=True)
+        self.ca.acquire()
         self.ca.max_rate = self.a.velocity_a
         self.ca.move(curve, dur)
         set_state(self.c, self.state())
@@ -580,7 +582,7 @@ class Handover:
         except (OSError, AttributeError):
             return {}
 
-    def pair_delay(self, curve_b, dur_b, curve_a, dur_a, step=.2, wait='b'):
+    def pair_delay(self, curve_b, dur_b, curve_a, dur_a, step=.2, wait='b', zone=True):
         """Smallest delay (s) for arm B's curve so that, sampled together with arm A's curve, the arms' boxes stay
         apart and arm B is never over the engine while arm A is there. None if no delay works (the last tried
         is: arm B starts after arm A has finished, i.e. one at a time)."""
@@ -593,7 +595,7 @@ class Handover:
                 st = {**st0, **{f'{PREFIX}arm_a_joint{i}': float(v) for i, v in enumerate(qa)},
                       **{f'{PREFIX}arm_b_joint{i}': float(v) for i, v in enumerate(qb)}}
                 pairs = self.boxes.gap_pairs(st)
-                if pairs or (self.a_in_zone(qa) and self.b_in_zone(st)):
+                if pairs or (zone and self.a_in_zone(qa) and self.b_in_zone(st)):
                     self.pair_why = (f'boxes {pairs[0][0]} / {pairs[0][1]}' if pairs else 'arm B over the engine while '
                                      'arm A is there') + f' at {t:.1f} s'
                     ok = False
@@ -602,9 +604,10 @@ class Handover:
                 return float(d)
         return None
 
-    def pair_curves(self, curve_b, dur_b, curve_a, dur_a, what, wait='b'):
-        """Run both arms' planned curves at once; the `wait` arm starts as late as pair_delay says."""
-        d = self.pair_delay(curve_b, dur_b, curve_a, dur_a, wait=wait)
+    def pair_curves(self, curve_b, dur_b, curve_a, dur_a, what, wait='b', zone=True):
+        """Run both arms' planned curves at once; the `wait` arm starts as late as pair_delay says.
+        zone=False: only the box gap counts (arm B is not going to the engine)."""
+        d = self.pair_delay(curve_b, dur_b, curve_a, dur_a, wait=wait, zone=zone)
         if d is None:
             raise RuntimeError(f'{what}: no timing keeps the arms apart ({self.pair_why}); doing it one arm at a time')
         da, db = (0., d) if wait == 'b' else (d, 0.)
@@ -813,6 +816,7 @@ class Handover:
         scale = min(1., float(traj.time[-1]) / (dist / a.insert_mps))
         curve, dur = stage_curve(traj, 0, scale)
         self.check_b_path(traj.q)
+        self.here()  # fresh feedback after the check
         say(f'Going in: {dist * 1000:.0f} mm in {dur:.1f} s, jaws across {width * 1000:.0f} mm of plate.')
 
         def goal_fn(q, t):
@@ -1144,7 +1148,7 @@ def table_pick(ho, a, node, link, cover, engine_xy_mm, out_dir, py):
     if ca is not None:
         ho.a_zone = True
         try:
-            ho.pair_curves(cb, db, ca, da, 'Cover + seat cameras')
+            ho.pair_curves(cb, db, ca, da, 'Cover + seat cameras', zone=False)  # arm B stays at the cover
         except RuntimeError as e:
             if 'stopped' in str(e):
                 raise
