@@ -90,7 +90,7 @@ def image_face(folder, plane, near, cam, T, K, name):
     return P
 
 
-def measure(folder, near, table_z, poly):
+def measure(folder, near, table_z, poly, known_table=False):
     """Cover pose and table height seen in one capture. near: rough cover xy (m)."""
     P, cam, name = load_points(folder)
     meta = yaml.safe_load(open(os.path.join(folder, 'meta.yaml')))
@@ -109,8 +109,13 @@ def measure(folder, near, table_z, poly):
     n /= np.linalg.norm(n)
     table = float(coef @ [near[0], near[1], 1.])
     tilt = float(np.degrees(np.arccos(n[2])))
-    d = n @ np.array([near[0], near[1], table]) + .0132  # face plane, 13.2 mm above the table
     print(f'  {name}: table z {table * 1000:.1f} mm at the cover, tilt {tilt:.1f} deg ({len(ring)} points)')
+    if known_table:  # leave this camera's depth out: the table is flat at --table-z (the robot's own number)
+        n = np.array([0., 0, 1])
+        d = table_z + .0132
+        print(f'  {name}: using the known table z {table_z * 1000:.1f} mm instead (image + camera pose only)')
+    else:
+        d = n @ np.array([near[0], near[1], table]) + .0132  # face plane, 13.2 mm above the table
     plate = image_face(folder, (n, d), near, cam, T, K, name)
     T0, info = pg.frame_from_points(plate, cam)
     if T0 is None:
@@ -131,6 +136,11 @@ def main(argv=None):
     p.add_argument('--near', type=float, nargs=2, metavar=('X', 'Y'), help='rough cover position (world mm)')
     p.add_argument('--table-z', type=float, default=.082)
     p.add_argument('--agree-mm', type=float, default=2.5)
+    p.add_argument('--known-table', action='store_true',
+                   help='put the cover on the known table height (--table-z) instead of each camera\'s depth: '
+                        'then only the image and the camera pose (hand-eye calibration) count')
+    p.add_argument('--overview', type=float, nargs=2, metavar=('X', 'Y'),
+                   help='cover centre the overview camera saw (world mm), to compare each wrist camera with')
     a = p.parse_args(argv)
     if a.near:
         near = np.array(a.near) / 1000
@@ -142,13 +152,17 @@ def main(argv=None):
     _, poly, _ = pg.plate_model()
     m = {}
     for key, folder in (('B', a.capture_b), ('A', a.capture_a)):
-        m[key] = measure(folder, near, a.table_z, poly)
+        m[key] = measure(folder, near, a.table_z, poly, a.known_table)
         r = m[key]
         x, y, z = r['xyz'] * 1000
         print(f'arm {key} camera ({r["camera"]}, {r["dist"]:.2f} m away): cover x {x:.1f} y {y:.1f} z {z:.1f} mm, '
               f'yaw {r["yaw"]:.1f} deg, fit {r["fit"]:.2f}, round end margin {r["margin"]:.2f}, '
               f'table z {r["table_z"] * 1000:.1f} mm')
         near = r['xyz'][:2]  # arm A's crop centred on what arm B saw
+    if a.overview:
+        for k in 'BA':
+            o = (m[k]['xyz'][:2] * 1000 - np.array(a.overview))
+            print(f'arm {k} - overview: x {o[0]:+.1f}  y {o[1]:+.1f} mm  (sideways {np.hypot(*o):.1f} mm)')
     d = (m['A']['xyz'] - m['B']['xyz']) * 1000
     dyaw = (m['A']['yaw'] - m['B']['yaw'] + 180) % 360 - 180
     flipped = abs(dyaw) > 90
