@@ -417,13 +417,15 @@ class Handover:
         return q2
 
     # ------------------------------------------------------------------ arm A: the camera arm
-    def a_view_plan(self, target, dirs, dist, b_states=(), why=''):
+    def a_view_plan(self, target, dirs, dist, b_states=(), why='', b_q=None):
         """Joint move for arm A that puts its wrist camera `dist` from `target` along one of `dirs` (unit vectors
         target -> camera, tried in order), looking at it. Path and end must stay clear of arm B now and of arm B
         at each joint vector in b_states (e.g. B's coming grasp). Returns (traj, end q, info) or raises."""
         a = self.a
         q0 = self.qa()
         st0 = self.state()
+        if b_q is not None:  # plan against arm B where it will be, not where it is now
+            st0.update({f'{PREFIX}arm_b_joint{i}': float(v) for i, v in enumerate(b_q)})
         seeds = [q0] + [q0 + np.eye(6)[j] * d for j in (3, 4, 5) for d in (np.pi / 2, -np.pi / 2, np.pi)]
         if self.qa_park is not None:
             seeds.append(self.qa_park)
@@ -515,9 +517,11 @@ class Handover:
         say(f'Arm A back to its start pose ({traj.time[-1]:.1f} s).')
         self.a_move(traj)
 
-    def b_look_down(self, target, height):
-        """Joint move putting arm B's wrist camera `height` straight above `target` (world). Returns the trajectory."""
-        q0, _ = self.c.snapshot('arm_b')
+    def b_look_down(self, target, height, q0=None):
+        """Joint move putting arm B's wrist camera `height` straight above `target` (world), from q0 (default:
+        where arm B is). Returns the trajectory."""
+        if q0 is None:
+            q0, _ = self.c.snapshot('arm_b')
         seeds = [q0] + [q0 + np.eye(6)[j] * d for j in (3, 5) for d in (np.pi / 2, -np.pi / 2, np.pi)]
         best = None
         for k in range(12):
@@ -1134,9 +1138,9 @@ class Handover:
 
 def cam_check(ho, a, node, link, cover, py):
     """Arm A calibration check: the cover lies flat on the table. Arm B's camera looks at it from above and
-    captures, arm B goes back to where it started, then arm A's camera looks at it and captures, and arm A goes
-    back. tasks.compare_cameras fits the cover in both captures and prints where arm A's camera puts it compared
-    with arm B's. One arm moves at a time."""
+    captures, then arm B moves off to its own side (towards its base), arm A's camera looks at it and captures,
+    and arm A goes back. tasks.compare_cameras fits the cover in both captures and prints where arm A's camera
+    puts it compared with arm B's. One arm moves at a time."""
     if not ho.use_a:
         raise SystemExit('The camera check needs arm A (--arm-a on).')
     if a.look_at:
@@ -1144,15 +1148,48 @@ def cam_check(ho, a, node, link, cover, py):
     elif cover and cover.get('height_mm', 99) < 30:
         target = np.r_[np.array(cover['xy_mm'][:2]) / 1000, a.table_z + .013]
     else:
-        raise SystemExit('Camera check: put the cover flat on the table (where the overview camera sees it, at '
-                         'least 30 cm from the engine), or give --look-at X Y Z (world mm).')
+        raise SystemExit('Camera check: put the cover flat on the table (where the overview camera sees it), '
+                         'or give --look-at X Y Z (world mm).')
     say(f'\n=== camera check: both wrist cameras look at the cover at x {target[0] * 1000:.0f} '
         f'y {target[1] * 1000:.0f} mm, one arm at a time')
     qb0 = ho.c.snapshot('arm_b')[0].copy()
-    traj_b = ho.b_look_down(target, a.check_dist)
-    say(f'  arm B: camera {a.check_dist * 100:.0f} cm above the cover ({traj_b.time[-1]:.1f} s), capture, back.')
-    traj_a, _, info = ho.a_view_plan(target, ho.a_dirs(target[:2]), a.check_dist, [qb0], 'above the cover')
-    say(f'  arm A (after arm B is back): {info}, capture, back.')
+    traj_b = ho.b_look_down(target, a.check_dist, qb0)
+    q_look = traj_b.q[-1]
+    say(f'  arm B: camera {a.check_dist * 100:.0f} cm above the cover ({traj_b.time[-1]:.1f} s), capture.')
+    # where arm B waits while arm A looks: its start pose if that is out of the way, else its camera above a
+    # table spot on its own side (away from arm A's base)
+    b_base = ho.T_wb[:3, 3]
+    away = np.r_[b_base[:2] - (ho.T_wa[:3, 3][:2] - b_base[:2]) * .3, 0.]
+    spots = [None] + [np.r_[xy, a.table_z] for xy in (
+        (target[0], b_base[1] - .15), (target[0] - .1, b_base[1] - .25), (b_base[0] + .35, b_base[1]),
+        (away[0] + .35, away[1]), (target[0], target[1] - .25))]
+    plan = None
+    why = []
+    for spot in spots:
+        if spot is None:
+            qr, traj_r, where = qb0, ho.planner.plan_joint_trajectory(q_look, qb0), 'back to its start pose'
+        else:
+            try:
+                traj_r = ho.b_look_down(spot, .30, q_look)
+            except RuntimeError:
+                continue
+            qr = traj_r.q[-1]
+            where = f'to its own side (camera above x {spot[0] * 1000:.0f} y {spot[1] * 1000:.0f} mm)'
+        try:
+            traj_a, _, info = ho.a_view_plan(target, ho.a_dirs(target[:2]), a.check_dist, [qr], 'above the cover',
+                                             b_q=qr)
+        except RuntimeError as e:
+            why.append(f'B {where}: {e}')
+            continue
+        plan = (traj_r, qr, where)
+        break
+    if plan is None:
+        raise SystemExit('No way found for arm A to look at the cover with arm B out of its way. Put the cover '
+                         'nearer arm A (its base is at y %.0f mm, arm B\'s at y %.0f mm).\n  '
+                         % (ho.T_wa[1, 3] * 1000, b_base[1] * 1000) + '\n  '.join(why[-2:]))
+    traj_r, qr, where = plan
+    say(f'  then arm B moves {where} ({traj_r.time[-1]:.1f} s).')
+    say(f'  then arm A: {info}, capture, back.')
     if not a.execute:
         say('READ ONLY (no --execute): not moving.')
         return
@@ -1163,8 +1200,9 @@ def cam_check(ho, a, node, link, cover, py):
     text = run([py, 'calibration/capture_view.py', '--camera', 'arm_b_wrist_camera', '--name', 'camcheck_b'],
                "capture with arm B's camera")
     fb = re.search(r'saved (\S+)', text).group(1)
-    ho.move_traj(ho.planner.plan_joint_trajectory(ho.c.snapshot('arm_b')[0], qb0))
-    say('Arm B is back. Arm A moves now.')
+    say(f'Arm B moves {where}.')
+    ho.move_traj(ho.planner.plan_joint_trajectory(ho.c.snapshot('arm_b')[0], qr))
+    say('Arm A moves now.')
     traj_a, _, info = ho.a_view_plan(target, ho.a_dirs(target[:2]), a.check_dist, [], 'above the cover')
     ho.a_move(traj_a)
     link.spin(1.5)
@@ -1172,6 +1210,7 @@ def cam_check(ho, a, node, link, cover, py):
                "capture with arm A's camera")
     fa = re.search(r'saved (\S+)', text).group(1)
     ho.a_park()
+    say('Arm B stays where it is now.')
     run([py, '-m', 'tasks.compare_cameras', fb, fa, '--near', f'{target[0] * 1000:.1f}', f'{target[1] * 1000:.1f}',
          '--table-z', str(a.table_z)], 'compare the two cameras')
 
