@@ -34,6 +34,7 @@ def main():
     p.add_argument('--samples', help='samples yaml (default: calibration/<arm>_wrist_camera_handeye_samples.yaml)')
     p.add_argument('--drop', type=int, nargs='*', default=None,
                    help='sample numbers to leave out; with no numbers, leave out the ones that disagree (> 5 deg)')
+    p.add_argument('--max-spread', type=float, default=5.0, help='--save only below this board spread (mm)')
     p.add_argument('--save', action='store_true',
                    help='save the solve (without the dropped samples) to camera_calibration.yaml if the spread is < 5 mm')
     a = p.parse_args()
@@ -86,9 +87,14 @@ def main():
         turns = max(angle_deg(np.linalg.inv(g1) @ g2) for (g1, _), (g2, _) in itertools.combinations(keep, 2))
         print(f'  solve: {name2}, board spread {spread2:.1f} mm, rotation spread {rot2:.1f} deg, '
               f'camera {np.linalg.norm(X2[:3, 3]) * 1000:.1f} mm from the TCP, largest turn between poses {turns:.0f} deg')
+        pos = np.array([(G @ X2 @ C)[:3, 3] for G, C in keep])
+        res = np.linalg.norm(pos - np.median(pos, axis=0), axis=1) * 1000
+        kept_ids = [k for k in range(len(samples)) if k not in drop]
+        print('  board position per sample, mm from the median (a lone big one is a bad sample): '
+              + ', '.join(f'#{k} {r:.1f}' for k, r in sorted(zip(kept_ids, res), key=lambda t: -t[1])[:6]))
         if a.save:
-            if spread2 >= 5:
-                raise SystemExit(f'  NOT saved: spread {spread2:.1f} mm is still >= 5 mm')
+            if spread2 >= a.max_spread:
+                raise SystemExit(f'  NOT saved: spread {spread2:.1f} mm is still >= {a.max_spread} mm')
             camera = f'{a.arm}_wrist_camera'
             cfg = cc.load_config()
             cc.save_result(f'{camera}_handeye', cfg['tcp_frame'].format(arm=a.arm),
