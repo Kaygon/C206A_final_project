@@ -330,12 +330,34 @@ def main():
         if place is not None and place.header.frame_id == 'arm_b_base' and len(place.poses) == 3:
             targets = [pose_to_T(q) for q in place.poses]
             model = RobotKinematics(urdf, 'arm_b_base', 'arm_b_tcp')
-            traj = TrajectoryPlanner(model, a.velocity, a.acceleration).plan(lift[0](lift[1]), targets)
-            pc = [stage_curve(traj, s, a.speed_scale) for s in range(3)]
-            tcp0 = traj.tcp[traj.stage == 0][:, 2, 3]
-            if tcp0.min() < targets[0][2, 3] - .05:
-                print('Carry move dips > 5 cm below place_pre: not placing.', flush=True)
+            planner = TrajectoryPlanner(model, a.velocity, a.acceleration)
+            q_lift = lift[0](lift[1])
+            via = []  # extra joint move to a point above place_pre when the direct carry would sag
+            for up in (0., .08, .15, .25):
+                try:
+                    q0, legs = q_lift, []
+                    if up:
+                        V = targets[0].copy(); V[2, 3] += up
+                        legs = [planner.plan_joint_trajectory(q_lift, planner.ik(V, q_lift))]
+                        q0 = legs[0].q[-1]
+                    traj = planner.plan(q0, targets)
+                except ValueError as exc:
+                    print(f'  carry via +{up * 100:.0f} cm: {exc}', flush=True)
+                    continue
+                low = min([traj.tcp[traj.stage == 0][:, 2, 3].min()] + [l.tcp[:, 2, 3].min() for l in legs])
+                if low >= targets[0][2, 3] - .05:
+                    via = [stage_curve(l, 0, a.speed_scale) for l in legs]
+                    if up:
+                        print(f'  direct carry would dip below the place approach: going via {up * 100:.0f} cm above it',
+                              flush=True)
+                    break
+            else:
+                traj = None
+            if traj is None:
+                print('Carry move dips > 5 cm below place_pre even via a point 25 cm above it: not placing.', flush=True)
                 targets = None
+            else:
+                pc = [stage_curve(traj, s, a.speed_scale) for s in range(3)]
         c.set_start(lift[0](0.), g); c.acquire()
         if targets is None:
             c.move(*lift)
@@ -343,7 +365,7 @@ def main():
             return
 
         # 4. lift + carry + descent in one motion, open, retreat
-        c.move(*chain(lift, pc[0], slowed(pc[1], k)))
+        c.move(*chain(lift, *via, pc[0], slowed(pc[1], k)))
         c.set_start(pc[1][0](pc[1][1]), g); c.acquire()
         g = jaw_retry(c, pc[1][0](pc[1][1]), lambda: c.open_jaw(a.open_target, a.gripper_speed))
         c.set_start(pc[2][0](0.), g); c.acquire()

@@ -49,6 +49,8 @@ def main():
     if a.clear_log and os.path.exists(LOG):
         os.remove(LOG)
         print(f'cleared {LOG}')
+    if a.clear_log:
+        return
     seat = (yaml.safe_load(open('calibration/camera_calibration.yaml')) or {}).get('place_fixture')
     if seat is None:
         raise SystemExit('no place_fixture: match the seat first')
