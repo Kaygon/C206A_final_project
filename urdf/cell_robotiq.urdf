@@ -711,7 +711,7 @@
   <joint name="arm_a_wrist_camera_mount_joint" type="fixed">
     <parent link="arm_a_wrist_camera_mount_end_link"/>
     <child link="arm_a_wrist_camera_base_link"/>
-    <origin xyz="-0.00244 0.00024 -0.00055" rpy="0.00970 0.02150 0.00787"/>
+    <origin xyz="-0.00495 -0.00066 -0.00255" rpy="0.02343 0.03961 0.01308"/>
   </joint>
   <link name="arm_b_arm_base_link"/>
   <joint name="arm_b_arm_base_joint" type="fixed">
