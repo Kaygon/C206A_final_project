@@ -1,9 +1,15 @@
-"""Supervised replay of saved inspection sequence with SAM3 completion handshake.
-No IK, scouting or replanning. No software collision screening.
-Physical replay requires on-site operator review of every segment; hardware safety remains active.
+"""Supervised replay of an existing inspection plan, capture RGB first, infer offline.
+No IK/replanning, no software collision detection, no SAM3 during motion.
+Requires on-site review of all paths and the existing hardware safety systems.
 """
-import argparse, csv, hashlib, json, subprocess, sys, time
+import argparse
+import hashlib
+import json
+import sys
+import time
+from collections import deque
 from pathlib import Path
+
 import numpy as np
 
 
@@ -38,7 +44,115 @@ def load_plan(session, urdf, digest):
     return d,report,state,names,ids
 
 
-def run(a):
+def dump(path, data):
+    tmp = path.with_name(path.name + '.tmp')
+    tmp.write_text(json.dumps(data, indent=2, allow_nan=False) + '\n')
+    tmp.replace(path)
+
+
+def capture_stop(node, controller, target, K, size, report, a, folder):
+    """Save distinct, fresh RGB images with their own timestamped optical TF.
+
+    No RGB subscription, TF listener or inference active during joint streaming.
+    Pose settling and valid camera frames, not recognition, gate acquisition.
+    """
+    import rclpy
+    from rclpy.time import Time
+    from rclpy.qos import qos_profile_sensor_data
+    from sensor_msgs.msg import Image as ROSImage, CameraInfo
+    from cv_bridge import CvBridge
+    from tf2_ros import Buffer, TransformListener, TransformException
+    from scipy.spatial.transform import Rotation
+    from PIL import Image
+    from tasks.inspect_sam3 import CAM, pose_error
+
+    folder.mkdir(parents=True, exist_ok=False)
+    queue = deque(maxlen=20)
+    info = {}
+    buf = Buffer()
+    listener = TransformListener(buf, node)
+    bridge = CvBridge()
+    subscriptions = []
+    saved = []
+    anchor = None
+    stable_since = None
+    last_good = None
+    last_saved = None
+    latest_processed = -1
+    deadline = time.monotonic() + a.capture_timeout
+    next_log = 0.
+    started_ns = node.get_clock().now().nanoseconds
+    try:
+        subscriptions.append(node.create_subscription(ROSImage, a.rgb_topic,
+                                  queue.append, qos_profile_sensor_data))
+        subscriptions.append(node.create_subscription(CameraInfo,
+                                  report['camera_info_topic'],
+                                  lambda m: info.update(msg=m), qos_profile_sensor_data))
+        print(f'Acquiring {a.frames} fresh RGB frame(s); no SAM3 running.', flush=True)
+        while rclpy.ok() and time.monotonic() < deadline and len(saved) < a.frames:
+            rclpy.spin_once(node, timeout_sec=.02)
+            controller.verify(initial=True)
+            if time.monotonic() >= next_log:
+                print(f'  Camera capture: {len(saved)}/{a.frames}; CameraInfo={"msg" in info}; queued RGB={len(queue)}', flush=True)
+                next_log = time.monotonic() + 2.
+            if 'msg' not in info or not queue:
+                continue
+            ci = info['msg']
+            if ci.header.frame_id != CAM or (ci.width, ci.height) != size or not np.allclose(np.asarray(ci.p).reshape(3,4)[:,:3],K,atol=.1,rtol=0):
+                raise RuntimeError('CameraInfo differs from reviewed camera calibration')
+            # Process in timestamp order. Allow a short delay for image-time TF.
+            m = queue[0]
+            stamp = Time.from_msg(m.header.stamp)
+            sn = stamp.nanoseconds
+            age = (node.get_clock().now().nanoseconds - sn)*1e-9
+            if sn <= latest_processed or sn < started_ns or sn <= 0 or age > .7:
+                queue.popleft(); continue
+            if age < -.05:
+                queue.popleft(); continue
+            if m.header.frame_id != CAM or (m.width,m.height) != size:
+                raise RuntimeError('RGB frame or resolution differs from reviewed camera')
+            try:
+                tr = buf.lookup_transform('world', CAM, stamp).transform
+            except TransformException:
+                # Keep it queued until the matching TF arrives or the image expires.
+                continue
+            queue.popleft(); latest_processed = sn
+            T = np.eye(4)
+            T[:3,3] = [tr.translation.x, tr.translation.y, tr.translation.z]
+            T[:3,:3] = Rotation.from_quat([tr.rotation.x,tr.rotation.y,tr.rotation.z,tr.rotation.w]).as_matrix()
+            pe,re = pose_error(T,target)
+            if pe > .008 or re > 2.:
+                stable_since = anchor = last_good = None
+                continue
+            if (stable_since is None or last_good is None or sn-last_good > 350_000_000 or
+                pose_error(T,anchor)[0] > .002 or pose_error(T,anchor)[1] > .5):
+                stable_since = sn; anchor = T.copy()
+            last_good = sn
+            if sn-stable_since < 500_000_000 or (last_saved is not None and sn-last_saved < int(a.frame_interval*1e9)):
+                continue
+            rgb = bridge.imgmsg_to_cv2(m, desired_encoding='rgb8')
+            if rgb.shape != (size[1],size[0],3):
+                raise RuntimeError('Unexpected RGB array shape')
+            frame = folder / f'frame_{len(saved):02d}'
+            frame.mkdir()
+            Image.fromarray(rgb).save(frame/'rgb.png', compress_level=1)
+            dump(frame/'meta.json', dict(image_stamp_ns=sn, camera_world=T.tolist(), K=K.tolist(),
+                 image_size=list(size), optical_frame=CAM, pose_error_m=pe, pose_error_deg=re))
+            saved.append(frame.name); last_saved = sn
+            dump(folder/'capture.json', dict(frames=saved, complete=len(saved)==a.frames))
+            print(f'  Saved {frame / "rgb.png"}', flush=True)
+            # Disk writes can delay callbacks; refresh feedback before continuing.
+            controller.acquire()
+        if len(saved) != a.frames:
+            raise RuntimeError(f'RGB capture timed out ({len(saved)}/{a.frames} saved); no further movement')
+    finally:
+        for sub in subscriptions:
+            node.destroy_subscription(sub)
+        listener.unregister()
+    return saved
+
+
+def capture_route(a):
     import yaml, rclpy
     from rclpy.node import Node
     from rclpy.signals import SignalHandlerOptions
@@ -48,15 +162,25 @@ def run(a):
     from motion_planning.motion_limits import MotionLimits
     from tasks.inspect_object import BASE,CAM,PREFIX,tf_matrix,snapshot,check_state
     from tasks.inspect_sam3 import load_session
-    d,report,state,names,ids=load_plan(a.session,a.urdf,a.reviewed_sha256)
-    load_session(a.session,a.clusters)
-    if a.out.exists(): raise FileExistsError('Use fresh recognition --out (stop previous SAM3 first)')
+
+    d, report, state, names, ids = load_plan(a.session,a.urdf,a.reviewed_sha256)
+    _, _, poses, K, size, _ = load_session(a.session,a.clusters)
+    if a.out.exists(): raise FileExistsError('Use a fresh --out for capture, or --infer-only to reuse saved images')
     if not sys.stdin.isatty(): raise RuntimeError('Interactive supervised terminal required')
-    t,q,cam=d['time'],d['q'],d['camera']; limits=MotionLimits(.15,.30,.5)
+    t,q,cam=d['time'],d['q'],d['camera']
+    limits=MotionLimits(.15,.30,.5)
     model=RobotKinematics(a.urdf,BASE,'arm_b_tcp'); limits.check_urdf(a.urdf,names)
-    if names!=list(model.names) or np.any(q<model.lower) or np.any(q>model.upper): raise ValueError('Joint limits/names mismatch')
+    if names!=list(model.names) or np.any(q<model.lower) or np.any(q>model.upper):
+        raise ValueError('Joint limits/names mismatch')
     with a.config.open() as f: cfg=yaml.safe_load(f)['arms']
-    rclpy.init(signal_handler_options=SignalHandlerOptions.NO); node=Node('inspection_sequence_execute'); child=None
+    a.out.mkdir(parents=True,exist_ok=False)
+    manifest=dict(sequence=str(a.session.resolve()),sequence_sha256=a.reviewed_sha256,
+                  clusters=str(a.clusters.resolve()),names=a.names,planned_order=ids,
+                  frames_per_object=a.frames,complete=False,captured_ids=[])
+    dump(a.out/'capture_manifest.json',manifest)
+    print('Capture phase: no SAM3 model loading or inference until physical acquisition ends.',flush=True)
+    rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
+    node=Node('inspection_capture_execute'); listener=None
     try:
         c=RemainingController(node,cfg,state); c.max_rate=limits.execution_velocity; c.acquire_s=.5
         buf=Buffer(); listener=TransformListener(buf,node)
@@ -64,89 +188,129 @@ def run(a):
         W=tf_matrix(buf,'world',BASE); T=tf_matrix(buf,'world',CAM)
         pe,re=errors(T,cam[0])
         if pe>.005 or re>np.deg2rad(1): raise RuntimeError('Camera start differs from reviewed plan; no motion')
-        # Recover fixed camera offset from live calibrated TF; verify every stored pose.
         offset=np.linalg.inv(W@model.fk(q[0]))@T
-        tcp=np.asarray([model.fk(v) for v in q]); predicted=W@tcp@offset
-        if any(p>.005 or r>np.deg2rad(1) for p,r in (errors(u,v) for u,v in zip(predicted,cam))): raise RuntimeError('Saved camera path differs from live calibration')
-        print('No software collision screening. Previously reported possible interference must be resolved by on-site physical review before motion. Keep hardware safety systems enabled.',flush=True)
-        # Launch separate process so CUDA inference cannot stall the controller loop.
-        print('Starting SAM3 child; waiting for model initialization before requesting motion authorization.',flush=True)
-        child=subprocess.Popen([sys.executable,'-u','-m','tasks.inspect_sam3','--session',str(a.session),'--clusters',str(a.clusters),'--names',*a.names,'--out',str(a.out)], stdin=subprocess.DEVNULL)
-        print(f'SAM3 PID {child.pid}; readiness file: {a.out / "source.json"}',flush=True)
-        def wait_for(predicate,timeout,description):
-            start=time.monotonic(); deadline=start+timeout; next_log=start
-            while rclpy.ok() and time.monotonic()<deadline:
-                rclpy.spin_once(node,timeout_sec=.02); c.verify(initial=True)
-                if predicate():
-                    print(f'Ready: {description}',flush=True); return
-                if child.poll() is not None: raise RuntimeError(f'SAM3 exited ({child.returncode}) before {description}')
-                now=time.monotonic()
-                if now>=next_log:
-                    print(f'Executor waiting for {description} ({now-start:.1f} s; child PID {child.pid})',flush=True); next_log=now+3.
-            raise RuntimeError(f'Timed out waiting for {description}; no further movement')
+        predicted=W@np.asarray([model.fk(v) for v in q])@offset
+        if any(p>.005 or r>np.deg2rad(1) for p,r in (errors(u,v) for u,v in zip(predicted,cam))):
+            raise RuntimeError('Saved camera path differs from live calibration')
         def confirm(phrase):
-            # Robot is stopped and external control inactive at every gate.
-            if c.active: raise RuntimeError('Cannot request authorization while external control is active')
-            if child.poll() is not None: raise RuntimeError('SAM3 process stopped before authorization')
+            if c.active: raise RuntimeError('Cannot authorize while external control is active')
             print(f'Type {phrase} and press Enter to authorize; anything else aborts:',flush=True)
             if input().strip()!=phrase: raise RuntimeError('Operator aborted; no further motion')
-            # Drain fresh feedback and enforce original frozen-state checks after input.
             c.acquire()
-            if child.poll() is not None: raise RuntimeError('SAM3 process stopped during authorization')
-        # Reacquire current feedback after calibration validation.
-        c.acquire(); check_state(state,snapshot(node,c))
-        wait_for(lambda:(a.out/'source.json').is_file(),180,'SAM3 model initialization')
-        print(f'Replay order {ids}. Keep cell supervised, objects unchanged, empty grippers, exclusive control, E-stop ready. Confirm all paths reviewed.',flush=True)
+        print(f'Replay order {ids}. Confirm all swept paths physically clear, including previously flagged regions, both arms, fixtures and cables. Keep cell supervised, hardware safety enabled, exclusive control and E-stop ready.',flush=True)
         confirm('INSPECT')
         pe,re=errors(tf_matrix(buf,'world',CAM),cam[0])
         if pe>.005 or re>np.deg2rad(1): raise RuntimeError('Camera start changed after review')
-        listener.unregister()
+        listener.unregister(); listener=None
         jaw=state[PREFIX+'arm_b_gripper_width_joint']
-        def finished(oid):
-            p=a.out/'recognition.json'
-            if not p.exists(): return False
-            result=json.loads(p.read_text())
-            if not any(row['object_id']==oid for row in result['results']) or not (a.out/f'object_{oid:02d}'/'result.json').is_file(): return False
-            with (a.out/'scores.csv').open(newline='') as f:
-                return any(int(row['object_id'])==oid and row['status']!='pending' for row in csv.DictReader(f))
         for s in report['segments']:
             label=s['label']; lo,hi=s['start_index'],s['end_index']; oid=s['object_id']
-            if label.startswith('inspect_'): continue # actual wait replaces fixed dwell
-            if child.poll() is not None: raise RuntimeError('SAM3 process stopped; no further movement')
+            if label.startswith('inspect_'): continue
             ts=(t[lo:hi+1]-t[lo])/.5; qs=q[lo:hi+1]
-            def curve(elapsed): return np.array([np.interp(np.clip(elapsed,0,ts[-1]),ts,qs[:,j]) for j in range(6)])
+            def curve(elapsed):
+                return np.array([np.interp(np.clip(elapsed,0,ts[-1]),ts,qs[:,j]) for j in range(6)])
             c.set_start(qs[0],jaw); c.acquire()
-            print(f'Review swept path for {label}: confirm clearance, including both arms, fixtures, objects and cables. Do not proceed if clearance is uncertain.',flush=True)
+            print(f'Review clearance for {label}. Do not proceed if physical clearance is uncertain.',flush=True)
             confirm('MOVE')
-            if child.poll() is not None: raise RuntimeError('SAM3 process stopped; no further movement')
             print(f'Executing {label} ({ts[-1]:.1f} s)',flush=True)
             c.move(curve,float(ts[-1])); c.set_start(qs[-1],jaw); c.acquire()
             if label.startswith('descend_'):
-                print(f'At object {oid}; waiting for saved SAM3 scores.',flush=True)
-                wait_for(lambda:finished(oid),a.inference_timeout,f'object {oid} recognition')
-                print(f'Object {oid} complete.',flush=True)
-        result=json.loads((a.out/'recognition.json').read_text())
-        if not result['complete']: raise RuntimeError('Incomplete recognition')
-        print((a.out/'scores.csv').read_text(),flush=True)
-        print('Complete; robot remains at final inspection pose.',flush=True)
+                print(f'At object {oid}; capturing images (no inference).',flush=True)
+                capture_stop(node,c,poses[ids.index(oid)],K,size,report,a,a.out/f'object_{oid:02d}'/'captures')
+                c.acquire()
+                manifest['captured_ids'].append(oid)
+                dump(a.out/'capture_manifest.json',manifest)
+        manifest['complete']=manifest['captured_ids']==ids
+        dump(a.out/'capture_manifest.json',manifest)
+        print('All close-up images saved. Robot motion finished; remains at final pose.',flush=True)
     finally:
-        if child is not None and child.poll() is None:
-            child.terminate()
-            try: child.wait(timeout=5)
-            except subprocess.TimeoutExpired: child.kill(); child.wait()
+        if listener is not None: listener.unregister()
         node.destroy_node()
         if rclpy.ok(): rclpy.shutdown()
 
 
+def aggregate_scores(frame_scores, names):
+    """Median over all frames; an absent associated detection counts as zero.
+    Preserve None if the prompt had no associated detection in any frame.
+    Scores are not probabilities; raw per-frame scores are retained separately.
+    """
+    return {n: (float(np.median([s[n] if s[n] is not None else 0. for s in frame_scores]))
+                if any(s[n] is not None for s in frame_scores) else None) for n in names}
+
+
+def infer_saved(a):
+    from PIL import Image
+    from tasks.inspect_sam3 import CAM, load_session, Recognizer, projection, pose_error, decision, write_summary
+    report,ids,poses,K,size,clouds=load_session(a.session,a.clusters)
+    manifest=json.loads((a.out/'capture_manifest.json').read_text())
+    if manifest['sequence_sha256']!=report['sha256'] or manifest['planned_order']!=ids or Path(manifest['clusters']).resolve()!=a.clusters.resolve():
+        raise ValueError('Capture manifest differs from supplied sequence/clusters')
+    if not manifest['captured_ids']:
+        raise RuntimeError('No completed captures available for inference')
+    print('Offline inference: loading SAM3 once. No robot commands or live camera waiting.',flush=True)
+    recognizer=Recognizer(a.inference_threshold)
+    results={}; write_summary(a.out,ids,a.names,results)
+    attempt=f'inference_{time.time_ns()}'
+    dump(a.out/'source.json',dict(sequence=str(a.session.resolve()),sequence_sha256=report['sha256'],
+         clusters=str(a.clusters.resolve()),names=a.names,mode='offline_saved_rgb',aggregation='median; missing=0 unless all missing',inference_run=attempt))
+    for oid in manifest['captured_ids']:
+        root=a.out/f'object_{oid:02d}'
+        cap=root/'captures'
+        capture=json.loads((cap/'capture.json').read_text())
+        if not capture['complete']: raise ValueError(f'Incomplete capture for object {oid}')
+        run=root/attempt; run.mkdir(exist_ok=False)
+        frames=[]
+        for name in capture['frames']:
+            src=cap/name; m=json.loads((src/'meta.json').read_text()); T=np.asarray(m['camera_world'],float)
+            if m['optical_frame']!=CAM or tuple(m['image_size'])!=size or not np.allclose(m['K'],K,atol=.1,rtol=0) or T.shape!=(4,4) or not np.isfinite(T).all():
+                raise ValueError('Saved image calibration differs from inspection plan')
+            pe,re=pose_error(T,poses[ids.index(oid)])
+            if pe>.008 or re>2.: raise ValueError('Saved image pose differs from inspection stop')
+            rgb=np.asarray(Image.open(src/'rgb.png').convert('RGB'))
+            if rgb.shape!=(size[1],size[0],3): raise ValueError('Saved RGB shape mismatch')
+            dest=run/name; dest.mkdir()
+            print(f'Object {oid}, {name}: querying {a.names}',flush=True)
+            try:
+                roi,pix,near=projection(clouds[oid],T,K,*size,a.crop_padding)
+            except ValueError as exc:
+                print(f'  Invalid cluster projection: {exc}',flush=True)
+                frames.append(dict(frame=name,scores={n:None for n in a.names},error=str(exc),capture=str(src),image_stamp_ns=m['image_stamp_ns']))
+                continue
+            scores,detail=recognizer.infer(rgb,roi,pix,near,a.names,a,dest)
+            frames.append(dict(frame=name,scores=scores,prompts=detail,crop_xyxy=list(roi),capture=str(src),output=str(dest),image_stamp_ns=m['image_stamp_ns']))
+            dump(dest/'result.json',frames[-1])
+        if not frames: raise ValueError(f'No saved frames for object {oid}')
+        scores=aggregate_scores([f['scores'] for f in frames],a.names)
+        row=dict(object_id=oid,scores=scores,decision=decision(scores,a.accept_score,a.min_margin),
+                 frames=frames,frames_count=len(frames),inference_run=attempt)
+        dump(root/'result.json',row); results[oid]=row
+        write_summary(a.out,ids,a.names,results)
+        print(f'Object {oid}: {row["decision"]}; scores saved.',flush=True)
+    print((a.out/'scores.csv').read_text(),flush=True)
+    print('Offline inference complete.' if len(results)==len(ids) else 'Partial recognition: uncaptured objects remain pending.',flush=True)
+
+
 def main():
+    from tasks.inspect_sam3 import RGB
     p=argparse.ArgumentParser(description=__doc__)
     for key in ('session','clusters','out'): p.add_argument('--'+key,type=Path,required=True)
-    p.add_argument('--obstacles',type=Path,help='Legacy argument, unused; no collision screening')
-    p.add_argument('--names',nargs='+',required=True); p.add_argument('--reviewed-sha256',required=True)
-    p.add_argument('--urdf',type=Path,default=Path('urdf/cell_robotiq.urdf')); p.add_argument('--config',type=Path,default=Path('config.yaml'))
-    p.add_argument('--inference-timeout',type=float,default=120.)
+    p.add_argument('--names',nargs='+',required=True)
+    p.add_argument('--reviewed-sha256',help='Required for physical capture; not for offline inference')
+    p.add_argument('--urdf',type=Path,default=Path('urdf/cell_robotiq.urdf'))
+    p.add_argument('--config',type=Path,default=Path('config.yaml'))
+    modes=p.add_mutually_exclusive_group(); modes.add_argument('--infer-only',action='store_true'); modes.add_argument('--capture-only',action='store_true')
+    p.add_argument('--frames',type=int,default=3); p.add_argument('--frame-interval',type=float,default=.3)
+    p.add_argument('--capture-timeout',type=float,default=20.); p.add_argument('--rgb-topic',default=RGB)
+    p.add_argument('--inference-threshold',type=float,default=.1); p.add_argument('--accept-score',type=float,default=.3)
+    p.add_argument('--min-margin',type=float,default=.1); p.add_argument('--min-coverage',type=float,default=.25)
+    p.add_argument('--min-inside',type=float,default=.6); p.add_argument('--crop-padding',type=float,default=.3)
     a=p.parse_args(); a.names=[n.strip() for n in a.names]
-    if not all(a.names) or len(set(a.names))!=len(a.names) or not np.isfinite(a.inference_timeout) or a.inference_timeout<=0: p.error('Invalid prompts or timeout')
-    run(a)
+    if not all(a.names) or len(set(a.names))!=len(a.names): p.error('Distinct nonempty prompts required')
+    if not a.infer_only and not a.reviewed_sha256: p.error('--reviewed-sha256 is required for capture')
+    vals=[a.frame_interval,a.capture_timeout,a.inference_threshold,a.accept_score,a.min_margin,a.min_coverage,a.min_inside,a.crop_padding]
+    if not np.isfinite(vals).all() or not 1<=a.frames<=30 or a.frame_interval<=0 or a.capture_timeout<=0 or not 0<a.inference_threshold<=a.accept_score<=1 or not all(0<=x<=1 for x in vals[4:]): p.error('Invalid capture/inference parameters')
+    if not a.infer_only: capture_route(a)
+    if not a.capture_only: infer_saved(a)
+
 
 if __name__=='__main__': main()

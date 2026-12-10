@@ -1,9 +1,8 @@
 """Supervised scouting -> cluster localization -> close-view planning -> SAM3.
 
 Run from robot_starter_bimanual with ROS and the SAM3 environment sourced.
-Fresh scouting uses the existing reviewed SCAN workflow. Close-view planning
-is preview-only; the actual inspection poses must be reached using approved
-operator-controlled motion. This module never replays unchecked inspection paths.
+Fresh scouting uses the existing reviewed SCAN workflow. Close-view acquisition
+uses supervised replay, then offline SAM3 inference on the saved images.
 """
 import argparse
 from contextlib import contextmanager
@@ -170,7 +169,7 @@ def run(a):
                     source_mode='fresh' if a.capture else ('saved_scan' if a.scan else 'saved_clusters'),
                     reference=str(a.reference) if a.clusters is None else None,
                     collision_screened_inspection=False,
-                    inspection_motion='operator-controlled; no automated replay',
+                    inspection_motion='supervised replay, capture first, offline inference',
                     parameters=dict(background_z_tolerance_m=a.z_tolerance, eps_m=a.eps,
                                     preferred_fill=.50, default_min_fill=a.min_fill))
     def stage(name, **extra):
@@ -235,20 +234,16 @@ def run(a):
         with visualizer('tasks.inspect_sequence', 'preview', '--session', inspection,
                         '--urdf', a.urdf, '--speed', 4):
             gate('VIEWS', 'RViz: MarkerArray /scouting/inspection_sequence_preview, fixed frame world.\n'
-                 'Review framing and planned path. Unchecked paths are NOT authorized for replay.')
+                 'Review framing and the complete swept paths. Physical execution requires separate clearance confirmations.')
         if a.plan_only:
             stage('inspection_reviewed', status='planned_only')
             return
-        # Step 4: actual RGB and SAM3. The recognizer waits for real timestamped TF;
-        # an RViz animation cannot trigger inference. No fixed dwell or auto motion.
+        # Step 4: supervised acquisition, then offline recognition. No live inference gate.
         recognition = a.out / 'recognition'
         stage('recognition', recognition=str(recognition))
-        print('\nClose-up motion must be performed using approved operator controls. '
-              'Visit the printed inspection poses in planned order and hold each until SAM3 '
-              'reports that its scores have been saved. Do not follow unchecked paths blindly. '
-              'Keep objects stationary and do not change calibration.', flush=True)
-        call('tasks.inspect_sam3', '--session', inspection, '--clusters', a.clusters,
-             '--names', *names, '--out', recognition)
+        call('tasks.execute_inspection', '--session', inspection, '--clusters', a.clusters,
+             '--names', *names, '--out', recognition, '--reviewed-sha256', report['sha256'],
+             '--urdf', a.urdf, '--config', a.config, '--frames', a.frames)
         result = json.loads((recognition / 'recognition.json').read_text())
         if not result.get('complete') or result.get('planned_order') != report['object_order']:
             stage('recognition', status='incomplete')
@@ -280,8 +275,11 @@ def main():
     p.add_argument('--object-ids', nargs='+', type=int, help='Optional cluster IDs; otherwise choose after seeing localization')
     p.add_argument('--min-fill', type=float, default=.22, help='Common lower bound, planner still prefers ~50%% per axis')
     p.add_argument('--min-fills', nargs='+', type=float, help='Optional lower bound for each selected ID in input order')
+    p.add_argument('--frames', type=int, default=3, help='RGB frames per close-up stop; infer after acquisition')
     p.add_argument('--plan-only', action='store_true', help='Stop after inspection preview review; does not disable an explicitly requested fresh scout')
     a = p.parse_args()
+    if not 1 <= a.frames <= 30:
+        p.error('--frames must be between 1 and 30')
     if not all(math.isfinite(x) and x > 0 for x in (a.z_tolerance,a.eps)) or not all(math.isfinite(x) and 0 < x < .84 for x in [a.min_fill, *(a.min_fills or [])]):
         p.error('Invalid tolerance, epsilon or framing limits')
     if a.object_ids and a.min_fills and len(a.object_ids) != len(a.min_fills):
