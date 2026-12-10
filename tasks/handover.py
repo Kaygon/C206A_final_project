@@ -1,0 +1,953 @@
+"""Human-to-robot handover: arm B takes the cover ("plate") out of your hand and places it on the engine.
+
+  0. checks: cameras, SAM3, plate tracker, place planner running; jaw open
+  1. overview finds the engine; the cover must NOT be on the table           calibration/scene_locate.py
+  2. seat: camera above the engine, capture, match (skip: --skip-seat)       look_at_cover / capture_view / fixture_match
+  3. search: no cover on the table, so where is it? Overview point cloud, minus Chaewon's scanned environment
+     (scouting/*/processed), minus the engine and the robot, above the table -> clusters (her DBSCAN). The
+     inner tip of the biggest cluster = your hand. Arm B points its wrist camera at it (Enter).
+     SAM3 + perception.plate_tracker lock on to the plate.
+  4. follow: the gripper keeps --standoff (18 cm) from the plate along its face normal, turned so the jaws go
+     across the plate, like the ArUco follower. Speed capped (--follow-mps). Enter stops.
+  5. plate still for --still-s (2 s), held by one END -> approach to 6 cm (follows small moves; a big move
+     -> back to following), then straight in, close
+  6. "let go" + Enter -> how the cover sits in the gripper, measured with SAM3 (camera fixed on the tool)
+     -> place_planner turns it into the place (same seat, flip, --lower-mm as the table pick)
+  7. back out along the approach, carry to the seat (Enter), lower, open, retreat, check_place --no-log
+
+How to hold it: TOP face towards the robot (the side that must end up on top), roughly flat (< 50 deg tilt),
+by one END (fingers on the last 2-3 cm only), above the table at chest height. Keep still when it comes in.
+Needs running: cameras, model, publish_calib, SAM3, perception.plate_tracker, place_planner run --check.
+NOT collision checked. Hold the E-stop. Enter during any move of this task stops the arm.
+
+  python -u -m tasks.handover                                  # read only: checks, search, plans; no motion
+  python -u -m tasks.handover --execute
+  python -u -m tasks.handover --execute --skip-overview --skip-seat    # engine has not moved
+  python -u -m tasks.handover --execute --look-at 900 800 450          # skip the search: look there (world mm)
+"""
+import argparse
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import rclpy
+import yaml
+from geometry_msgs.msg import PoseArray
+from rclpy.duration import Duration
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
+from rclpy.signals import SignalHandlerOptions
+from rclpy.time import Time
+from sensor_msgs.msg import CameraInfo, Image, JointState, PointCloud2
+from std_msgs.msg import String
+from tf2_ros import Buffer, TransformListener
+
+from control.follow_controller import FollowController
+from motion_planning.motion_limits import MotionLimits
+from motion_planning.robot_kinematics import RobotKinematics
+from motion_planning.trajectory_planner import TrajectoryPlanner
+from perception import plate_geometry as pg
+from tasks.full_place import PREFIX, gate, pose_to_T, stage_curve
+from tasks.pick_and_place import JAW_B, SCENE, chain, open_jaw_now, slowed
+
+sys.path.insert(0, 'calibration')
+from place_planner import HANDOVER_PATH, IN_HAND_PATH, urdf_chain  # noqa: E402
+
+CAM_OPT = 'arm_b_wrist_camera_left_camera_frame_optical'
+CAM = 'arm_b_wrist_camera_left_camera_frame'          # frame of /grasp/object_cloud
+CAL = 'calibration/camera_calibration.yaml'
+NEEDED = (
+    ('cameras', '/arm_b_wrist_camera/zed_node/rgb/color/rect/camera_info', CameraInfo, 'restart the cameras terminal'),
+    ('SAM3', '/sam3/arm_b/overlay', Image, 'SAM3 terminal: restart sam3_live_grasp.py'),
+    ('plate tracker', '/handover/plate', String, 'plate tracker terminal: python3 -u -m perception.plate_tracker'),
+    ('place planner', '/place/status', String,
+     'place planner terminal: python3 calibration/place_planner.py run --check'),
+)
+
+
+def T_of(tf):
+    from scipy.spatial.transform import Rotation
+    t, q = tf.transform.translation, tf.transform.rotation
+    return pg.make_T(Rotation.from_quat([q.x, q.y, q.z, q.w]).as_matrix(), np.array([t.x, t.y, t.z]))
+
+
+def say(text):
+    print(text, flush=True)
+
+
+def run(cmd, title):
+    """Run a step as its own program, echo its output; raise if it failed."""
+    say(f'\n=== {title}\n$ {" ".join(cmd)}')
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+    out = []
+    for line in p.stdout:
+        print(line, end='', flush=True)
+        out.append(line)
+    p.wait()
+    text = ''.join(out)
+    if p.returncode != 0 or 'Traceback' in text:
+        raise RuntimeError(f'{title} failed (exit {p.returncode}). Nothing else was done.')
+    return text
+
+
+class Link:
+    """ROS side of the task: tracker messages, joint states, the place planner's output, SAM3 clouds."""
+
+    def __init__(self, node):
+        self.node = node
+        self.msg, self.msg_t, self.seen_t = None, 0.0, 0.0
+        self.joints, self.place, self.clouds = {}, {}, None
+        latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        node.create_subscription(String, '/handover/plate', self.on_plate, 10)
+        node.create_subscription(String, '/place/status', lambda m: self.place.update(status=(time.time(), m.data)), latched)
+        node.create_subscription(PoseArray, '/place/base_waypoints', lambda m: self.place.update(wp=(time.time(), m)), latched)
+        node.create_subscription(JointState, '/joint_states', lambda m: self.joints.update(zip(m.name, m.position)),
+                                 qos_profile_sensor_data)
+        # tf in its own node + thread: no tf callbacks inside the 5 ms streaming loop
+        self.tf_node = Node('handover_tf')
+        self.buf = Buffer(cache_time=Duration(seconds=30.))
+        self.tfl = TransformListener(self.buf, self.tf_node, spin_thread=True)
+
+    def on_plate(self, m):
+        try:
+            d = json.loads(m.data)
+        except ValueError:
+            return
+        self.msg, self.msg_t = d, time.monotonic()
+        if not d.get('lost'):
+            self.seen_t = self.msg_t
+
+    def plate(self, max_age=0.6):
+        """Latest tracked plate message (dict with T as 4x4) if fresh and not lost, else None."""
+        d = self.msg
+        if d is None or d.get('lost') or time.monotonic() - self.msg_t > max_age:
+            return None
+        d = dict(d)
+        d['T'] = np.array(d['T']).reshape(4, 4)
+        return d
+
+    def spin(self, seconds):
+        end = time.monotonic() + seconds
+        while rclpy.ok() and time.monotonic() < end:
+            rclpy.spin_once(self.node, timeout_sec=.02)
+
+    def lookup(self, parent, child, stamp=None):
+        t = Time() if stamp is None else Time.from_msg(stamp)
+        return T_of(self.buf.lookup_transform(parent, child, t, timeout=Duration(seconds=1.)))
+
+    def start_clouds(self):
+        self.clouds = []
+        self.cloud_sub = self.node.create_subscription(PointCloud2, '/grasp/object_cloud',
+                                                       lambda m: self.clouds.append(m), 5)
+
+    def stop_clouds(self):
+        self.node.destroy_subscription(self.cloud_sub)
+        out, self.clouds = self.clouds, None
+        return out
+
+
+def preflight(link, wait_s=4.):
+    seen = {}
+    subs = [link.node.create_subscription(typ, topic, lambda m, w=what: seen.update({w: True}),
+                                          qos_profile_sensor_data if typ is not String else 10)
+            for what, topic, typ, _ in NEEDED[:2]]
+    end = time.monotonic() + wait_s
+    while time.monotonic() < end and not ('cameras' in seen and JAW_B in link.joints and link.msg is not None):
+        rclpy.spin_once(link.node, timeout_sec=.1)
+    problems = []
+    for what, topic, typ, fix in NEEDED:
+        if link.node.count_publishers(topic) == 0:
+            problems.append(f'{what} is NOT running ({topic} has no publisher). Fix: {fix}')
+        elif what == 'cameras' and what not in seen:
+            problems.append(f'cameras running but no frames for {wait_s:.0f} s. Fix: {NEEDED[0][3]}')
+    for s in subs:
+        link.node.destroy_subscription(s)
+    return problems
+
+
+def load_background(path):
+    """Chaewon's scanned environment (world points) for background removal, or None."""
+    if path == 'none':
+        return None, 'none'
+    if path == 'auto':
+        found = sorted(glob.glob('scouting/*/processed/environment.npz') + glob.glob('scouting/*/processed/floor.ply'),
+                       key=os.path.getmtime)
+        if not found:
+            return None, 'none found in scouting/*/processed'
+        path = found[-1]
+    if path.endswith('.npz'):
+        with np.load(path, allow_pickle=False) as f:
+            return np.asarray(f['xyz'], float), path
+    with open(path) as f:
+        n = 0
+        for line in f:
+            n += 1
+            if line.strip() == 'end_header':
+                break
+    return np.loadtxt(path, skiprows=n, usecols=(0, 1, 2)), path
+
+
+def find_person(P, a, scene, joints, urdf, out_dir):
+    """Clusters of new things above the table in the overview cloud (world). Returns candidates, biggest first:
+    dict(n voxels, tip, target (centre of the 8 cm around the tip), touches_edge)."""
+    from scipy.spatial import cKDTree
+    from motion_planning.collision_checker import CollisionChecker
+    from perception.fit_floor import write_ply
+    from perception.scout_map import voxelize
+    from tasks.cluster_objects import PALETTE, dbscan_labels
+    from tasks.scout_workspace import BOUNDS, robot_candidates
+    x0, x1, y0, y1 = BOUNDS[:4]
+    keep = (P[:, 0] > x0) & (P[:, 0] < x1) & (P[:, 1] > y0) & (P[:, 1] < y1) & \
+           (P[:, 2] > a.table_z + a.search_min_h) & (P[:, 2] < a.table_z + a.search_max_h)
+    P = P[keep]
+    say(f'  overview: {len(P):,} points {a.search_min_h * 100:.0f}-{a.search_max_h * 100:.0f} cm above the table')
+    bg, src = load_background(a.background)
+    if bg is not None and len(P):
+        d, _ = cKDTree(bg).query(P, distance_upper_bound=a.background_m)
+        P = P[~np.isfinite(d)]
+        say(f'  minus the scanned environment ({os.path.relpath(src)}, {len(bg):,} points): {len(P):,} left')
+    else:
+        say(f'  no scanned environment ({src}): only height, engine and robot are removed')
+    eng = (scene or {}).get('engine')
+    if eng and len(P):
+        c = np.array(eng['xy_mm']) / 1000
+        r = max(eng['size_mm']) / 2000 + 0.06
+        P = P[~((np.linalg.norm(P[:, :2] - c, axis=1) < r) & (P[:, 2] < eng['top_z_mm'] / 1000 + 0.03))]
+        say(f'  minus the engine: {len(P):,} left')
+    if len(P):
+        names = [f'{PREFIX}{arm}_joint{i}' for arm in ('arm_a', 'arm_b') for i in range(6)]
+        mask = robot_candidates(P, CollisionChecker(urdf, names), joints, a.robot_tol)
+        P = P[~mask]
+        say(f'  minus both robot arms (+{a.robot_tol * 100:.0f} cm): {len(P):,} left')
+    if len(P) < 20:
+        return []
+    V, counts = voxelize(P, 0.01)
+    V = V[counts >= 2]
+    labels = dbscan_labels(V, 0.025, 4)
+    cands = []
+    for k in range(int(labels.max()) + 1 if len(labels) else 0):
+        C = V[labels == k]
+        if len(C) < a.min_voxels:
+            continue
+        inner = np.minimum.reduce([C[:, 0] - x0, x1 - C[:, 0], C[:, 1] - y0, y1 - C[:, 1]])
+        tip = C[np.argmax(inner)]
+        near = C[np.linalg.norm(C - tip, axis=1) < 0.08]
+        cands.append({'n': len(C), 'tip': tip, 'target': near.mean(0), 'touches_edge': bool(inner.min() < 0.05),
+                      'label': k})
+    cands.sort(key=lambda c: -c['n'])
+    try:
+        col = np.array([PALETTE[l % len(PALETTE)] if l >= 0 else [90, 90, 90] for l in labels], np.uint8)
+        write_ply(out_dir / 'search_clusters.ply', V, col)
+    except Exception as e:
+        say(f'  (could not save search_clusters.ply: {e})')
+    return cands
+
+
+class Handover:
+    def __init__(self, a, link, model, planner, limits):
+        self.a, self.link, self.model, self.planner, self.limits = a, link, model, planner, limits
+        _, self.poly, tpl = pg.plate_model(3.0)
+        self.T_bw = link.lookup('arm_b_base', 'world')
+        self.T_wb = np.linalg.inv(self.T_bw)
+        self.T_tool0_tcp = urdf_chain(a.urdf, 'arm_b_tool0', 'arm_b_tcp')
+        T_tool0_opt = link.lookup('arm_b_tool0', CAM_OPT)
+        self.T_c_tcp = np.linalg.inv(T_tool0_opt) @ self.T_tool0_tcp
+        self.T_tool0_cam = link.lookup('arm_b_tool0', CAM)
+        self.c = None
+        self.box = np.array(a.box, float)
+        self.last_print = 0.0
+
+    def alive(self, seconds=120.):
+        """Tell place_planner a handover is running (expires by itself if this program dies)."""
+        if self.a.execute:
+            with open(HANDOVER_PATH, 'w') as f:
+                yaml.safe_dump({'until': time.time() + seconds, 'pid': os.getpid()}, f)
+
+    # ------------------------------------------------------------------ kinematics
+    def tcp_world(self, q):
+        return self.T_wb @ self.model.fk(q)
+
+    def wrist_top(self, T_w_tcp):
+        return max((T_w_tcp @ np.array([0, 0, -d, 1]))[2] for d in (0., .15, .25, .35))
+
+    def ik_world(self, T_w_tcp, seed):
+        return self.planner.ik(self.T_bw @ T_w_tcp, seed)
+
+    def target_q(self, T_p, side, standoff, q_seed, offset=None):
+        """Joint goal that puts the TCP `standoff` (m) out from the plate face along its normal, jaws across the
+        plate (on the free half when the hand end is known). Returns (q, F world, G world grasp) or (None, why)."""
+        a = self.a
+        tilt = np.degrees(np.arccos(np.clip(T_p[2, 2], -1, 1)))
+        if tilt > a.max_tilt:
+            return None, f'plate tilted {tilt:.0f} deg (> {a.max_tilt:.0f}): hold it flatter'
+        R_ref = self.tcp_world(q_seed)[:3, :3]
+        known = side in ('+x', '-x')
+        G, _ = pg.grasp_pose(T_p, side if known else '+x', R_ref, self.poly,
+                             (a.grasp_offset if offset is None else offset) if known else 0.0, a.insertion)
+        F = G.copy()
+        F[:3, 3] = G[:3, 3] + T_p[:3, 2] * (a.insertion + standoff)
+        p = F[:3, 3]
+        lo, hi = self.box[[0, 2, 4]], self.box[[1, 3, 5]]
+        if np.any(p < lo) or np.any(p > hi):
+            F[:3, 3] = np.clip(p, lo, hi)  # stay inside the box; the camera may lose the plate if you go further
+        if self.wrist_top(F) > a.max_wrist_z:
+            return None, 'wrist would go above the overhead beam: lower the plate'
+        try:
+            q = self.ik_world(F, q_seed)
+        except ValueError as e:
+            return None, f'no IK ({e})'
+        if np.max(np.abs(q - q_seed)) > a.max_jump:
+            return None, f'needs a {np.degrees(np.max(np.abs(q - q_seed))):.0f} deg joint turn: move the plate back a bit'
+        return q, F, G
+
+    # ------------------------------------------------------------------ controller
+    def controller(self, cfg):
+        c = FollowController(self.link.node, cfg, {})
+        self.link.spin(1.0)
+        st = {}
+        for arm in ('arm_a', 'arm_b'):
+            q, g = c.snapshot(arm)
+            for i, v in enumerate(q):
+                st[f'{PREFIX}{arm}_joint{i}'] = float(v)
+            st[f'{PREFIX}{arm}_gripper_width_joint'] = float(g)
+        c.frozen = st
+        c.hold_before, c.hold_after, c.acquire_s = .3, 1., .3
+        c.max_rate = self.a.follow_vmax
+        self.c = c
+        return c
+
+    def here(self):
+        q, g = self.c.snapshot('arm_b')
+        self.c.set_start(q, g)
+        self.c.acquire()
+        return q, g
+
+    def move_traj(self, traj, scale=1.):
+        q, g = self.here()
+        curve, dur = stage_curve(traj, 0, scale)
+        if np.max(np.abs(curve(0.) - q)) > .003:
+            raise RuntimeError('planned move does not start where the arm is')
+        self.c.max_rate = self.limits.execution_velocity
+        self.c.move(curve, dur)
+        q2, g2 = self.here()
+        return q2
+
+    # ------------------------------------------------------------------ 3. look at the person
+    def look_plan(self, target, q0):
+        a = self.a
+        base = self.T_wb[:3, 3]
+        h = base[:2] - target[:2]
+        h = h / max(np.linalg.norm(h), 1e-6)
+        el = np.radians(a.look_elevation)
+        u = np.r_[h * np.cos(el), np.sin(el)]
+        z = -u
+        x0 = np.cross([0., 0, 1], z)
+        x0 /= np.linalg.norm(x0)
+        seeds = [q0] + [q0 + np.eye(6)[j] * d for j in (3, 5) for d in (np.pi / 2, -np.pi / 2, np.pi)]
+        best = None
+        for k in range(12):
+            ang = np.radians(30 * ((k + 1) // 2) * (1 if k % 2 else -1)) if k else 0.
+            x = np.cos(ang) * x0 + np.sin(ang) * np.cross(z, x0)
+            T_wc = pg.make_T(np.column_stack([x, np.cross(z, x), z]), target + u * a.look_distance)
+            goal = T_wc @ self.T_c_tcp
+            for seed in seeds:
+                try:
+                    q = self.ik_world(goal, seed)
+                except ValueError:
+                    continue
+                cost = np.max(np.abs(q - q0))
+                if best is None or cost < best[0]:
+                    best = (cost, q)
+            if best is not None and best[0] < np.radians(60):
+                break
+        if best is None:
+            raise RuntimeError('no IK for a camera pose looking at that point')
+        traj = self.planner.plan_joint_trajectory(q0, best[1])
+        z_path = np.array([(self.T_wb @ T)[2, 3] for T in traj.tcp])
+        dip = min(z_path[0], z_path[-1]) - z_path.min()
+        top = max(self.wrist_top(self.T_wb @ T) for T in traj.tcp)
+        travel = np.degrees(best[0])
+        problems = []
+        if dip > .05:
+            problems.append(f'the move dips {dip * 100:.0f} cm')
+        if top > a.max_wrist_z:
+            problems.append(f'wrist rises to {top * 1000:.0f} mm (overhead beam {a.max_wrist_z * 1000:.0f})')
+        if travel > a.max_travel_deg:
+            problems.append(f'joint travel {travel:.0f} deg')
+        if z_path.min() < a.table_z + .10:
+            problems.append(f'TCP goes down to {(z_path.min() - a.table_z) * 1000:.0f} mm above the table')
+        return traj, travel, problems
+
+    def wait_lock(self, seconds):
+        """Wait until the tracker reports the plate in 3 messages in a row."""
+        end, n, last = time.monotonic() + seconds, 0, None
+        while rclpy.ok() and time.monotonic() < end:
+            rclpy.spin_once(self.link.node, timeout_sec=.05)
+            d = self.link.plate()
+            if d is not None and d['stamp'] != last:
+                last = d['stamp']
+                n += 1
+                if n >= 3:
+                    return d
+            elif d is None:
+                n = 0
+        return None
+
+    # ------------------------------------------------------------------ 4/5. follow, approach, grasp
+    def status(self, d, what, extra=''):
+        if time.monotonic() - self.last_print < 1.0:
+            return
+        self.last_print = time.monotonic()
+        self.alive()
+        if d is None:
+            m = self.link.msg or {}
+            say(f'  [{what}] plate not seen ({m.get("reason", "no tracker message")}){extra}')
+            return
+        p = d['T'][:3, 3] * 1000
+        say(f'  [{what}] plate x {p[0]:.0f} y {p[1]:.0f} z {p[2]:.0f} mm, tilt {d["tilt_deg"]:.0f} deg, '
+            f'still {d["still_s"]:.1f} s, hand {d["hand"]}, fit {d["fit"]:.2f}, camera {d["cam_dist_m"] * 100:.0f} cm{extra}')
+
+    def follow(self):
+        """Chase the plate at the standoff until it has been still for --still-s, held by one end."""
+        a, link = self.a, self.link
+        st = {'stamp': None, 'q': None, 'why': ''}
+
+        def goal_fn(q, t):
+            d = link.plate()
+            if d is None:
+                return None
+            if d['stamp'] != st['stamp']:
+                st['stamp'] = d['stamp']
+                r = self.target_q(d['T'], d['hand'], a.standoff, q)
+                st['q'], st['why'] = (r[0], '') if r[0] is not None else (None, r[1])
+            return st['q']
+
+        def done_fn(q, v, goal, t):
+            d = link.plate()
+            if d is None:
+                self.status(None, 'follow')
+                return 'lost' if time.monotonic() - link.seen_t > a.lost_s else None
+            hint = st['why']
+            if not hint and d['still_s'] >= a.still_s and d['hand'] not in ('+x', '-x'):
+                hint = 'hold it by one END' if d['hand'] in ('side', 'under') else 'cannot tell where your hand is'
+            self.status(d, 'follow', f' | {hint}' if hint else '')
+            arrived = st['q'] is not None and np.max(np.abs(st['q'] - q)) < .01 and np.max(np.abs(v)) < .02
+            if (arrived and d['still_s'] >= a.still_s and d['hand'] in ('+x', '-x') and d['fit'] >= a.grasp_fit
+                    and d['stamp'] == st['stamp']):
+                return 'still'
+            return None
+
+        self.here()
+        return self.c.servo(goal_fn, done_fn, vmax=a.follow_vmax, amax=a.follow_amax, vlin=a.follow_mps,
+                            fk=self.model.fk, max_time=a.follow_time, lower=self.model.lower, upper=self.model.upper)
+
+    def approach(self):
+        """From the standoff to --pre-gap (6 cm) in front of the plate, following small moves.
+        Returns ('ready', plate dict) or (reason, None)."""
+        a, link = self.a, self.link
+        d0 = link.plate()
+        if d0 is None:
+            return 'lost', None
+        side, T0 = d0['hand'], d0['T']
+        st = {'stamp': None, 'q': None, 'd': d0}
+        say(f'Plate still {d0["still_s"]:.1f} s, held at its {side} end: coming in to {a.pre_gap * 100:.0f} cm. '
+            'Keep still (Enter stops).')
+
+        def goal_fn(q, t):
+            d = link.plate()
+            if d is None:
+                return None
+            if d['stamp'] != st['stamp']:
+                st['stamp'], st['d'] = d['stamp'], d
+                r = self.target_q(d['T'], side, a.pre_gap, q)
+                st['q'] = r[0]
+            return st['q']
+
+        def done_fn(q, v, goal, t):
+            d = link.plate()
+            if d is None:
+                return 'lost' if time.monotonic() - link.seen_t > .5 else None
+            dist, ang = pg.pose_delta(d['T'], T0)
+            if dist > a.abort_move_m or np.degrees(ang) > 10:
+                return f'moved {dist * 1000:.0f} mm'
+            if d['hand'] not in (side, '?'):
+                return 'hand moved to the other end'
+            self.status(d, 'approach')
+            if (st['q'] is not None and np.max(np.abs(st['q'] - q)) < .002 and np.max(np.abs(v)) < .005
+                    and d['still_s'] >= .5 and d['stamp'] == st['stamp']):
+                return 'ready'
+            return None
+
+        self.here()
+        res, q = self.c.servo(goal_fn, done_fn, vmax=a.approach_vmax, amax=a.follow_amax, vlin=a.approach_mps,
+                              fk=self.model.fk, max_time=30., lower=self.model.lower, upper=self.model.upper)
+        return res, (st['d'] if res == 'ready' else None)
+
+    def insert(self, d):
+        """Straight in from the pre-grasp to the grasp (Cartesian line, slow), watching the plate.
+        Returns ('in', G world) or (reason, None)."""
+        a, link = self.a, self.link
+        q0, _ = self.here()
+        T_p0, side = d['T'], d['hand']
+        G, width = pg.grasp_pose(T_p0, side, self.tcp_world(q0)[:3, :3], self.poly, a.grasp_offset, a.insertion)
+        if G is None:
+            return width, None
+        if width > a.max_opening:
+            return f'plate {width * 1000:.0f} mm wide at the grasp: too wide for the jaw', None
+        if T_p0[2, 3] < a.table_z + a.min_grasp_h:
+            return f'plate only {(T_p0[2, 3] - a.table_z) * 1000:.0f} mm above the table: hold it higher', None
+        traj = self.planner.plan_cartesian_trajectory(q0, self.T_bw @ G, stage=0)
+        dist = np.linalg.norm(self.tcp_world(q0)[:3, 3] - G[:3, 3])
+        scale = min(1., float(traj.time[-1]) / (dist / a.insert_mps))
+        curve, dur = stage_curve(traj, 0, scale)
+        say(f'Going in: {dist * 1000:.0f} mm in {dur:.1f} s, jaws across {width * 1000:.0f} mm of plate.')
+
+        def goal_fn(q, t):
+            return curve(t)
+
+        def done_fn(q, v, goal, t):
+            d2 = link.plate(max_age=1.0)
+            if d2 is not None and d2['stamp'] != d['stamp']:  # the camera may lose it close up; if it sees it, watch it
+                dist2, ang = pg.pose_delta(d2['T'], T_p0)
+                if dist2 > a.abort_insert_m or np.degrees(ang) > 8:
+                    return f'plate moved {dist2 * 1000:.0f} mm while going in'
+            if t >= dur and np.max(np.abs(curve(dur) - q)) < .0015 and np.max(np.abs(v)) < .003:
+                return 'in'
+            return None
+
+        res, q = self.c.servo(goal_fn, done_fn, vmax=a.approach_vmax, amax=a.follow_amax, kp=6.,
+                              fk=self.model.fk, max_time=dur + 8., lower=self.model.lower, upper=self.model.upper)
+        return res, (G if res == 'in' else None)
+
+    def back_out(self, gap):
+        """Straight back along the gripper axis by `gap` (m)."""
+        q0, _ = self.here()
+        T = self.tcp_world(q0)
+        T[:3, 3] -= T[:3, 2] * gap
+        traj = self.planner.plan_cartesian_trajectory(q0, self.T_bw @ T, stage=0)
+        return self.move_traj(traj, scale=min(1., float(traj.time[-1]) / (gap / .04)))
+
+    def close(self):
+        """Close on the plate. A jaw that stops outside the window (a finger?) opens again at once."""
+        a = self.a
+        q, g = self.here()
+        try:
+            return self.c.close_watch(a.close_target, a.gripper_speed, a.contact_window)
+        except RuntimeError as e:
+            say(f'JAW PROBLEM: {e}. Opening again.')
+            q, g = self.c.snapshot('arm_b')
+            self.c.set_start(q, g)
+            self.c.acquire()
+            self.c.open_jaw(1.0, a.gripper_speed)
+            raise RuntimeError('grasp failed; the jaw is open again. Nothing was taken.')
+
+    # ------------------------------------------------------------------ 6. in the hand
+    def measure_in_hand(self, d_ready, G):
+        """How the cover sits in the gripper: SAM3 views now (camera fixed on the tool) + the prediction from the
+        tracked plate at the grasp. Returns dict for last_cover_in_hand.yaml, or raises."""
+        a, link = self.a, self.link
+        # prediction: tracked plate relative to the TCP at the grasp
+        T_tool0_p = self.T_tool0_tcp @ np.linalg.inv(G) @ d_ready['T']
+        a_pred = T_tool0_p[:3, 0].copy()
+        a_pred[2] = 0
+        a_pred /= np.linalg.norm(a_pred)
+        c_pred = np.array([T_tool0_p[0, 3], T_tool0_p[1, 3], 0.])
+        dz_pred = T_tool0_p[2, 3] - (self.T_tool0_tcp[2, 3] - a.insertion)
+        link.start_clouds()
+        link.spin(a.measure_s)
+        msgs = link.stop_clouds()
+        from perception.plate_tracker import xyz_of
+        views = [xyz_of(m) @ self.T_tool0_cam[:3, :3].T + self.T_tool0_cam[:3, 3] for m in msgs if m.width >= 120]
+        info = []
+        try:
+            m = pg.in_hand(views, self.T_tool0_tcp)
+        except ValueError as e:
+            m = None
+            info.append(f'camera: {e}')
+        if m is not None:
+            say(f'  seen in the gripper ({m["n"]} views): centre x {m["c_tool_m"][0] * 1000:+.1f} y '
+                f'{m["c_tool_m"][1] * 1000:+.1f} mm, round end {np.degrees(np.arctan2(m["a_tool"][1], m["a_tool"][0])):+.0f} deg '
+                f'(contrast {m["contrast_mm"]:.0f} mm), face {m["dz_m"] * 1000:+.1f} mm vs a table grasp, '
+                f'tilt {m["tilt_deg"]:.1f} deg, {m["jaw_offset_mm"]:+.1f} mm along the jaw')
+        say(f'  predicted from the tracked plate: centre x {c_pred[0] * 1000:+.1f} y {c_pred[1] * 1000:+.1f} mm, '
+            f'round end {np.degrees(np.arctan2(a_pred[1], a_pred[0])):+.0f} deg '
+            f'({"checked" if d_ready.get("d_checked") else "NOT checked"} by the free end, margin {d_ready.get("d_margin", 0):.2f}), '
+            f'face {dz_pred * 1000:+.1f} mm')
+        if m is not None:
+            if m['tilt_deg'] > a.max_hand_tilt:
+                raise RuntimeError(f'cover tilted {m["tilt_deg"]:.0f} deg in the gripper (> {a.max_hand_tilt}): not placing')
+            if abs(m['jaw_offset_mm']) > 10 or np.linalg.norm(m['c_tool_m'][:2] - c_pred[:2]) > 0.02:
+                info.append('camera view disagrees with the prediction: using the prediction')
+                m = None
+        if m is None:
+            a_use, c_use, dz_use, src = a_pred, c_pred, dz_pred, 'predicted from the tracked plate'
+        else:
+            clear = m['contrast_mm'] >= 8 and m['agree'] >= .6
+            a_use = m['a_tool'] if clear or not d_ready.get('d_checked') else a_pred
+            if not clear and a_pred @ m['a_tool'] < 0:
+                info.append('round end unclear in the gripper view: using the tracker\'s')
+            c_use, dz_use, src = m['c_tool_m'], m['dz_m'], f'seen in the gripper ({m["n"]} views)'
+        if abs(dz_use) > a.max_dz:
+            raise RuntimeError(f'cover sits {dz_use * 1000:+.0f} mm off a normal grasp depth (> {a.max_dz * 1000:.0f}): '
+                               'not placing (no force control)')
+        return {'a_tool': [round(float(v), 6) for v in a_use], 'c_tool_m': [round(float(v), 6) for v in c_use],
+                'dz_m': round(float(dz_use), 5), 'time': time.time(), 'source': 'handover',
+                'info': src + ('; ' + '; '.join(info) if info else '')}
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('--execute', action='store_true')
+    p.add_argument('--skip-overview', action='store_true', help='use the last calibration/scene_latest.yaml')
+    p.add_argument('--skip-seat', action='store_true', help='engine has not moved: keep the matched seat')
+    p.add_argument('--max-match-mm', type=float, default=1.5)
+    p.add_argument('--look-at', type=float, nargs=3, metavar=('X', 'Y', 'Z'), help='skip the search: look here (world mm)')
+    # search
+    p.add_argument('--background', default='auto', help="Chaewon's environment map (.npz/.ply), 'auto' = newest "
+                   "scouting/*/processed, 'none'")
+    p.add_argument('--background-m', type=float, default=.02)
+    p.add_argument('--search-min-h', type=float, default=.12, help='m above the table')
+    p.add_argument('--search-max-h', type=float, default=.70)
+    p.add_argument('--robot-tol', type=float, default=.04)
+    p.add_argument('--min-voxels', type=int, default=40)
+    p.add_argument('--overview-topic', default='/overview_camera/zed_node/point_cloud/cloud_registered')
+    p.add_argument('--look-distance', type=float, default=.40, help='camera to your hand (m)')
+    p.add_argument('--look-elevation', type=float, default=40., help='deg above horizontal')
+    # follow
+    p.add_argument('--standoff', type=float, default=.18, help='fingertips to the plate face while following (m)')
+    p.add_argument('--still-s', type=float, default=2.0)
+    p.add_argument('--follow-mps', type=float, default=.12, help='TCP speed cap while following (m/s)')
+    p.add_argument('--follow-vmax', type=float, default=.35, help='joint speed cap (rad/s)')
+    p.add_argument('--follow-amax', type=float, default=.8)
+    p.add_argument('--follow-time', type=float, default=180.)
+    p.add_argument('--lost-s', type=float, default=6., help='plate not seen this long while following -> search again')
+    p.add_argument('--max-tilt', type=float, default=50., help='plate face tilt from horizontal (deg)')
+    p.add_argument('--max-jump', type=float, default=.6, help='largest joint change for one new target (rad)')
+    p.add_argument('--box', type=float, nargs=6, default=[.15, 1.38, .15, 1.56, .23, .80], metavar=('XMIN', 'XMAX',
+                   'YMIN', 'YMAX', 'ZMIN', 'ZMAX'), help='while following, the TCP stays in here (world m)')
+    p.add_argument('--min-grasp-h', type=float, default=.10, help='plate face at least this high above the table (m)')
+    p.add_argument('--max-wrist-z', type=float, default=.85)
+    p.add_argument('--grasp-fit', type=float, default=.7, help='tracker outline fit needed to grasp')
+    # approach + grasp
+    p.add_argument('--pre-gap', type=float, default=.06)
+    p.add_argument('--approach-mps', type=float, default=.05)
+    p.add_argument('--approach-vmax', type=float, default=.2)
+    p.add_argument('--insert-mps', type=float, default=.025)
+    p.add_argument('--abort-move-m', type=float, default=.015, help='plate moves more during the approach -> follow again')
+    p.add_argument('--abort-insert-m', type=float, default=.010)
+    p.add_argument('--grasp-offset', type=float, default=.015, help='grasp this far from the centre, away from the hand')
+    p.add_argument('--insertion', type=float, default=.007, help='fingertips below the face (same as the table pick)')
+    p.add_argument('--max-opening', type=float, default=.080)
+    p.add_argument('--close-target', type=float, default=.80)
+    p.add_argument('--contact-window', type=float, nargs=2, default=[.81, .91])
+    p.add_argument('--gripper-speed', type=float, default=.1)
+    p.add_argument('--release-wait', type=float, default=0., help='s to wait for you to let go instead of Enter')
+    p.add_argument('--measure-s', type=float, default=4.)
+    p.add_argument('--max-hand-tilt', type=float, default=8.)
+    p.add_argument('--max-dz', type=float, default=.008)
+    # place
+    p.add_argument('--velocity', type=float, default=.25)
+    p.add_argument('--acceleration', type=float, default=.40)
+    p.add_argument('--descent-velocity', type=float, default=.1)
+    p.add_argument('--table-z', type=float, default=.082)
+    p.add_argument('--no-check', action='store_true')
+    p.add_argument('--urdf', default='urdf/cell_robotiq.urdf')
+    p.add_argument('--config', default='config.yaml')
+    p.add_argument('--max-travel-deg', type=float, default=120.)
+    a = p.parse_args()
+    if a.execute and not sys.stdin.isatty():
+        p.error('Physical execution requires an interactive terminal')
+    if not a.close_target <= a.contact_window[0] <= a.contact_window[1] < .99:
+        p.error('Invalid jaw parameters')
+    a.urdf = str(Path(a.urdf).resolve())
+    limits = MotionLimits(a.velocity, a.acceleration, 1.)
+    model = RobotKinematics(a.urdf, 'arm_b_base', 'arm_b_tcp')
+    limits.check_urdf(a.urdf, model.names)
+    planner = TrajectoryPlanner(model, a.velocity, a.acceleration)
+    py = sys.executable
+    out_dir = Path(time.strftime('handover_runs/%m%d_%H%M%S'))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with open(a.config) as f:
+        cfg = yaml.safe_load(f)['arms']
+
+    rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
+    node = Node('handover')
+    link = Link(node)
+    holding = False
+    try:
+        # 0. checks
+        problems = preflight(link)
+        for pr in problems:
+            say('PROBLEM: ' + pr)
+        if problems:
+            raise SystemExit('Fix the problems above, then run this again.')
+        if JAW_B not in link.joints:
+            raise SystemExit('No arm_b jaw on /joint_states. Is the model terminal running?')
+        if link.joints[JAW_B] < .99:
+            if not a.execute:
+                raise SystemExit(f'arm_b jaw at {link.joints[JAW_B]:.3f}, not open. Run with --execute to open it.')
+            open_jaw_now(node, cfg, link.joints, ask=True)
+        say('Cameras, SAM3, plate tracker, place planner running; jaw open.')
+
+        # 1. overview: engine yes, cover on the table no
+        if a.execute and not a.skip_overview:
+            run([py, 'calibration/scene_locate.py', '--capture', '--allow-no-cover'], 'overview: find the engine')
+        scene = yaml.safe_load(open(SCENE)) if os.path.exists(SCENE) else {}
+        if not scene.get('engine'):
+            raise SystemExit('The overview did not find the engine (calibration/scene_locate.py --capture).')
+        cover = scene.get('cover')
+        if cover and cover.get('height_mm', 99) < 30:
+            raise SystemExit(f'The overview sees the cover ON THE TABLE at x {cover["xy_mm"][0]:.0f} y {cover["xy_mm"][1]:.0f} '
+                             'mm. That is a table pick: python -u -m tasks.pick_and_place. For a handover pick it up first.')
+        e = scene['engine']['xy_mm']
+        say(f'Engine at x {e[0]:.0f} y {e[1]:.0f} mm; no cover on the table -> it must be in someone\'s hand.')
+
+        # 2. seat
+        if a.execute and not a.skip_seat:
+            run([py, '-u', '-m', 'tasks.look_at_cover', '--target', 'engine', '--execute', '--velocity', '.15'],
+                'camera above the engine')
+            text = run([py, 'calibration/capture_view.py', '--name', 'engine'], 'capture the seat')
+            folder = re.search(r'saved (\S+)', text).group(1)
+            shutil.copy(CAL, CAL + '.before_handover')
+            text = run([py, 'calibration/fixture_match.py', folder, '--step', '4', '--save'], 'match the seat (1-3 min)')
+            score = float(re.search(r'mean edge distance ([\d.]+) mm', text).group(1))
+            if score > a.max_match_mm:
+                shutil.copy(CAL + '.before_handover', CAL)
+                raise SystemExit(f'Seat match {score:.2f} mm > {a.max_match_mm}: kept the previous seat. '
+                                 f'Check {os.path.join(folder, "match.jpg")}')
+            say(f'Seat matched ({score:.2f} mm).')
+        seat = (yaml.safe_load(open(CAL)) or {}).get('place_fixture')
+        if not seat:
+            raise SystemExit('No matched seat (place_fixture). Run without --skip-seat.')
+        gap = float(np.hypot(*(np.array(e) - np.array(seat['translation'][:2]) * 1000)))
+        if gap > 150:
+            raise SystemExit(f'The matched seat is {gap:.0f} mm from the engine: match it again (no --skip-seat).')
+
+        ho = Handover(a, link, model, planner, limits)
+        if a.execute:  # from here the place planner treats the cover as handed over (no table views, nothing learned)
+            ho.alive()
+        c = ho.controller(cfg)
+        q_now, _ = c.snapshot('arm_b')
+
+        # 3. search
+        for attempt in range(3):
+            if link.plate() is not None:
+                say('The wrist camera already sees the plate.')
+                break
+            if a.look_at:
+                targets = [np.array(a.look_at) / 1000]
+                say(f'Looking at the given point x {a.look_at[0]:.0f} y {a.look_at[1]:.0f} z {a.look_at[2]:.0f} mm.')
+            else:
+                say('\n=== search: the cover is not on the table; looking for a hand holding it (overview point cloud)')
+                link.spin(.5)
+                got = {}
+                sub = node.create_subscription(PointCloud2, a.overview_topic, lambda m: got.setdefault('m', m),
+                                               qos_profile_sensor_data)
+                end = time.monotonic() + 6.
+                while 'm' not in got and time.monotonic() < end:
+                    rclpy.spin_once(node, timeout_sec=.1)
+                node.destroy_subscription(sub)
+                if 'm' not in got:
+                    raise SystemExit(f'No overview point cloud on {a.overview_topic}.')
+                from perception.scout_map import decode_cloud_xyzrgb
+                m = got['m']
+                T = link.lookup('world', m.header.frame_id, m.header.stamp)
+                P = decode_cloud_xyzrgb(m)[0] @ T[:3, :3].T + T[:3, 3]
+                cands = find_person(P, a, scene, dict(link.joints), a.urdf, out_dir)
+                for k, cd in enumerate(cands[:4]):
+                    t = cd['target'] * 1000
+                    say(f'  cluster {k + 1}: {cd["n"]} cm^3, tip x {t[0]:.0f} y {t[1]:.0f} z {t[2]:.0f} mm'
+                        f'{", reaches in from outside" if cd["touches_edge"] else ""}')
+                if not cands:
+                    say('  nothing found above the table. Hold the plate up where the overview camera sees it '
+                        f'({a.search_min_h * 100:.0f}-{a.search_max_h * 100:.0f} cm above the table) and wait.')
+                    link.spin(5.)
+                    continue
+                say(f'  saved {out_dir / "search_clusters.ply"} (open in RViz/MeshLab to check)')
+                targets = [cd['target'] for cd in cands[:2]]
+            locked = None
+            for target in targets:
+                q_now, _ = c.snapshot('arm_b')
+                traj, travel, problems = ho.look_plan(target, q_now)
+                say(f'Camera {a.look_distance * 100:.0f} cm from x {target[0] * 1000:.0f} y {target[1] * 1000:.0f} '
+                    f'z {target[2] * 1000:.0f} mm: joint move {traj.time[-1]:.1f} s, largest joint travel {travel:.0f} deg. '
+                    'NOT collision checked.')
+                if problems:
+                    say('  not moving there: ' + '; '.join(problems))
+                    continue
+                if not a.execute:
+                    say('READ ONLY (no --execute): not moving.')
+                    raise SystemExit(0)
+                say('Arm B will turn its camera towards your hand.')
+                gate(node, '')
+                ho.move_traj(traj)
+                say('Looking for the plate (SAM3 + tracker)...')
+                locked = ho.wait_lock(12.)
+                if locked is not None:
+                    break
+                say('  the wrist camera does not see the plate there.')
+            if locked is not None or link.plate() is not None:
+                break
+        else:
+            raise SystemExit('Could not find the plate in 3 tries. Hold it where the wrist camera sees it, or use '
+                             '--look-at X Y Z (mm).')
+
+        d = link.plate()
+        if d is None:
+            d = ho.wait_lock(5.)
+        if d is None:
+            raise SystemExit('Plate lost again. Run again.')
+        say(f'Plate found: hand {d["hand"]}, tilt {d["tilt_deg"]:.0f} deg, camera {d["cam_dist_m"] * 100:.0f} cm away.')
+        if not a.execute:
+            q_now, _ = c.snapshot('arm_b')
+            r = ho.target_q(d['T'], d['hand'], a.standoff, q_now)
+            say('Follow target: ' + ('joint (deg) ' + str(np.round(np.degrees(r[0]), 1).tolist()) if r[0] is not None
+                                     else 'not reachable: ' + r[1]))
+            say('READ ONLY (no --execute): not moving.')
+            return
+
+        # 4/5. follow until still, approach, insert, close
+        say('\n=== follow: arm B keeps its distance and follows the plate. Hold it by one END, top face to the robot. '
+            f'Hold still {a.still_s:.0f} s and it comes to take it. Enter stops the arm.')
+        gate(node, '')
+        searches = 0
+        while True:
+            res, q = ho.follow()
+            say(f'Follow ended: {res}.')
+            if res in ('abort', 'timeout', 'joint limit'):
+                raise SystemExit(f'Stopped ({res}). The jaw is open; nothing was taken.')
+            if res == 'lost':
+                searches += 1
+                if searches > 3:
+                    raise SystemExit('Plate lost too often. Run again.')
+                say('Plate lost: hold it where the camera saw it last; waiting 10 s...')
+                if ho.wait_lock(10.) is None:
+                    raise SystemExit('Plate not found again. Run again (the search starts from the overview).')
+                continue
+            res, d_ready = ho.approach()
+            say(f'Approach: {res}.')
+            if res == 'abort':
+                ho.back_out(.05)
+                raise SystemExit('Stopped. Nothing was taken.')
+            if res != 'ready':
+                continue  # it moved: back to following (the follow target is further out)
+            res, G = ho.insert(d_ready)
+            say(f'Insert: {res}.')
+            if res != 'in':
+                ho.back_out(.06)
+                if res == 'abort':
+                    raise SystemExit('Stopped. Nothing was taken.')
+                continue
+            g = ho.close()
+            holding = True
+            say(f'Closed on the plate (jaw {g:.3f}).')
+            break
+
+        # 6. let go, then measure it in the gripper
+        if a.release_wait > 0:
+            say(f'I have the plate. LET GO and take your hand away ({a.release_wait:.0f} s).')
+            link.spin(a.release_wait)
+        else:
+            say('I have the plate. LET GO, take your hand away, then press Enter.')
+            ho.alive(600.)
+            gate(node, '')
+        ho.alive(600.)
+        say('Measuring how the cover sits in the gripper...')
+        hand = ho.measure_in_hand(d_ready, G)
+        with open(IN_HAND_PATH, 'w') as f:
+            yaml.safe_dump(hand, f)
+        t_written = time.time()
+        say(f'  using: {hand["info"]}')
+        place, end = None, time.time() + 8.
+        while rclpy.ok() and time.time() < end:
+            rclpy.spin_once(node, timeout_sec=.05)
+            st, wp = link.place.get('status'), link.place.get('wp')
+            if st and wp and st[0] > t_written + .2 and wp[0] > t_written + .2 and 'handover' in st[1]:
+                if 'UNDECIDED' not in st[1]:
+                    place = wp[1]
+                    break
+        say('Place: ' + (link.place.get('status', (0, 'no /place/status'))[1]))
+        if place is None or place.header.frame_id != 'arm_b_base' or len(place.poses) != 3:
+            raise SystemExit('No place decided. The plate stays in the gripper: python -u -m tasks.open_gripper '
+                             'to let it go (hold it).')
+
+        # 7. back out, carry, place
+        ho.back_out(.08)
+        q_lift, g = c.snapshot('arm_b')
+        targets = [pose_to_T(x) for x in place.poses]
+        traj, via = None, []
+        for up in (0., .08, .15, .25):
+            try:
+                q0, legs = q_lift, []
+                if up:
+                    V = targets[0].copy()
+                    V[2, 3] += up
+                    legs = [planner.plan_joint_trajectory(q_lift, planner.ik(V, q_lift))]
+                    q0 = legs[0].q[-1]
+                tr = planner.plan(q0, targets)
+            except ValueError as exc:
+                say(f'  carry via +{up * 100:.0f} cm: {exc}')
+                continue
+            zs = [tr.tcp[tr.stage == 0][:, 2, 3]] + [l.tcp[:, 2, 3] for l in legs]
+            sag = max(min(z[0], z[-1]) - z.min() for z in zs)
+            if sag <= .05:
+                traj, via = tr, [stage_curve(l, 0, 1.) for l in legs]
+                break
+        if traj is None:
+            raise SystemExit('No carry move to the seat without a > 5 cm dip. The plate stays in the gripper.')
+        pc = [stage_curve(traj, s, 1.) for s in range(3)]
+        k = max(1., a.velocity / a.descent_velocity)
+        say(f'Carry + place: {sum(v[1] for v in via) + pc[0][1] + pc[1][1] * k:.1f} s. Step back from the robot.')
+        ho.alive(600.)
+        gate(node, '')
+        c.max_rate = limits.execution_velocity
+        c.set_start(q_lift, g)
+        c.acquire()
+        c.move(*chain(*via, pc[0], slowed(pc[1], k)))
+        q_end = pc[1][0](pc[1][1])
+        c.set_start(q_end, g)
+        c.acquire()
+        g = c.open_jaw(1.0, a.gripper_speed)
+        holding = False
+        c.set_start(pc[2][0](0.), g)
+        c.acquire()
+        c.move(*pc[2])
+        say('Handover complete: the plate is on the engine.')
+        if not a.no_check:
+            node.destroy_node()
+            node = None
+            run([py, '-u', '-m', 'tasks.look_at_cover', '--target', 'engine', '--source', 'seat', '--height', '0.25',
+                 '--execute', '--yes', '--velocity', '.25'], 'camera above the seat')
+            time.sleep(2.)
+            run([py, '-u', '-m', 'tasks.check_place', '--no-log'], 'how well it sits (not logged: handover)')
+    except KeyboardInterrupt:
+        say('Interrupted. No further moves; inspect the robot.')
+    except RuntimeError as e:
+        say(f'STOPPED: {e}')
+    finally:
+        if holding:
+            say('The plate is still in the gripper. Hold it and run python -u -m tasks.open_gripper to let go.')
+        try:
+            os.remove(HANDOVER_PATH)
+        except OSError:
+            pass
+        if node is not None:
+            node.destroy_node()
+        try:
+            link.tfl.unregister()
+            link.tf_node.destroy_node()
+        except Exception:
+            pass
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

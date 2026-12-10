@@ -32,3 +32,8 @@ calibration/place_errors.yaml
 calibration/grasp_center.yaml
 calibration/grasp_shift_applied.yaml
 calibration/last_place.yaml
+
+# tasks.handover
+handover_runs/
+calibration/handover_active.yaml
+calibration/camera_calibration.yaml.before_handover

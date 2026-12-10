@@ -164,6 +164,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("folder", nargs="?", help="overview capture (default: newest overview_* capture)")
     parser.add_argument("--capture", action="store_true", help="take a fresh overview picture first")
+    parser.add_argument("--allow-no-cover", action="store_true",
+                        help="tasks.handover: the cover is in a person's hand, so save the scene with the engine only")
     parser.add_argument("--table-z", type=float, default=0.082, help="table top in world (m); board samples say ~0.082")
     parser.add_argument("--cover-near", type=float, nargs=2, metavar=("X", "Y"),
                         help="if several bright cover-like patches: take the one nearest this world point (mm)")
@@ -233,9 +235,11 @@ def main():
     with open(os.path.join(folder, "scene.yaml"), "w") as f:
         yaml.safe_dump(result, f, sort_keys=False)
     cv2.imwrite(os.path.join(folder, "scene.jpg"), view)
-    if cover is None:
+    if cover is None and not (args.allow_no_cover and engine is not None):
         print(f"NOT saved as the latest scene (no cover). Check {folder}/scene.jpg")
         sys.exit(1)
+    if cover is None:
+        print("  (no cover on the table: fine for a handover, the cover comes from a hand)")
     if engine is None:
         print("  (no engine in this scan: fine for picking; the place uses the matched seat)")
     with open(LATEST, "w") as f:

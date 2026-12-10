@@ -1,0 +1,399 @@
+"""Geometry for the human-to-robot handover of the D-shaped cover ("plate"). numpy/scipy only, no ROS.
+
+Plate frame (same as calibration/cover_template.yaml): origin = area centroid on the face the camera sees,
+x = long axis (+x = round end of the D, when known), z = face normal pointing TOWARDS the camera.
+All poses are 4x4 world-from-frame matrices, metres.
+
+  plate_model()            face points of the D template (plate frame) + outline + size
+  frame_from_points(P, cam) first plate pose from SAM3 cover points (PCA + cover_heading), or (None, reason)
+  icp(model, scene, T0)    trimmed point-to-point ICP of the model onto scene points
+  hand_side(scene, T)      which edge of the plate the person's hand is on
+  still_seconds(history)   how long the plate has stayed within a tolerance
+  grasp_pose(...)          TCP pose that grabs the plate across its width, on the half away from the hand
+  in_hand(...)             cover pose in the gripper (tool0 frame) from SAM3 views after the jaw closed
+"""
+import os
+import sys
+
+import numpy as np
+import yaml
+from scipy.spatial import cKDTree
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TEMPLATE = os.path.join(HERE, '..', 'calibration', 'cover_template.yaml')
+sys.path.insert(0, os.path.join(HERE, '..', 'calibration'))
+from cover_heading import heading_xy  # noqa: E402
+
+
+def inside(poly, xy):
+    """Ray-casting point-in-polygon, vectorised. poly (M,2), xy (N,2)."""
+    x, y = xy[:, 0][:, None], xy[:, 1][:, None]
+    x0, y0 = poly[:, 0][None], poly[:, 1][None]
+    x1, y1 = np.roll(poly[:, 0], -1)[None], np.roll(poly[:, 1], -1)[None]
+    with np.errstate(divide='ignore', invalid='ignore'):
+        cross = ((y0 > y) != (y1 > y)) & (x < (x1 - x0) * (y - y0) / (y1 - y0) + x0)
+    return np.count_nonzero(cross, axis=1) % 2 == 1
+
+
+def plate_model(spacing_mm=3.0, path=TEMPLATE):
+    """Face points (N,3) in the plate frame (m), outline (M,2) m, and the template dict."""
+    d = yaml.safe_load(open(path))
+    poly = np.asarray(d['outline_mm'], float)
+    lo, hi = poly.min(0), poly.max(0)
+    gx, gy = np.meshgrid(np.arange(lo[0], hi[0], spacing_mm), np.arange(lo[1], hi[1], spacing_mm))
+    xy = np.column_stack([gx.ravel(), gy.ravel()])
+    xy = xy[inside(poly, xy)]
+    for h in d.get('holes', []):
+        xy = xy[np.linalg.norm(xy - np.asarray(h['xy_mm']), axis=1) > h['diameter_mm'] / 2 + 1]
+    edge = []  # outline itself, densely: the edges are what pins the in-plane position
+    for a, b in zip(poly, np.roll(poly, -1, axis=0)):
+        n = max(1, int(np.linalg.norm(b - a) / spacing_mm))
+        edge.append(a + (b - a) * np.linspace(0, 1, n, endpoint=False)[:, None])
+    xy = np.vstack([xy] + edge)
+    pts = np.column_stack([xy / 1000, np.zeros(len(xy))])
+    return pts, poly / 1000, d
+
+
+def width_at(poly, x):
+    """Plate width (m) across the long axis at plate x (m), from the outline."""
+    ys = []
+    for a, b in zip(poly, np.roll(poly, -1, axis=0)):
+        if (a[0] - x) * (b[0] - x) <= 0 and a[0] != b[0]:
+            ys.append(a[1] + (b[1] - a[1]) * (x - a[0]) / (b[0] - a[0]))
+    return float(max(ys) - min(ys)) if len(ys) >= 2 else 0.0
+
+
+def make_T(R, p):
+    T = np.eye(4)
+    T[:3, :3], T[:3, 3] = R, p
+    return T
+
+
+def rot_angle(R):
+    return float(np.arccos(np.clip((np.trace(R) - 1) / 2, -1, 1)))
+
+
+def voxel(P, size):
+    if not len(P):
+        return P
+    _, idx = np.unique(np.floor(P / size).astype(np.int64), axis=0, return_index=True)
+    return P[idx]
+
+
+def frame_from_points(P, cam_pos, size_range=((0.075, 0.130), (0.050, 0.100))):
+    """First plate pose from SAM3 cover points in world (N,3). cam_pos: camera position (world).
+    Returns (T_world_plate, info) or (None, reason). +x from cover_heading (narrower end = round end)."""
+    P = np.asarray(P, float)
+    P = P[np.all(np.isfinite(P), axis=1)]
+    if len(P) < 150:
+        return None, f'too few cover points ({len(P)})'
+    c = np.median(P, axis=0)
+    P = P[np.linalg.norm(P - c, axis=1) < 0.09]
+    c = P.mean(0)
+    w, V = np.linalg.eigh(np.cov((P - c).T))
+    n = V[:, 0]
+    if n @ (np.asarray(cam_pos) - c) < 0:
+        n = -n
+    thick = float(np.ptp(np.percentile((P - c) @ n, [3, 97])))
+    if thick > 0.03:
+        return None, f'not flat: {thick * 1000:.0f} mm thick (mask on the hand too?)'
+    e1 = V[:, 2] - (V[:, 2] @ n) * n
+    e1 /= np.linalg.norm(e1)
+    e2 = np.cross(n, e1)
+    uv = np.column_stack([(P - c) @ e1, (P - c) @ e2])
+    try:
+        h = heading_xy(uv)
+    except ValueError as e:
+        return None, f'heading: {e}'
+    L, W = h['length_mm'] / 1000, h['width_mm'] / 1000
+    (l0, l1), (w0, w1) = size_range
+    if not (l0 <= L <= l1 and w0 <= W <= w1):
+        return None, f'size {L * 1000:.0f} x {W * 1000:.0f} mm is not the cover'
+    ax = h['axis'][0] * e1 + h['axis'][1] * e2
+    mid = c + (h['center_mm'][0] * e1 + h['center_mm'][1] * e2) / 1000
+    mid = mid + n * (np.percentile((P - c) @ n, 90))  # the face, not the middle of the noisy points
+    R = np.column_stack([ax, np.cross(n, ax), n])
+    return make_T(R, mid), {'length_mm': L * 1000, 'width_mm': W * 1000, 'contrast_mm': h['contrast_mm'],
+                            'thick_mm': thick * 1000, 'points': len(P)}
+
+
+def kabsch(A, B):
+    ca, cb = A.mean(0), B.mean(0)
+    U, _, Vt = np.linalg.svd((A - ca).T @ (B - cb))
+    D = np.diag([1., 1., np.sign(np.linalg.det(Vt.T @ U.T))])
+    R = Vt.T @ D @ U.T
+    return R, cb - R @ ca
+
+
+def icp(model, scene, T0, iters=25, d0=0.03, d1=0.005, tree=None):
+    """Trimmed ICP: model (plate frame) -> scene (world). Correspondences further than d (shrinking d0 -> d1)
+    are ignored, so the person's fingers and the background do not pull the plate.
+    Returns (T, fitness = share of model points with a scene point within 5 mm, rmse m)."""
+    if len(scene) < 30:
+        return T0, 0.0, np.inf
+    tree = tree or cKDTree(scene)
+    T = T0.copy()
+    for k in range(iters):
+        d = d0 + (d1 - d0) * min(1.0, k / max(iters * 0.6, 1))
+        P = model @ T[:3, :3].T + T[:3, 3]
+        dist, idx = tree.query(P, distance_upper_bound=d)
+        m = np.isfinite(dist)
+        if m.sum() < 30:
+            return T, 0.0, np.inf
+        R, t = kabsch(P[m], scene[idx[m]])
+        T = make_T(R, t) @ T
+        if np.linalg.norm(t) < 2e-5 and rot_angle(R) < 2e-4 and d <= d1 + 1e-9:
+            break
+    P = model @ T[:3, :3].T + T[:3, 3]
+    dist, _ = tree.query(P, distance_upper_bound=0.005)
+    ok = np.isfinite(dist)
+    return T, float(ok.mean()), float(np.sqrt(np.mean(dist[ok] ** 2))) if ok.any() else np.inf
+
+
+def without_hand(model, scene, T, side, poly, cut=0.028):
+    """Drop the end the hand holds (last `cut` m of the plate and everything beyond it) from both the model and
+    the scene, so ICP is not pulled towards the fingers. side '+x'/'-x', else unchanged."""
+    if side not in ('+x', '-x'):
+        return model, scene
+    s = 1.0 if side == '+x' else -1.0
+    tip = poly[:, 0].max() if s > 0 else poly[:, 0].min()
+    q = (scene - T[:3, 3]) @ T[:3, :3]
+    return model[s * (model[:, 0] - tip) < -cut], scene[s * (q[:, 0] - tip) < -cut]
+
+
+def free_tip_correction(scene, T, side, poly, band=0.004, half=0.015):
+    """Shift along the plate x that puts the model's free tip (the end NOT in the hand) on the observed one.
+    The free end is unoccluded, so its extreme face point pins the position along the length."""
+    if side not in ('+x', '-x'):
+        return T, 0.0
+    s = -1.0 if side == '+x' else 1.0  # direction of the free end
+    q = (scene - T[:3, 3]) @ T[:3, :3]
+    sel = (np.abs(q[:, 2]) < band) & (np.abs(q[:, 1]) < half) & (s * q[:, 0] > 0.02)
+    if np.count_nonzero(sel) < 8:
+        return T, 0.0
+    seen = float(np.percentile(s * q[sel, 0], 98))
+    model_tip = float(s * (poly[:, 0].min() if s < 0 else poly[:, 0].max()))
+    shift = float(np.clip(seen - model_tip, -0.015, 0.015)) * s
+    T = T.copy()
+    T[:3, 3] += T[:3, 0] * shift
+    return T, shift
+
+
+def outline_points(poly, spacing=0.0015):
+    pts = []
+    for a, b in zip(poly, np.roll(poly, -1, axis=0)):
+        n = max(1, int(np.linalg.norm(b - a) / spacing))
+        pts.append(a + (b - a) * np.linspace(0, 1, n, endpoint=False)[:, None])
+    return np.vstack(pts)
+
+
+def kabsch2(A, B):
+    ca, cb = A.mean(0), B.mean(0)
+    U, _, Vt = np.linalg.svd((A - ca).T @ (B - cb))
+    D = np.diag([1., np.sign(np.linalg.det(Vt.T @ U.T))])
+    R = Vt.T @ D @ U.T
+    return R, cb - R @ ca
+
+
+def track(scene, T_pred, side, poly, outline=None, passes=2, **kw):
+    """track_once, repeated from its own result (the crop and the hand cut follow the plate)."""
+    T, q = T_pred, None
+    for _ in range(passes):
+        T_new, q = track_once(scene, T, side, poly, outline, **kw)
+        if T_new is None:
+            return (None, q) if T is T_pred else (T, q)
+        T = T_new
+    return T, q
+
+
+def track_once(scene, T_pred, side, poly, outline=None, res=0.002, cut=0.028):
+    """One tracking update from raw camera points (world) around the predicted plate pose.
+      1. plane of the face (points near the predicted face, hand end left out)
+      2. 2D outline of the face in that plane (occupancy image, holes filled, boundary pixels)
+      3. 2D ICP of the D outline (hand end left out) onto that boundary; long edges fix y and the turn
+      4. the free (unheld) tip fixes the position along the length
+    Returns (T, quality dict) or (None, reason)."""
+    from scipy import ndimage
+    outline = outline_points(poly) if outline is None else outline
+    q = (scene - T_pred[:3, 3]) @ T_pred[:3, :3]
+    s = 1.0 if side == '+x' else -1.0 if side == '-x' else 0.0
+    tip = poly[:, 0].max() if s > 0 else poly[:, 0].min()
+    keep_end = (s * (q[:, 0] - tip) < -cut) if s else np.ones(len(q), bool)
+    box = (np.abs(q[:, 0]) < 0.08) & (np.abs(q[:, 1]) < 0.065) & keep_end
+    sel = box & (np.abs(q[:, 2]) < 0.012)
+    if np.count_nonzero(sel) < 60:
+        return None, f'{np.count_nonzero(sel)} points near the predicted face'
+    for band in (0.012, 0.004):  # plane, then refit on the inliers
+        P = q[sel]
+        c = P.mean(0)
+        n = np.linalg.eigh(np.cov((P - c).T))[1][:, 0]
+        if n[2] < 0:
+            n = -n
+        if n[2] < np.cos(np.radians(30)):
+            return None, 'face turned > 30 deg since the last frame'
+        sel = box & (np.abs((q - c) @ n) < band)
+        if np.count_nonzero(sel) < 60:
+            return None, 'face too sparse'
+    # plate frame with the new normal (x = old x projected)
+    ex = np.array([1., 0, 0]) - n[0] * n
+    ex /= np.linalg.norm(ex)
+    R1 = np.column_stack([ex, np.cross(n, ex), n])
+    o1 = np.array([0., 0, 0]) + ((c - 0) @ n) * n  # origin moved onto the face plane
+    uv = ((q[sel] - o1) @ R1)[:, :2]
+    # occupancy -> boundary
+    lo = np.array([-0.085, -0.07])
+    shape = (int(0.17 / res), int(0.14 / res))
+    ij = np.floor((uv - lo) / res).astype(int)
+    ok = (ij[:, 0] >= 0) & (ij[:, 0] < shape[0]) & (ij[:, 1] >= 0) & (ij[:, 1] < shape[1])
+    occ = np.zeros(shape, bool)
+    occ[ij[ok, 0], ij[ok, 1]] = True
+    occ = ndimage.binary_fill_holes(ndimage.binary_closing(occ, np.ones((3, 3)), iterations=2))
+    occ = ndimage.binary_opening(occ, np.ones((3, 3)))
+    lab, nl = ndimage.label(occ)
+    if nl == 0:
+        return None, 'no face blob'
+    occ = lab == (1 + int(np.argmax(ndimage.sum(occ, lab, range(1, nl + 1)))))
+    edge = occ & ~ndimage.binary_erosion(occ)
+    if s:  # the boundary where the fingers cut the face is not the plate's edge
+        ii = np.argwhere(edge)
+        xs = lo[0] + (ii[:, 0] + .5) * res
+        edge[ii[s * (xs - tip) > -cut - 0.004, 0], ii[s * (xs - tip) > -cut - 0.004, 1]] = False
+    B = lo + (np.argwhere(edge) + .5) * res
+    M = outline[(s * (outline[:, 0] - tip) < -cut - 0.004)] if s else outline
+    if len(B) < 40:
+        return None, 'face outline too short'
+    tree = cKDTree(B)
+    R2, t2 = np.eye(2), np.zeros(2)
+    for k in range(30):
+        d = 0.012 + (0.003 - 0.012) * min(1.0, k / 15)
+        Mp = M @ R2.T + t2
+        dist, idx = tree.query(Mp, distance_upper_bound=d)
+        m = np.isfinite(dist)
+        if m.sum() < 30:
+            return None, 'outline does not match'
+        dR, dt = kabsch2(Mp[m], B[idx[m]])
+        R2, t2 = dR @ R2, dR @ t2 + dt
+    Mp = M @ R2.T + t2
+    dist, _ = tree.query(Mp, distance_upper_bound=0.003)
+    fit = float(np.isfinite(dist).mean())
+    T2 = np.eye(4)
+    T2[:2, :2], T2[:2, 3] = R2, t2
+    T = T_pred @ make_T(R1, o1) @ T2
+    T, shift = free_tip_correction(scene, T, side, poly)
+    rmse = float(np.sqrt(np.mean(dist[np.isfinite(dist)] ** 2))) if np.isfinite(dist).any() else np.inf
+    return T, {'fit': fit, 'rmse_mm': rmse * 1000, 'tip_shift_mm': shift * 1000, 'face_points': int(sel.sum()),
+               'outline_points': int(len(B))}
+
+
+def hand_side(scene, T, poly, margin=0.006, reach=0.06, min_points=25):
+    """Where the person holds the plate: '+x' / '-x' (an end), 'side', 'under' or '?'.
+    Counts scene points just outside the plate outline (within `reach`) near the plate plane, plus points
+    on top of the face near an end (fingers). Returns (side, counts)."""
+    q = (scene - T[:3, 3]) @ T[:3, :3]
+    xmin, xmax = poly[:, 0].min(), poly[:, 0].max()
+    ymax = np.abs(poly[:, 1]).max()
+    on = inside(poly, q[:, :2])
+    near = np.abs(q[:, 2]) < 0.05
+    counts = {'+x': 0, '-x': 0, 'side': 0, 'under': 0}
+    out = ~on & near
+    ex = (q[:, 0] > xmax + margin) & (q[:, 0] < xmax + reach) & (np.abs(q[:, 1]) < ymax + 0.02)
+    counts['+x'] += int(np.count_nonzero(out & ex))
+    ex = (q[:, 0] < xmin - margin) & (q[:, 0] > xmin - reach) & (np.abs(q[:, 1]) < ymax + 0.02)
+    counts['-x'] += int(np.count_nonzero(out & ex))
+    sd = (np.abs(q[:, 1]) > ymax + margin) & (np.abs(q[:, 1]) < ymax + reach) & \
+         (q[:, 0] > xmin + 0.02) & (q[:, 0] < xmax - 0.02)
+    counts['side'] = int(np.count_nonzero(out & sd))
+    top = on & (q[:, 2] > 0.008) & (q[:, 2] < 0.05)  # fingers on the face
+    counts['+x'] += int(np.count_nonzero(top & (q[:, 0] > xmax / 3)))
+    counts['-x'] += int(np.count_nonzero(top & (q[:, 0] < xmin / 3)))
+    counts['under'] = int(np.count_nonzero(on & (q[:, 2] < -0.02) & (q[:, 2] > -0.06)))
+    best = max(counts, key=counts.get)
+    ranked = sorted(counts.values(), reverse=True)
+    if ranked[0] < min_points or ranked[0] < 2 * ranked[1]:
+        return '?', counts
+    return best, counts
+
+
+def pose_delta(Ta, Tb):
+    """(distance m, angle rad) between two plate poses; the angle ignores a 180 deg turn about z
+    (a flipped D still lies in the same place)."""
+    d = float(np.linalg.norm(Ta[:3, 3] - Tb[:3, 3]))
+    R = Ta[:3, :3].T @ Tb[:3, :3]
+    a = rot_angle(R)
+    return d, min(a, rot_angle(np.diag([-1., -1., 1.]) @ R))
+
+
+def still_seconds(history, pos_tol=0.008, ang_tol=np.radians(5), max_gap=0.5):
+    """history: list of (t, T) oldest first. Seconds the plate has stayed within tol of the newest pose."""
+    if not history:
+        return 0.0
+    t_new, T_new = history[-1]
+    t_ok, t_prev = t_new, t_new
+    for t, T in reversed(history[:-1]):
+        d, a = pose_delta(T, T_new)
+        if d > pos_tol or a > ang_tol or t_prev - t > max_gap:
+            break
+        t_ok, t_prev = t, t
+    return float(t_new - t_ok)
+
+
+def grasp_pose(T_plate, side, R_tcp_ref, poly, offset=0.015, insertion=0.007):
+    """TCP pose (world) that grabs the plate across its width, `offset` from the centroid towards the free end,
+    fingertips `insertion` below the face. TCP z = approach (into the face), TCP x = jaw axis (across the width),
+    x sign chosen closest to R_tcp_ref (the current TCP) so the wrist turns least.
+    Returns (T_world_tcp, opening_needed_m) or (None, reason)."""
+    if side not in ('+x', '-x'):
+        return None, f'hand position "{side}": hold the plate by one END'
+    gx = -offset if side == '+x' else offset
+    n, ex, ey = T_plate[:3, 2], T_plate[:3, 0], T_plate[:3, 1]
+    p = T_plate[:3, 3] + ex * gx - n * insertion
+    z = -n
+    x = ey if ey @ R_tcp_ref[:, 0] >= 0 else -ey
+    R = np.column_stack([x, np.cross(z, x), z])
+    return make_T(R, p), width_at(poly, gx)
+
+
+def in_hand(views, T_tool0_tcp, thickness=0.0132, insertion=0.007):
+    """Cover pose in the gripper from SAM3 views taken after the jaw closed (camera fixed on the tool).
+    views: list of (N,3) cover points in the tool0 frame.
+    Returns dict(a_tool, c_tool_m, dz_m, tilt_deg, jaw_offset_mm, contrast_mm, n) or raises ValueError.
+      a_tool  cover +x (round end) in tool0, in the tool xy plane (as AutoFlip)
+      c_tool  cover centre in tool0 (x, y; z = 0 like AutoFlip)
+      dz      face depth in the hand minus a normal table grasp (insertion mm): + = sits further out"""
+    x_jaw = T_tool0_tcp[:3, 0] / np.linalg.norm(T_tool0_tcp[:3, 0])
+    z_tool = T_tool0_tcp[:3, 2] / np.linalg.norm(T_tool0_tcp[:3, 2])
+    face_nominal = T_tool0_tcp[:3, 3] @ z_tool - insertion
+    res = []
+    for P in views:
+        P = np.asarray(P, float)
+        P = P[np.all(np.isfinite(P), axis=1)]
+        if len(P) < 120:
+            continue
+        c = np.median(P, axis=0)
+        P = P[np.linalg.norm(P - c, axis=1) < 0.09]
+        n = np.linalg.eigh(np.cov((P - P.mean(0)).T))[1][:, 0]
+        tilt = np.degrees(np.arccos(min(1.0, abs(n @ z_tool))))
+        face = float(np.percentile(P @ z_tool, 25))  # the face nearest the camera (points behind it are the rim)
+        try:
+            h = heading_xy(P[:, :2])
+        except ValueError:
+            continue
+        if not (75 <= h['length_mm'] <= 130 and 45 <= h['width_mm'] <= 100):
+            continue
+        c_xy = h['center_mm'] / 1000
+        res.append((h['axis'], h['contrast_mm'], c_xy, face, tilt))
+    if len(res) < 2:
+        raise ValueError(f'only {len(res)} usable views of the cover in the gripper')
+    s = sum(c * np.array([a[0], a[1]]) for a, c, *_ in res)
+    if np.linalg.norm(s) < 1e-9:
+        raise ValueError('round end direction unclear')
+    a = s / np.linalg.norm(s)
+    c = np.median(np.array([r[2] for r in res]), axis=0)
+    face = float(np.median([r[3] for r in res]))
+    tilt = float(np.median([r[4] for r in res]))
+    c_tool = np.array([c[0], c[1], 0.0])
+    jaw = float((c_tool - T_tool0_tcp[:3, 3]) @ np.array([x_jaw[0], x_jaw[1], 0.0]))
+    agree = float(np.linalg.norm(s) / sum(r[1] for r in res))
+    return {'a_tool': np.array([a[0], a[1], 0.0]), 'c_tool_m': c_tool, 'dz_m': face - face_nominal,
+            'tilt_deg': tilt, 'jaw_offset_mm': jaw * 1000, 'contrast_mm': float(np.median([r[1] for r in res])),
+            'agree': agree, 'n': len(res)}

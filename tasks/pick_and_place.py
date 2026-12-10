@@ -219,6 +219,12 @@ def main():
                 raise SystemExit(f'arm_b jaw is at {jaw[JAW_B]:.3f}, not open. Run with --execute to open it.')
             open_jaw_now(check, cfg, jaw, ask=not a.yes)
         check.destroy_node()
+        try:  # a handover that died leaves this for up to 10 min; place_planner then ignores the table views
+            if time.time() < float((yaml.safe_load(open('calibration/handover_active.yaml')) or {}).get('until', 0)):
+                raise SystemExit('A handover (tasks.handover) is marked as running. If none is: '
+                                 'rm calibration/handover_active.yaml, then run this again.')
+        except (OSError, ValueError, TypeError):
+            pass
         print('Cameras, SAM3, grasp transformer, place planner running; jaw open.', flush=True)
 
         # 0a. the last overview scan must have worked: an older saved scene points at where the cover used to be

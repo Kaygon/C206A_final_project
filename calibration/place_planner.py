@@ -45,7 +45,18 @@ IN_HAND_PATH = os.path.join(cc.FOLDER, "last_cover_in_hand.yaml")
 CENTER_PATH = os.path.join(cc.FOLDER, "grasp_center.yaml")     # learned grasp centring, read by grasp_pose_transformer
 ERRORS_PATH = os.path.join(cc.FOLDER, "place_errors.yaml")         # written by tasks.check_place
 APPLIED_PATH = os.path.join(cc.FOLDER, "grasp_shift_applied.yaml")  # written by grasp_pose_transformer
+HANDOVER_PATH = os.path.join(cc.FOLDER, "handover_active.yaml")     # written by tasks.handover while it runs
 LEARN_RUNS = 5
+
+
+def handover_active():
+    """tasks.handover is running: the cover comes from a person's hand, not from the table. Then the in-hand pose
+    comes only from tasks.handover (last_cover_in_hand.yaml, source handover), table views are ignored and
+    nothing is learned (slide, hand offset)."""
+    try:
+        return time.time() < float((yaml.safe_load(open(HANDOVER_PATH)) or {}).get("until", 0))
+    except (OSError, ValueError, TypeError):
+        return False
 
 
 USE_CAMERA_BIAS = False  # off: the in-hand offset from check_place (TCP frame, consistent) is used instead
@@ -141,6 +152,9 @@ class AutoFlip:
     def on_cloud(self, msg):
         if self.jaw is None or msg.width < 80:
             return
+        if handover_active():  # cover in a person's hand: no table votes, no slide learning
+            self.votes, self.before, self.after = [], [], []
+            return
         closed = self.jaw <= JAW_OPEN
         if closed and (self.closed_at is None or time.time() - self.closed_at > 8):
             return  # in the hand / carried: only the few seconds at the grasp pose right after closing are used
@@ -201,6 +215,16 @@ class AutoFlip:
                          (f"cover seen {h[3]} times ({h[2]:.0%} agree)" if h else f"{len(self.votes)} views so far"))
             return
         if self.hand is not None:
+            return
+        if handover_active():
+            saved = yaml.safe_load(open(IN_HAND_PATH)) if os.path.exists(IN_HAND_PATH) else None
+            if saved and saved.get("source") == "handover" and time.time() - saved["time"] < 600:
+                self.hand = {"a": np.array(saved["a_tool"]), "c": np.array(saved["c_tool_m"]),
+                             "dz": float(saved.get("dz_m", 0.0)), "source": "handover",
+                             "info": "handover: " + saved["info"]}
+                self.slide_done = True
+                return
+            self.info = "UNDECIDED: handover: cover held, waiting for tasks.handover to measure it in the gripper"
             return
         h = self.measured()
         if h is not None and h[2] >= MIN_AGREE:
@@ -314,7 +338,9 @@ class AutoFlip:
         c, s = np.cos(-yaw), np.sin(-yaw)
         R = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1.0]]) @ Tf[:3, :3]
         off = R @ self.hand["c"]
-        Tn = cc.make_T(R, np.array([-off[0], -off[1], Tf[2, 3]]))  # cover centre over the seat centre
+        # cover centre over the seat centre; handover: the cover sits dz further out of the hand than in a
+        # table grasp (dz < 0: deeper in the hand), so the tool goes dz higher to put the cover at the taught height
+        Tn = cc.make_T(R, np.array([-off[0], -off[1], Tf[2, 3] + self.hand.get("dz", 0.0)]))
         shift = np.linalg.norm(Tn[:2, 3] - Tf[:2, 3]) * 1000
         text = (f"measured grasp: turned {np.degrees(-yaw):+.0f} deg vs teach"
                 f"{' (FLIP)' if abs(yaw) > np.pi / 2 else ''}, shifted {shift:.0f} mm ({self.hand['info']})")
@@ -502,7 +528,8 @@ def run(node, args, world, tool0):
                 if ho != args.hand_offset_mm:
                     print(f"  hand offset updated: {ho[0]:+.1f} / {ho[1]:+.1f} mm (TCP x / y)", flush=True)
                     args.hand_offset_mm = ho
-            if args.hand_offset_mm != [0.0, 0.0]:  # cover sits this far (TCP x, y) from where the camera saw it
+            from_handover = bool(auto and auto.hand and auto.hand.get("source") == "handover")
+            if args.hand_offset_mm != [0.0, 0.0] and not from_handover:  # cover sits this far (TCP x, y) from where the camera saw it
                 shift = np.eye(4)
                 shift[:2, 3] = -np.array(args.hand_offset_mm) / 1000
                 tool0_poses = [T @ shift for T in tool0_poses]
@@ -516,7 +543,8 @@ def run(node, args, world, tool0):
             if auto and "measured grasp" in flip_text:  # for tasks.check_place: the place TCP and corrections used
                 rec = {"tcp_world": np.round(tcp_world[1], 6).tolist(), "flip": bool(flip),
                        "offset_mm": [float(v) for v in args.offset_mm],
-                       "hand_offset_mm": [float(v) for v in args.hand_offset_mm], "yaw_offset_deg": float(args.yaw_offset_deg),
+                       "hand_offset_mm": [0.0, 0.0] if from_handover else [float(v) for v in args.hand_offset_mm],
+                       "yaw_offset_deg": float(args.yaw_offset_deg), "handover": from_handover,
                        "seat_mm": np.round(T_world_fixture[:3, 3] * 1000, 1).tolist(), "text": flip_text}
                 if rec != checked.get("last_place"):
                     checked["last_place"] = rec
