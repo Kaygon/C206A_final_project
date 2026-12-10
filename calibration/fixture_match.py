@@ -218,10 +218,17 @@ def match(meta, depth, bgr, tpl, args):
     for k in range(1, count):
         dist_c = np.linalg.norm((cents[k] - [w_img / 2, h_img / 2]) / [w_img, h_img])
         s = stats[k, cv2.CC_STAT_AREA] * (1 - min(dist_c, 0.9))
+        if stats[k, cv2.CC_STAT_AREA] > 500:  # prefer a blob whose top is at seat height (rim ~100 mm)
+            top = float(np.percentile(height[labels == k], args.rim_percentile))
+            if not 80 <= top <= 130:
+                s *= 0.05
         if s > best_s:
             best_k, best_s = k, s
     blob = labels == best_k
     rim_h = float(np.percentile(height[blob], args.rim_percentile)) if args.rim_mm is None else args.rim_mm
+    if args.rim_mm is None and not 80 <= rim_h <= 125:  # every good match today: rim 99-107 mm above the table
+        print(f"  rim guess {rim_h:.0f} mm above the table is not the seat (wrong blob or table); using 103 mm")
+        rim_h = 103.0
     bp = P[blob]
     uv = np.column_stack([bp @ e1, bp @ e2]) * 1000
     box = (*(uv.min(axis=0) - 20), *(uv.max(axis=0) + 20))
@@ -275,6 +282,8 @@ def match(meta, depth, bgr, tpl, args):
         hs = height[py[inside], px[inside]]
         hs = hs[np.isfinite(hs)]
         new_h = float(np.median(hs)) if len(hs) else rim_h
+        if not 80 <= new_h <= 125:  # the outline sampled something else: keep the seat height
+            new_h = rim_h
         if args.rim_mm is not None or abs(new_h - rim_h) < 1.0:
             break
         rim_h = new_h
