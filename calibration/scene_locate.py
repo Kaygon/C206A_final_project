@@ -48,27 +48,32 @@ def table_xy(depth, K, T, table_z, height_mm):
     return o[:2] + t[..., None] * rays[..., :2], t > 0
 
 
-def table_plane(pts, T, table_z, band=0.04, max_tilt=5.0):
+def table_plane(pts, T, table_z, band=0.04, max_tilt=5.0, window=0.15):
     """Table plane in the camera frame (n.p + d = 0, n towards the camera = up) and its tilt (deg).
 
-    Fits only points within `band` of the known table height (world), so a big flat thing closer to the
-    camera (a person, a board, an arm, the frame) cannot win the fit. If too few points are left or the fit is
-    tilted more than max_tilt, the known plane z = table_z is used (printed)."""
+    This camera's depth reads the table several cm LOW (about 8 cm at its viewing angle), so the table is
+    looked for where the depth really puts it: the strongest horizontal layer within `window` of the calibrated
+    table height. Only points within `band` of that layer are fitted, so a big flat thing at another height
+    (a person, a board, an arm, the frame) cannot win the fit. Heights are then measured from that layer.
+    If too few points are left or the fit is tilted more than max_tilt, the horizontal plane at that layer
+    is used (printed)."""
     R, t = T[:3, :3], T[:3, 3]
     zw = pts @ R[2] + t[2]
-    # where does the depth put the table? (camera moved or calibration stale -> not at table_z)
-    near15 = zw[np.abs(zw - table_z) < 0.15]
-    if len(near15) > 3000:
-        hist, edges = np.histogram(near15, bins=60, range=(table_z - 0.15, table_z + 0.15))
-        peak = float(edges[np.argmax(hist)] + 0.0025)
-        print(f"  table seen by depth at z {peak * 1000:.0f} mm (expected {table_z * 1000:.0f} mm)")
-        if abs(peak - table_z) > 0.015:
-            print("  WARNING: the overview camera's pose does not match its depth: was it bumped? Check "
-                  "/calib_check/overview_camera and redo the overview calibration if the dots are off.")
-    near = pts[np.abs(zw - table_z) < band]
-    known = (R[2].copy(), float(t[2] - table_z))          # world z - table_z, in camera coordinates
+    ref = table_z
+    near_window = zw[np.abs(zw - table_z) < window]
+    if len(near_window) > 3000:
+        hist, edges = np.histogram(near_window, bins=60, range=(table_z - window, table_z + window))
+        ref = float(edges[np.argmax(hist)] + window / 60)
+        print(f"  table seen by depth at z {ref * 1000:.0f} mm (calibrated table z {table_z * 1000:.0f} mm; "
+              f"this camera's depth reads low, heights are measured from where depth puts the table)")
+        if abs(ref - table_z) > 0.12:
+            print("  WARNING: depth puts the table more than 12 cm from the calibrated height, more than this camera's "
+                  "usual depth error: was it bumped? Check /calib_check/overview_camera and redo the overview "
+                  "calibration if the dots are off.")
+    near = pts[np.abs(zw - ref) < band]
+    known = (R[2].copy(), float(t[2] - ref))              # world z - ref, in camera coordinates
     if len(near) < 3000:
-        print(f"  table fit: only {len(near)} depth points near the table height; using the known table z")
+        print(f"  table fit: only {len(near)} depth points near the table layer; using the horizontal plane there")
         return known[0], known[1], 0.0, True
     n, d = ransac_plane(near[np.random.default_rng(1).choice(len(near), min(len(near), 60000), replace=False)],
                         threshold=0.006, iterations=800)
@@ -76,7 +81,7 @@ def table_plane(pts, T, table_z, band=0.04, max_tilt=5.0):
         n, d = -n, -d
     tilt = float(np.degrees(np.arccos(min(1.0, (R @ n)[2]))))
     if tilt > max_tilt:
-        print(f"  table fit tilted {tilt:.1f} deg (something big in view?); using the known table z")
+        print(f"  table fit tilted {tilt:.1f} deg (something big in view?); using the horizontal plane at the table layer")
         return known[0], known[1], tilt, True
     return n, d, tilt, False
 
