@@ -1,0 +1,28 @@
+file planning_rrt/plans/plan_1210_031440.npz
+sha256 088f719b2a258527f94a2d57c34a359566c06e1af4a7b5f842b573d04714a59f
+age 130 s
+[PASS] file format: 964 samples, 2 waypoints, 19.2 s at planning caps
+[PASS] URDF unchanged since planning: cell_robotiq.urdf
+[PASS] speed settings within team caps: 0.15 rad/s, 0.3 rad/s^2, scale 0.5 (caps 0.15, 0.3, 0.5)
+[PASS] joint position limits: closest to a limit: 63.3 deg
+[PASS] samples equal the stated curve: largest difference 1.3e-15 rad
+[PASS] velocity limit: peak 0.143 rad/s (samples 0.143), cap 0.15; executed at 0.071 rad/s
+[PASS] acceleration limit: peak 0.030 rad/s^2 (samples 0.030), cap 0.3; executed at 0.007 rad/s^2
+[PASS] stored tool poses equal own kinematics: largest difference 4.4e-16
+[FAIL] start equals current joints: arm B 0.8847 rad, arm A 0.0000 rad (limit 0.003), jaws 0.000 (limit 0.01)
+[PASS] same obstacle names as the planner used: arm_a_camera_body, arm_a_camera_bracket, arm_b_camera_body, arm_b_camera_bracket, engine_fixture, overview_camera_body, overview_camera_mount, table_top
+building the mesh model (this takes a moment)
+  100 / 918 configurations
+  200 / 918 configurations
+  300 / 918 configurations
+  400 / 918 configurations
+  500 / 918 configurations
+  600 / 918 configurations
+  700 / 918 configurations
+  800 / 918 configurations
+  900 / 918 configurations
+[PASS] distance to obstacles and arm A >= 10 mm: smallest 21.8 mm: arm_b_upper_arm_link / arm_b_base_link, segment 0 at 33 %, jaw 1.00 (918 configurations, step 0.002 rad)
+[PASS] arm B to itself >= 0 mm: smallest 45.6 mm: arm_b_forearm_link / arm_b_wrist_2_link, segment 0 at 2 %, jaw 1.00
+SAFETY MARGIN: 21.8 mm to the surroundings, 45.6 mm arm B to itself (values above 50 mm are lower bounds; point spacing 6 mm)
+[SKIP] all obstacles measured: UNMEASURED placeholders: table_top, overview_camera_body, overview_camera_mount, arm_b_camera_body, arm_b_camera_bracket, arm_a_camera_body, arm_a_camera_bracket
+RESULT: FAIL
