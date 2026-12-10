@@ -1,0 +1,40 @@
+{
+  "source": "/home/foundry/robot_starter_bimanual/scouting/scan_04",
+  "views": [
+    "/home/foundry/robot_starter_bimanual/scouting/scan_04/view_00",
+    "/home/foundry/robot_starter_bimanual/scouting/scan_04/view_01",
+    "/home/foundry/robot_starter_bimanual/scouting/scan_04/view_02",
+    "/home/foundry/robot_starter_bimanual/scouting/scan_04/view_03"
+  ],
+  "urdf": "/home/foundry/robot_starter_bimanual/urdf/cell_robotiq.urdf",
+  "bounds_xy": [
+    0.5,
+    1.3,
+    0.2,
+    1.5
+  ],
+  "initial_z_bounds": [
+    0,
+    1.143
+  ],
+  "parameters": {
+    "robot_tolerance": 0.05,
+    "max_height": 0.4,
+    "min_height": 0.015,
+    "radius": 0.02,
+    "min_neighbors": 5,
+    "match_radius": 0.015,
+    "min_views": 2,
+    "min_area": 0.001,
+    "voxel": 0.005,
+    "resolution": 0.01,
+    "gap_cells": 1,
+    "method": "dbscan",
+    "eps": 0.02,
+    "min_samples": 5,
+    "min_points": 50,
+    "cluster_source": "consensus"
+  },
+  "status": "complete",
+  "object_count": 4
+}

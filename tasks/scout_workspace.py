@@ -1,6 +1,6 @@
-"""Four taught Arm B viewpoints; preview by default.
-Reuse repository trajectory/controller/sphere screening and existing capture/floor modules.
-Observed surfaces and approximate self-filtering do not certify free space.
+"""Supervised taught-pose replay and point-cloud reconstruction.
+No autonomous path search or collision checker in replay.
+Only use independently verified joint-space paths in an unchanged cell.
 """
 import argparse
 import hashlib
@@ -9,8 +9,7 @@ import time
 from pathlib import Path
 import subprocess
 import numpy as np
-from scipy.spatial.transform import Rotation
-from perception.scout_map import transform_points, voxelize
+from perception.scout_map import transform_points, voxelize, voxelize_rgb
 from perception.fit_floor import write_ply
 
 WRISTS = ('arm_a_wrist_camera', 'arm_b_wrist_camera')
@@ -22,7 +21,7 @@ SCOUT_CONFIGS = np.array([
     [-0.7409666776657104, -0.5100501179695129, -1.714918613433838, 0.5892344117164612, 1.221632957458496, -0.2491445541381836],
     [-0.7464344501495361, -0.5100770592689514, -1.7514375448226929, 0.3154008388519287, 1.5640912055969238, -1.2753791809082031],
     [-0.7134494185447693, -0.5872300267219543, -1.5510313510894775, -0.5051186084747314, 1.1940093040466309, -2.818535566329956],
-    [-0.698266863822937, -0.5916461944580078, -1.8127039670944214, 0.006335161160677671, 0.6277546882629395, 1.9999514818191528],
+    [-0.698266863822937, -0.5916461944580078, -1.8127039670944214, 0.006335161160677671, 0.6277546882629395, -4.283233825360433],
 ])
 TAUGHT_ARM_A = np.array([1.4932913780212402, 0.2753944993019104, 1.372941255569458, -0.2693139910697937, -2.250622510910034, 3.7957053184509277])
 TAUGHT_JAWS = {'arm_a': 1.0, 'arm_b': 0.997467643195209}
@@ -78,6 +77,43 @@ def robot_candidates(points,checker,state,tolerance):
     return mask
 
 
+def slice_floor_map(floor_path, out, max_height):
+    """Keep measured points at or below a vertical height above the fitted floor.
+
+    Full environment and floor maps remain untouched. Synthetic floor points
+    stay separate from measured points and are never used to infer free space.
+    """
+    if not np.isfinite(max_height) or max_height <= 0:
+        raise ValueError('Expected positive finite --max-height')
+    with np.load(floor_path, allow_pickle=False) as f:
+        data = {k: f[k] for k in f.files}
+    xyz = data['xyz']
+    plane = np.asarray(data['plane'], dtype=float)
+    if (plane.shape != (4,) or not np.isfinite(plane).all()
+            or not np.isclose(np.linalg.norm(plane[:3]), 1) or plane[2] <= 0):
+        raise ValueError('Expected normalized upward fitted floor plane')
+    if xyz.ndim != 2 or xyz.shape[1] != 3 or not np.isfinite(xyz).all():
+        raise ValueError('Invalid measured cloud')
+    h = (xyz @ plane[:3] + plane[3]) / plane[2]
+    keep = h <= max_height
+    if not keep.any():
+        raise ValueError('Height cutoff leaves no measured points')
+    sliced = dict(xyz=xyz[keep], height_above_floor=h[keep], plane=plane,
+                  map_frame=data['map_frame'], bounds_xy=data['bounds_xy'],
+                  max_height_m=max_height)
+    if 'rgb' in data:
+        if data['rgb'].shape != xyz.shape:
+            raise ValueError('RGB and XYZ shape mismatch')
+        sliced['rgb'] = data['rgb'][keep]
+    np.savez_compressed(out/'environment_sliced.npz', **sliced)
+    np.savez_compressed(out/'floor_sliced.npz', **sliced,
+                        synthetic_floor_xyz=data['synthetic_floor_xyz'],
+                        plane_threshold_m=data['plane_threshold_m'])
+    print(f'Floor-relative slice: {keep.sum():,}/{len(xyz):,} measured points retained '
+          f'(maximum height {max_height:.3f} m); {(~keep).sum():,} excluded above cutoff', flush=True)
+    return out/'floor_sliced.npz'
+
+
 def process(a):
     from motion_planning.collision_checker import CollisionChecker
     root=Path(a.session); out=root/'processed'
@@ -90,123 +126,178 @@ def process(a):
     low,high=np.asarray(a.bounds).reshape(3,2).T
     if not np.isfinite([low,high]).all() or np.any(low>=high) or not np.isfinite(a.robot_tolerance) or a.robot_tolerance<0: raise ValueError('Invalid bounds/tolerance')
     raw=[]; clean=[]; removed=[]; sources=[]
+    raw_rgb=[]; clean_rgb=[]; removed_rgb=[]
     for view in views:
         for camera in WRISTS:
             path=view/f'{camera}.npz'
             with np.load(path,allow_pickle=False) as f:
                 if str(f['map_frame'])!='world' or 'state_names' not in f: raise ValueError(f'{path}: recapture with --with-joint-state in world')
                 points=transform_points(f['xyz'],f['T_map_camera']); state=dict(zip(f['state_names'].tolist(),f['state_values'].tolist()))
-            points=points[np.all((points>=low)&(points<=high),axis=1)]
+                rgb=f['rgb'] if 'rgb' in f else None
+            keep=np.all((points>=low)&(points<=high),axis=1)
+            points=points[keep]
+            if rgb is not None: rgb=rgb[keep]
             mask=robot_candidates(points,checker,state,a.robot_tolerance)
             raw.append(points); clean.append(points[~mask]); removed.append(points[mask]); sources.append(str(path))
+            raw_rgb.append(rgb)
+            clean_rgb.append(None if rgb is None else rgb[~mask])
+            removed_rgb.append(None if rgb is None else rgb[mask])
             print(f'{path}: {len(points):,} cropped, {mask.sum():,} near robot (candidate only)')
-    out.mkdir();
-    for name,arrays in [('raw',raw),('environment',clean),('near_robot',removed)]:
-        points=np.concatenate(arrays); centers,counts=voxelize(points,a.voxel)
-        np.savez_compressed(out/f'{name}.npz',xyz=centers,counts=counts,map_frame='world',source_files=np.asarray(sources),voxel_size_m=a.voxel)
+    out.mkdir(parents=True)
+    for name,arrays,color_arrays in [('raw',raw,raw_rgb),('environment',clean,clean_rgb),('near_robot',removed,removed_rgb)]:
+        points=np.concatenate(arrays)
+        if any(c is not None for c in color_arrays) and not all(c is not None for c in color_arrays):
+            raise ValueError('Do not mix colored and XYZ-only snapshots')
+        colors=np.concatenate(color_arrays) if all(c is not None for c in color_arrays) else None
+        centers,counts,rgb=voxelize_rgb(points,colors,a.voxel)
+        np.savez_compressed(out/f'{name}.npz',xyz=centers,counts=counts,map_frame='world',source_files=np.asarray(sources),voxel_size_m=a.voxel,**({'rgb':rgb} if rgb is not None else {}))
     call('perception.fit_floor','--input',out/'environment.npz','--out',out/'floor','--bounds',*a.bounds[:4],'--z-range',*a.z_range,'--threshold',a.threshold,'--spacing',a.voxel,'--max-tilt',a.max_tilt,'--iterations',2000)
-    save_height(out/'floor.npz', out/'height.npz', a.resolution)
+    sliced_floor = slice_floor_map(out/'floor.npz', out, a.max_height)
+    save_height(sliced_floor, out/'height.npz', a.resolution)
     print('Review raw, near_robot, environment and floor maps. Near-robot removal can hide adjacent real obstacles; height map is NOT a collision certificate.')
+
+
+def taught_route(q):
+    """Choose the nearer endpoint; include the entire entry motion."""
+    q = np.asarray(q, float)
+    if q.shape != (6,) or not np.isfinite(q).all():
+        raise ValueError('Expected six finite joint angles')
+    distances = np.max(np.abs(SCOUT_CONFIGS[[0, -1]] - q), axis=1)
+    return [0, 1, 2, 3] if distances[0] <= distances[1] else [3, 2, 1, 0]
+
+
+def load_route(session, urdf):
+    """Read the same saved entry and three transitions for preview and replay."""
+    root = Path(session)
+    with np.load(root/'route.npz', allow_pickle=False) as f:
+        order = f['order'].tolist()
+        state = dict(zip(f['state_names'].tolist(), f['state_values'].tolist()))
+        names = f['joint_names'].tolist()
+        if str(f['urdf_sha256']) != hashlib.sha256(Path(urdf).read_bytes()).hexdigest():
+            raise ValueError('URDF changed; generate a new preview')
+        if not np.array_equal(f['goals'], SCOUT_CONFIGS):
+            raise ValueError('Taught poses changed; generate a new preview')
+    expected = [PREFIX+'arm_b_joint'+str(i) for i in range(6)]
+    if names != expected or not all(np.isfinite(list(state.values()))):
+        raise ValueError('Invalid saved state or joint names')
+    q0 = np.array([state[n] for n in names])
+    if order != taught_route(q0):
+        raise ValueError('Invalid route order')
+    segments = []
+    for i in order:
+        with np.load(root/f'segment_to_pose_{i+1:02d}.npz', allow_pickle=False) as f:
+            t,q,tcp = f['time'],f['q'],f['tcp']
+        if (t.ndim != 1 or len(t)<2 or q.shape != (len(t),6)
+                or tcp.shape != (len(t),4,4) or not all(np.isfinite(x).all() for x in (t,q,tcp))
+                or t[0]!=0 or np.any(np.diff(t)<=0)
+                or not np.allclose(q[0],q0,atol=1e-8,rtol=0)
+                or not np.allclose(q[-1],SCOUT_CONFIGS[i],atol=1e-8,rtol=0)):
+            raise ValueError(f'Invalid segment to pose {i+1}')
+        u=t/t[-1]
+        expected=q[0]+(3*u*u-2*u*u*u)[:,None]*(q[-1]-q[0])
+        if not np.allclose(q,expected,atol=1e-8,rtol=0):
+            raise ValueError('Saved segment differs from replay curve')
+        segments.append((i,t,q,tcp)); q0=q[-1]
+    return state,names,segments
 
 
 def scan(a):
     from motion_planning.robot_kinematics import RobotKinematics
     from motion_planning.trajectory_planner import TrajectoryPlanner
     from motion_planning.motion_limits import MotionLimits
-    from motion_planning.sphere_collision_checker import SphereCollisionChecker
-    root = Path(a.session)
-    if root.exists(): raise FileExistsError('Choose a new session directory')
-    initial = Path(a.initial_view)/'arm_b_wrist_camera.npz'
-    with np.load(initial, allow_pickle=False) as f:
-        if str(f['map_frame'])!='world': raise ValueError('Expected world frame')
-        state = dict(zip(f['state_names'].tolist(), f['state_values'].tolist()))
-        T = f['T_map_camera']; source = str(f['source_frame'])
-    if not all(np.isfinite(list(state.values()))): raise ValueError('Invalid start state')
-    arm_a = np.array([state[PREFIX+'arm_a_joint'+str(i)] for i in range(6)])
-    if np.max(np.abs(arm_a-TAUGHT_ARM_A)) > .003:
-        raise ValueError('Arm A differs from taught stationary configuration; restore and recapture')
-    for arm, jaw in TAUGHT_JAWS.items():
-        if abs(state[PREFIX+arm+'_gripper_width_joint']-jaw) > .01:
-            raise ValueError('Gripper differs from taught configuration: '+arm)
-    model = RobotKinematics(a.urdf,'arm_b_base','arm_b_tcp')
-    cam = RobotKinematics(a.urdf,'arm_b_base','arm_b_wrist_camera_left_camera_frame_optical')
-    if cam.names!=model.names: raise ValueError('Camera/TCP joint names differ')
-    limits = MotionLimits(); limits.check_urdf(a.urdf,model.names)
-    planner = TrajectoryPlanner(model,limits.velocity,limits.acceleration)
-    checker = SphereCollisionChecker(a.urdf,model.names,margin=.01)
-    if checker.world!='world': raise ValueError('Unexpected URDF root')
-    W = checker.transforms(state)['arm_b_base']; B = np.linalg.inv(W)
-    q = np.asarray([state[n] for n in model.names]); planner.check_q(q)
-    regular = 'arm_b_wrist_camera_left_camera_frame'
-    if source==regular:
-        C=np.eye(4); C[:3,:3]=[[0,0,1],[-1,0,0],[0,-1,0]]; T=T@C
-    elif source!=regular+'_optical': raise ValueError('Unexpected cloud frame '+source)
-    predicted=W@cam.fk(q)
-    if np.linalg.norm(T[:3,3]-predicted[:3,3])>.005 or Rotation.from_matrix(T[:3,:3]@predicted[:3,:3].T).magnitude()>np.deg2rad(1):
-        raise ValueError('Saved TF and URDF camera FK disagree')
-    with np.load(a.obstacles,allow_pickle=False) as f:
-        if str(f['map_frame'])!='world': raise ValueError('Obstacle map must use world')
-        pts=np.asarray(f['xyz'],float)
-        expected={str((Path(a.initial_view)/f'{camera}.npz').resolve()) for camera in WRISTS}
-        recorded={str(Path(x).resolve()) for x in f['source_files'].tolist()} if 'source_files' in f else set()
-        if not expected.issubset(recorded): raise ValueError('Obstacle map must include the initial view; process that view first')
-    if pts.ndim!=2 or pts.shape[1]!=3 or not len(pts) or not np.isfinite(pts).all(): raise ValueError('Invalid obstacle points')
-    obj=pts@B[:3,:3].T+B[:3,3]; table=np.eye(4); table[2,3]=.0508; table=B@table
-    plans=[]; digest=hashlib.sha256()
-    for path in (Path(a.urdf), Path(a.obstacles), initial): digest.update(hashlib.sha256(path.read_bytes()).digest())
-    digest.update(hashlib.sha256(Path(__file__).read_bytes()).digest())
-    digest.update(np.asarray(limits.values,dtype='<f8').tobytes())
-    digest.update(repr(sorted(state.items())).encode())
-    for i,goal in enumerate(SCOUT_CONFIGS,1):
+
+    root=Path(a.session)
+    if root.exists():
+        raise FileExistsError('Choose a new session directory')
+    model=RobotKinematics(a.urdf,'arm_b_base','arm_b_tcp')
+    limits=MotionLimits(speed_scale=1.0)
+    limits.check_urdf(a.urdf,model.names)
+    planner=TrajectoryPlanner(model,limits.velocity,limits.acceleration)
+    for goal in SCOUT_CONFIGS:
         planner.check_q(goal)
-        T_goal=W@cam.fk(goal)
-        x,y,z=T_goal[:3,3]
-        delta=np.degrees(goal-q)
-        print(f'View {i}: joint displacement (deg) {np.round(delta,1)}',flush=True)
-        if np.max(np.abs(delta))>180:
-            print('WARNING: >180 degree joint travel; review cable clearance and full motion. No angle wrapping.',flush=True)
-        tr=planner.plan_joint_trajectory(q,goal)
-        heights,pairs,objects=checker.screen(tr,state,'arm_b_base',table,obj)
-        below={k:v for k,v in heights.items() if v[0]<checker.margin}
-        if pairs or objects or below: raise RuntimeError(f'View {i}: sampled collision screen rejected: pairs={pairs}, cloud={objects}, plane={below}')
-        digest.update(np.asarray(tr.q,dtype='<f8').tobytes()); digest.update(np.asarray(tr.time,dtype='<f8').tobytes())
-        print(f'View {i}: ({x:.3f}, {y:.3f}, {z:.3f}), optical axis {np.round(T_goal[:3,2],3)}, {tr.time[-1]/limits.speed_scale:.1f} s; sampled screen passed',flush=True)
-        plans.append(tr); q=goal
-    token=digest.hexdigest(); print('Review digest:',token,flush=True)
     if not a.execute:
-        root.mkdir(parents=True)
-        for i,tr in enumerate(plans,1):
-            np.savez_compressed(root/f'segment_{i:02d}.npz',q=tr.q,tcp=tr.tcp,time=tr.time,stage=tr.stage,map_frame='arm_b_base')
-        print('Preview only; review full swept robot and physical clearance. No motion.'); return
-    if a.reviewed_sha256!=token: raise ValueError('Reviewed digest missing or changed')
-    if not sys.stdin.isatty(): raise RuntimeError('Interactive terminal required')
-    import rclpy, yaml
+        if a.reviewed_session:
+            raise ValueError('--reviewed-session is for execution only')
+        call('perception.scout_map','capture','--with-joint-state',
+             '--cameras',*WRISTS,'--out',root/'view_00')
+        with np.load(root/'view_00'/'arm_b_wrist_camera.npz',allow_pickle=False) as f:
+            state=dict(zip(f['state_names'].tolist(),f['state_values'].tolist()))
+        if not all(np.isfinite(list(state.values()))):
+            raise ValueError('Invalid start state')
+        arm_a=np.array([state[PREFIX+'arm_a_joint'+str(i)] for i in range(6)])
+        if np.max(np.abs(arm_a-TAUGHT_ARM_A))>.003:
+            raise ValueError('Arm A differs from taught stationary configuration')
+        for arm,jaw in TAUGHT_JAWS.items():
+            if abs(state[PREFIX+arm+'_gripper_width_joint']-jaw)>.01:
+                raise ValueError('Gripper differs from taught configuration: '+arm)
+        q=np.array([state[n] for n in model.names]); planner.check_q(q)
+        order=taught_route(q)
+        print('Taught pose order:',[i+1 for i in order],flush=True)
+        for i in order:
+            goal=SCOUT_CONFIGS[i]
+            tr=planner.plan_joint_trajectory(q,goal)
+            duration=float(tr.time[-1]/limits.speed_scale)
+            print(f'Pose {i+1}: delta (deg) {np.round(np.degrees(goal-q),1)}, {duration:.1f} s',flush=True)
+            if np.max(np.abs(goal-q))>np.pi:
+                print('Large joint travel; verify full path and cable clearance.',flush=True)
+            np.savez_compressed(root/f'segment_to_pose_{i+1:02d}.npz',q=tr.q,tcp=tr.tcp,time=tr.time/limits.speed_scale,stage=tr.stage,map_frame='arm_b_base')
+            q=goal
+        np.savez_compressed(root/'route.npz',order=order,state_names=list(state),state_values=list(state.values()),joint_names=model.names,goals=SCOUT_CONFIGS,urdf_sha256=hashlib.sha256(Path(a.urdf).read_bytes()).hexdigest())
+        print('Preview only; no motion. Review all four segments including entry. No collision certification.',flush=True)
+        return
+
+    if not a.reviewed_session:
+        raise ValueError('Provide --reviewed-session with the RViz-reviewed preview directory')
+    state,names,segments=load_route(a.reviewed_session,a.urdf)
+    if list(model.names)!=names:
+        raise ValueError('Joint names differ from saved route')
+    for i,t,q,tcp in segments:
+        planner.check_q(q)
+        # Exact extrema of the clamped two-endpoint cubic.
+        delta=np.max(np.abs(q[-1]-q[0])); duration=float(t[-1])
+        if (1.5*delta/duration>limits.execution_velocity+1e-9 or
+                6*delta/duration**2>limits.execution_acceleration+1e-9):
+            raise ValueError('Saved segment exceeds execution motion limits')
+    if not sys.stdin.isatty():
+        raise RuntimeError('Interactive terminal required')
+    import rclpy,yaml
     from rclpy.node import Node
     from rclpy.signals import SignalHandlerOptions
     from control.remaining_controller import RemainingController
-    with open(a.config) as f: cfg=yaml.safe_load(f)['arms']
-    root.mkdir(parents=True,exist_ok=False)
-    rclpy.init(signal_handler_options=SignalHandlerOptions.NO); node=Node('scout_workspace')
+    with open(a.config) as f:
+        cfg=yaml.safe_load(f)['arms']
+    rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
+    node=Node('scout_workspace')
     try:
-        c=RemainingController(node,cfg,state); c.acquire()
-        if input('Confirm exclusive control, reviewed swept paths, empty grippers, unchanged scene and E-stop. Type CAPTURE: ').strip()!='CAPTURE': return
+        c=RemainingController(node,cfg,state)
+        # Existing feedback check compares both arms and jaws to the preview state.
         c.acquire()
-        call('perception.scout_map','capture','--with-joint-state','--cameras',*WRISTS,'--out',root/'view_00')
-        c.acquire(); jaw=state[PREFIX+'arm_b_gripper_width_joint']
-        for i,tr in enumerate(plans,1):
-            q0,q1=tr.q[0],tr.q[-1]; duration=float(tr.time[-1]/limits.speed_scale)
+        if input('Confirm all four swept paths including entry have been verified, cell unchanged, exclusive control and E-stop ready. Type SCAN: ').strip()!='SCAN':
+            print('Cancelled; no robot motion.')
+            return
+        c.acquire()
+        jaw=state[PREFIX+'arm_b_gripper_width_joint']
+        for capture_index,(i,t,q,tcp) in enumerate(segments):
+            q0,q1=q[0],q[-1]; duration=float(t[-1])
             def curve(t):
-                u=float(np.clip(t/duration,0,1)); return q0+(3*u*u-2*u*u*u)*(q1-q0)
+                u=float(np.clip(t/duration,0,1))
+                return q0+(3*u*u-2*u*u*u)*(q1-q0)
             c.set_start(q0,jaw); c.acquire()
-            if input(f'Confirm no new obstacle in reviewed path. Type MOVE {i:02d}: ').strip()!=f'MOVE {i:02d}': return
-            c.acquire(); c.move(curve,duration); c.set_start(q1,jaw); c.acquire()
+            print(f'Moving to taught pose {i+1}',flush=True)
+            c.move(curve,duration)
+            c.set_start(q1,jaw); c.acquire()
             time.sleep(.5)
-            call('perception.scout_map','capture','--with-joint-state','--cameras',*WRISTS,'--out',root/f'view_{i:02d}')
+            call('perception.scout_map','capture','--with-joint-state',
+                 '--cameras',*WRISTS,'--out',root/f'view_{capture_index:02d}')
             c.acquire()
     finally:
         node.destroy_node()
-        if rclpy.ok(): rclpy.shutdown()
-    print('Four-view scan complete; no automatic return.')
+        if rclpy.ok():
+            rclpy.shutdown()
+    if a.capture_only:
+        print('Four observations saved. Capture only; no processing or automatic return.', flush=True)
+        return
+    print('Four observations captured; processing. No automatic return.',flush=True)
     process(a)
 
 
@@ -216,12 +307,14 @@ def main():
         s=sub.add_parser(cmd); s.add_argument('--session',required=True); s.add_argument('--urdf',default='urdf/cell_robotiq.urdf')
         s.add_argument('--bounds',nargs=6,type=float,default=BOUNDS); s.add_argument('--z-range',nargs=2,type=float,default=(.025,.08))
         s.add_argument('--voxel',type=float,default=.005); s.add_argument('--robot-tolerance',type=float,default=.003)
+        s.add_argument('--max-height', type=float, default=.40, help='Maximum vertical height (m) above fitted floor for object search and height map')
         s.add_argument('--threshold',type=float,default=.008); s.add_argument('--max-tilt',type=float,default=12.); s.add_argument('--resolution',type=float,default=.01)
         if cmd=='process': s.add_argument('--views',nargs='+'); s.set_defaults(func=process)
         else:
-            s.add_argument('--initial-view',required=True); s.add_argument('--obstacles',required=True)
             s.add_argument('--config',default='config.yaml')
-            s.add_argument('--execute',action='store_true'); s.add_argument('--reviewed-sha256'); s.set_defaults(func=scan,views=None)
+            s.add_argument('--reviewed-session',help='Directory of the reviewed RViz preview')
+            s.add_argument('--capture-only', action='store_true', help='Save captures without offline processing')
+            s.add_argument('--execute',action='store_true'); s.set_defaults(func=scan,views=None)
     a=p.parse_args(); a.func(a)
 
 if __name__=='__main__': main()

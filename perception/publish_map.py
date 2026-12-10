@@ -13,10 +13,11 @@ def load_map(path, frame=None):
             if frame is not None and frame != saved_frame:
                 raise ValueError('Requested frame differs from saved map frame; no TF applied')
             frame = saved_frame
-            colors = np.tile([210, 210, 210], (len(xyz), 1))
+            colors = np.asarray(data['rgb']).copy() if 'rgb' in data else np.tile([210, 210, 210], (len(xyz), 1))
             if 'synthetic_floor_xyz' in data:
                 plane = data['plane']
-                colors[np.abs(xyz @ plane[:3] + plane[3]) <= float(data['plane_threshold_m'])] = [40, 140, 240]
+                if 'rgb' not in data:
+                    colors[np.abs(xyz @ plane[:3] + plane[3]) <= float(data['plane_threshold_m'])] = [40, 140, 240]
                 grid = data['synthetic_floor_xyz']
                 xyz = np.vstack((xyz, grid))
                 colors = np.vstack((colors, np.tile([45, 185, 85], (len(grid), 1))))

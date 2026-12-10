@@ -27,6 +27,47 @@ def voxelize(points, size):
     return (ids + .5) * size, counts
 
 
+def decode_cloud_xyzrgb(msg):
+    """Read aligned XYZ and packed RGB, retaining float RGB bit patterns."""
+    fields = {f.name: f for f in msg.fields}
+    endian = '>' if msg.is_bigendian else '<'
+    def read(name, dtype, allowed):
+        f = fields[name]
+        if f.datatype not in allowed or f.count != 1 or f.offset + 4 > msg.point_step:
+            raise ValueError(f'Unsupported PointCloud2 field: {name}')
+        return np.ndarray((msg.height, msg.width), dtype=endian+dtype,
+                          buffer=msg.data, offset=f.offset,
+                          strides=(msg.row_step, msg.point_step)).reshape(-1)
+    xyz = np.column_stack([read(k, 'f4', (7,)) for k in ('x','y','z')])
+    color_field = next((k for k in ('rgb','rgba') if k in fields), None)
+    rgb = None
+    if color_field is not None:
+        packed = read(color_field, 'u4', (6,7))
+        rgb = np.column_stack(((packed >> 16) & 255,
+                               (packed >> 8) & 255, packed & 255)).astype(np.uint8)
+    keep = np.isfinite(xyz).all(axis=1) & (np.linalg.norm(xyz, axis=1) > 1e-6)
+    return xyz[keep], None if rgb is None else rgb[keep]
+
+
+def voxelize_rgb(points, colors, size):
+    """Same occupied voxel centers as voxelize(), with average RGB per voxel."""
+    if colors is None:
+        centers, counts = voxelize(points, size)
+        return centers, counts, None
+    points, colors = np.asarray(points), np.asarray(colors)
+    if (points.ndim != 2 or points.shape[1] != 3 or colors.shape != points.shape
+            or not np.isfinite(points).all() or not np.isfinite(colors).all()
+            or not np.isfinite(size) or size <= 0):
+        raise ValueError('Invalid XYZ/RGB or voxel size')
+    ids, inverse, counts = np.unique(np.floor(points / size).astype(np.int64),
+                                     axis=0, return_inverse=True, return_counts=True)
+    inverse = inverse.reshape(-1)
+    sums = np.column_stack([np.bincount(inverse, weights=colors[:, k], minlength=len(ids))
+                           for k in range(3)])
+    rgb = np.clip(np.rint(sums / counts[:, None]), 0, 255).astype(np.uint8)
+    return (ids + .5) * size, counts, rgb
+
+
 def stationary_states(states, candidates, window=.15, tolerance=.003):
     """Require bracketing republished state samples and little joint motion.
     This is a diagnostic stationary check, not hardware freshness validation.
@@ -129,9 +170,7 @@ def capture(args):
             raise RuntimeError('No complete fresh camera/TF snapshot. Check camera topics, TF and clocks; keep arms stationary.')
         records = {}
         for c, (msg, tf, stamp) in chosen.items():
-            xyz = point_cloud2.read_points_numpy(msg, field_names=['x','y','z'], skip_nans=True).reshape(-1,3)
-            xyz = xyz[np.isfinite(xyz).all(axis=1)]
-            xyz = xyz[np.linalg.norm(xyz, axis=1) > 1e-6]
+            xyz, rgb = decode_cloud_xyzrgb(msg)
             if not len(xyz):
                 raise RuntimeError(f'{c}: no valid depth points')
             r, t = tf.rotation, tf.translation
@@ -143,6 +182,10 @@ def capture(args):
             records[c] = dict(xyz=xyz.astype(np.float32), T_map_camera=T,
                               stamp_ns=np.int64(stamp), camera=c,
                               source_frame=msg.header.frame_id, map_frame=args.frame)
+            if rgb is not None:
+                records[c]['rgb'] = rgb
+            else:
+                print(f'{c}: no packed RGB field; saving XYZ only', flush=True)
             if c in matched_states:
                 js_stamp, js = matched_states[c]
                 records[c].update(state_names=np.asarray(list(js)), state_values=np.asarray(list(js.values())),
@@ -176,30 +219,42 @@ def fuse(args):
         if not selected:
             raise FileNotFoundError(f'{d}: no snapshots from selected cameras')
         files.extend(selected)
-    all_points, sources, origins, stamps = [], [], [], []
+    all_points, sources, origins, stamps, all_rgb = [], [], [], [], []
     for path in files:
         with np.load(path, allow_pickle=False) as data:
             if str(data['map_frame']) != args.frame:
                 raise ValueError(f'{path}: inconsistent map frame')
             T = data['T_map_camera']
             points = transform_points(data['xyz'], T)
+            rgb = data['rgb'] if 'rgb' in data else None
             if args.bounds is not None:
-                points = points[np.all((points >= low) & (points <= high), axis=1)]
+                keep = np.all((points >= low) & (points <= high), axis=1)
+                points = points[keep]
+                if rgb is not None: rgb = rgb[keep]
             all_points.append(points)
+            all_rgb.append(rgb)
             sources.append(str(path))
             origins.append(T[:3,3])
             stamps.append(int(data['stamp_ns']))
     points = np.concatenate(all_points)
     if not len(points):
         raise RuntimeError('No points in requested workspace')
-    centers, counts = voxelize(points, args.voxel)
+    if any(c is not None for c in all_rgb) and not all(c is not None for c in all_rgb):
+        raise ValueError('Do not mix colored and XYZ-only snapshots')
+    colors = np.concatenate(all_rgb) if all(c is not None for c in all_rgb) else None
+    centers, counts, rgb = voxelize_rgb(points, colors, args.voxel)
     output.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(output, xyz=centers, counts=counts, voxel_size_m=args.voxel,
                         map_frame=args.frame, source_files=np.asarray(sources),
-                        camera_origins=np.asarray(origins), stamp_ns=np.asarray(stamps))
-    with output.with_suffix('.ply').open('w') as f:
-        f.write(f'ply\nformat ascii 1.0\nelement vertex {len(centers)}\nproperty float x\nproperty float y\nproperty float z\nend_header\n')
-        np.savetxt(f, centers, fmt='%.6f')
+                        camera_origins=np.asarray(origins), stamp_ns=np.asarray(stamps),
+                        **({'rgb': rgb} if rgb is not None else {}))
+    if rgb is not None:
+        from perception.fit_floor import write_ply
+        write_ply(output.with_suffix('.ply'), centers, rgb)
+    else:
+        with output.with_suffix('.ply').open('w') as f:
+            f.write(f'ply\nformat ascii 1.0\nelement vertex {len(centers)}\nproperty float x\nproperty float y\nproperty float z\nend_header\n')
+            np.savetxt(f, centers, fmt='%.6f')
     print(f'{len(files)} camera snapshots, {len(points):,} samples, {len(centers):,} occupied surface voxels')
     print('Saved', output, 'and', output.with_suffix('.ply'))
     print('DIAGNOSTIC ONLY: robot/table returns and unknown regions not classified.')

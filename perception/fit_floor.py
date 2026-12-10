@@ -89,8 +89,11 @@ def main():
     with np.load(a.input,allow_pickle=False) as f:
         xyz=np.asarray(f['xyz'],dtype=float)
         frame=str(f['map_frame'])
+        rgb=np.asarray(f['rgb'],dtype=np.uint8) if 'rgb' in f else None
     if xyz.ndim!=2 or xyz.shape[1]!=3: raise ValueError('Expected Nx3 xyz')
-    xyz=xyz[np.isfinite(xyz).all(axis=1)]
+    keep=np.isfinite(xyz).all(axis=1)
+    xyz=xyz[keep]
+    if rgb is not None: rgb=rgb[keep]
     candidates=xyz
     if a.bounds:
         xmin,xmax,ymin,ymax=a.bounds
@@ -104,11 +107,11 @@ def main():
     bounds=a.bounds or [inliers[:,0].min(),inliers[:,0].max(),inliers[:,1].min(),inliers[:,1].max()]
     grid=floor_grid(n,d,bounds,a.spacing)
     signed=xyz@n+d
-    colors=np.tile([210,210,210],(len(xyz),1))
-    colors[np.abs(signed)<=a.threshold]=[40,140,240]
+    colors=rgb if rgb is not None else np.tile([210,210,210],(len(xyz),1))
+    if rgb is None: colors[np.abs(signed)<=a.threshold]=[40,140,240]
     gridcolors=np.tile([45,185,85],(len(grid),1))
     out.parent.mkdir(parents=True,exist_ok=True)
-    np.savez_compressed(paths[0],xyz=xyz,synthetic_floor_xyz=grid,plane=np.r_[n,d],bounds_xy=np.asarray(bounds),map_frame=frame,plane_threshold_m=a.threshold)
+    np.savez_compressed(paths[0],xyz=xyz,synthetic_floor_xyz=grid,plane=np.r_[n,d],bounds_xy=np.asarray(bounds),map_frame=frame,plane_threshold_m=a.threshold,**({'rgb':rgb} if rgb is not None else {}))
     write_ply(paths[1],np.vstack((xyz,grid)),np.vstack((colors,gridcolors)))
     write_ply(paths[2],grid,gridcolors)
     print('Map frame:',frame,'Plane [a,b,c,d]:',np.r_[n,d])

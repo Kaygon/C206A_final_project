@@ -1,0 +1,26 @@
+{
+  "model": "dominant CIELAB color + vertical plane distance",
+  "floor_height_m": 0.015,
+  "seed_height_m": 0.008,
+  "color_threshold_delta_e76": 12.0,
+  "floor_lab": [
+    52.018072480258766,
+    0.5750086798045895,
+    2.524934079877128
+  ],
+  "representative_floor_rgb": [
+    127,
+    124,
+    120
+  ],
+  "manual_floor_rgb": null,
+  "seed_points": 50233,
+  "seed_color_support_fraction": 0.9637688372185615,
+  "input_points": 77379,
+  "near_plane_points": 65658,
+  "removed_floor_points": 60862,
+  "foreground_points": 16517,
+  "near_plane_foreground_points": 4796,
+  "negative_height_foreground_points": 2173,
+  "input": "/home/foundry/robot_starter_bimanual/scouting/scan_05_analysis/filtered/consensus.npz"
+}

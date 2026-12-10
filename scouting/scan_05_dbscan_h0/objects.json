@@ -1,0 +1,84 @@
+{
+  "map_frame": "world",
+  "input": "scouting/scan_05_analysis/filtered/consensus.npz",
+  "search_bounds_xy": [
+    0.5,
+    1.3,
+    0.2,
+    1.5
+  ],
+  "map_bounds_xy": [
+    0.5,
+    1.3,
+    0.2,
+    1.5
+  ],
+  "plane": [
+    -0.00890148287124038,
+    0.0092858232961033,
+    0.9999172651216732,
+    -0.07213090098951974
+  ],
+  "resolution_m": 0.01,
+  "min_height_m": 0.0,
+  "max_height_m": 0.4,
+  "min_area_m2": 0.001,
+  "objects": [
+    {
+      "id": 1,
+      "centroid_xy": [
+        0.9095201793721955,
+        0.8461614349775785
+      ],
+      "centroid_xyz": [
+        0.9582044405884219,
+        0.7769482785818544,
+        0.08739992901368633
+      ],
+      "bbox_min": [
+        0.5025000000000001,
+        0.2025,
+        0.0675
+      ],
+      "bbox_max": [
+        1.2975,
+        1.4975,
+        0.20750000000000002
+      ],
+      "dimensions": [
+        0.795,
+        1.295,
+        0.14
+      ],
+      "max_height_m": 0.13167228121515098,
+      "area_m2": 0.892,
+      "point_count": 50714,
+      "color": [
+        50,
+        145,
+        245
+      ],
+      "boundary_touching": true,
+      "within_search_margin": false,
+      "requires_review": true
+    }
+  ],
+  "method": "dbscan",
+  "boundary_rejected": [],
+  "boundary_flagged": [
+    1
+  ],
+  "small_clusters_rejected": [],
+  "eps_m": 0.02,
+  "min_samples": 5,
+  "min_points": 50,
+  "counts": {
+    "input_points": 77379,
+    "inside_roi": 77379,
+    "above_height_points": 50717,
+    "dbscan_noise_points": 3,
+    "small_cluster_points": 0,
+    "accepted_points": 50714
+  },
+  "labels_note": "XY grid shows topmost accepted point; exact 3D IDs in point_labels.npz"
+}

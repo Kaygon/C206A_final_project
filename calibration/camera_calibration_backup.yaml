@@ -1,0 +1,96 @@
+arm_a_wrist_camera_handeye:
+  parent: arm_a_tcp
+  child: arm_a_wrist_camera_left_camera_frame_optical
+  translation:
+  - -0.024233
+  - -0.099574
+  - -0.123278
+  rotation_xyzw:
+  - -0.13171777
+  - -0.00280469
+  - -0.00293907
+  - 0.99127893
+  date: '2026-12-07T00:04:40'
+  method: handeye_HORAUD
+  samples: 9
+  board_spread_mm: 5.784
+  publish: false
+arm_b_wrist_camera_handeye:
+  parent: arm_b_tcp
+  child: arm_b_wrist_camera_left_camera_frame_optical
+  translation:
+  - -0.021119
+  - -0.102856
+  - -0.132436
+  rotation_xyzw:
+  - -0.11048445
+  - 0.00633172
+  - 0.00470874
+  - 0.99384653
+  date: '2026-12-06T23:47:03'
+  method: handeye_DANIILIDIS
+  samples: 10
+  board_spread_mm: 0.948
+  publish: false
+overview_camera:
+  parent: world
+  child: overview_camera_camera_link
+  translation:
+  - 0.124943
+  - 1.55488
+  - 0.692336
+  rotation_xyzw:
+  - 0.06121304
+  - 0.17548729
+  - -0.34472008
+  - 0.9201224
+  date: '2026-12-06T23:51:47'
+  method: board_via_wrist_camera
+  samples: 11
+  corners: 924
+  rms_mm: 1.546
+place_fixture:
+  parent: world
+  child: place_fixture
+  translation:
+  - 0.934068
+  - 0.866056
+  - 0.185674
+  rotation_xyzw:
+  - -0.01275986
+  - 0.00607853
+  - 0.44937173
+  - 0.89323305
+  date: '2026-12-10T01:11:00'
+  method: fixture_match
+  score_mm: 0.674
+  z_source: touch
+  source: /home/foundry/robot_starter_bimanual/calibration/captures/engine_1210_011050
+  holes_world_mm:
+  - - 935.08
+    - 815.75
+    - 187.1
+  - - 971.61
+    - 863.32
+    - 185.77
+  - - 922.32
+    - 899.76
+    - 184.71
+  - - 886.17
+    - 852.69
+    - 186.02
+place_fixture_touchoff:
+  parent: world
+  child: place_fixture_touchoff
+  translation:
+  - 1.007364
+  - 0.893354
+  - 0.185674
+  rotation_xyzw:
+  - 0.00434885
+  - 0.01143571
+  - 0.69779644
+  - 0.71619162
+  date: '2026-12-08T22:02:09'
+  method: touch_off_arm_b
+  note: backup of the touch-off frame
