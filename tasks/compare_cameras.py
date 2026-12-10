@@ -35,6 +35,26 @@ def load_points(folder, step=2):
     return Pc @ T[:3, :3].T + T[:3, 3], T[:3, 3].copy(), meta.get('camera', '?')
 
 
+def connected_patch(Q, near, cell=.003):
+    """The connected group of points (3 mm raster, seen from above) nearest to `near` (xy, m), if it is cover-sized."""
+    from scipy import ndimage
+    ij = np.floor((Q[:, :2] - Q[:, :2].min(0)) / cell).astype(int)
+    occ = np.zeros(ij.max(0) + 1, bool)
+    occ[ij[:, 0], ij[:, 1]] = True
+    occ = ndimage.binary_closing(occ, iterations=2)  # bridge small holes and depth gaps on the face
+    lab, n = ndimage.label(occ)
+    lab_pt = lab[ij[:, 0], ij[:, 1]]
+    best, best_d = None, 1e9
+    for k in range(1, n + 1):
+        sel = lab_pt == k
+        if sel.sum() < 150:
+            continue
+        d = np.linalg.norm(Q[sel, :2].mean(0) - near)
+        if d < best_d:
+            best, best_d = sel, d
+    return Q[best] if best is not None else Q[:0]
+
+
 def measure(folder, near, table_z, poly):
     """Cover pose and table height seen in one capture. near: rough cover xy (m)."""
     P, cam, name = load_points(folder)
@@ -43,7 +63,10 @@ def measure(folder, near, table_z, poly):
     if len(ring) < 200:
         raise RuntimeError(f'{name}: only {len(ring)} table points around the cover (camera not looking at it?)')
     table = float(np.median(ring[:, 2]))
-    plate = P[(r < .10) & (P[:, 2] > table + .006) & (P[:, 2] < table + .04)]
+    # the cover's top face (13 mm above the table), as one connected patch: other small things on the table
+    # nearby (lower, or separate) are left out
+    band = P[(r < .12) & (P[:, 2] > table + .0105) & (P[:, 2] < table + .022)]
+    plate = connected_patch(band, near) if len(band) else band
     if len(plate) < 150:
         raise RuntimeError(f'{name}: only {len(plate)} points on the cover near x {near[0] * 1000:.0f} '
                            f'y {near[1] * 1000:.0f} mm')
