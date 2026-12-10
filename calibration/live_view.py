@@ -6,7 +6,7 @@ http://localhost:8080 there. Markers of the calibration board are outlined in gr
 with their width in pixels, and the count is shown top-left (green at 3+ tags, which is what
 the calibration scripts need): use it to place the board. The board is set in calib_config.yaml.
 
-Needs running: cameras.launch.py.   Usage: python3 calibration/live_view.py [--port 8080]
+Needs running: cameras.launch.py.   Usage: python3 calibration/live_view.py [--port 8080] [--check: calibration overlays]
 """
 import argparse
 import threading
@@ -116,6 +116,8 @@ def make_handler(frames):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--check", action="store_true",
+                        help="show the /calib_check/<camera> overlays (needs calibration/check_calib.py running)")
     args = parser.parse_args()
 
     import rclpy
@@ -136,7 +138,9 @@ def main():
         if now - last.get(camera, 0) < 0.33:  # ~3 fps per camera is enough to place a board
             return
         last[camera] = now
-        image = annotate(cc.image_msg_to_bgr(msg), detect, total)
+        image = cc.image_msg_to_bgr(msg)
+        if not args.check:
+            image = annotate(image, detect, total)
         small = cv2.resize(image, (image.shape[1] // 2, image.shape[0] // 2))
         ok, jpeg = cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, 75])
         if ok:
@@ -145,7 +149,8 @@ def main():
     rclpy.init()
     node = Node("live_view")
     for camera in CAMERAS:
-        node.create_subscription(Image, f"/{camera}/zed_node/rgb/color/rect/image",
+        topic = f"/calib_check/{camera}" if args.check else f"/{camera}/zed_node/rgb/color/rect/image"
+        node.create_subscription(Image, topic,
                                  lambda m, c=camera: on_image(c, m), qos_profile_sensor_data)
     server = ThreadingHTTPServer(("0.0.0.0", args.port), make_handler(frames))
     threading.Thread(target=server.serve_forever, daemon=True).start()
