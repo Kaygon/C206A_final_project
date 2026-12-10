@@ -63,10 +63,23 @@ def measure(folder, near, table_z, poly):
     if len(ring) < 200:
         raise RuntimeError(f'{name}: only {len(ring)} table points around the cover (camera not looking at it?)')
     table = float(np.median(ring[:, 2]))
-    # the cover's top face (13 mm above the table), as one connected patch: other small things on the table
-    # nearby (lower, or separate) are left out
-    band = P[(r < .12) & (P[:, 2] > table + .0105) & (P[:, 2] < table + .022)]
-    plate = connected_patch(band, near) if len(band) else band
+    # the cover's top face: the strongest height layer 4-45 mm above the table near the cover, as one connected
+    # patch (other small things on the table nearby are left out)
+    h = P[:, 2] - table
+    near_pts = (r < .10) & (h > .004) & (h < .045)
+    hist, edges = np.histogram(h[near_pts], bins=np.arange(.004, .0455, .0015))
+    top = [(f'{(edges[i] + .00075) * 1000:.0f} mm', int(hist[i])) for i in np.argsort(-hist)[:4]]
+    print(f'  {name}: table z {table * 1000:.1f} mm ({len(ring)} points); points above it near the cover, by height: '
+          + ', '.join(f'{a} x{b}' for a, b in top))
+    if hist.max() < 100:
+        raise RuntimeError(f'{name}: nothing cover-like above the table near x {near[0] * 1000:.0f} '
+                           f'y {near[1] * 1000:.0f} mm (camera {np.linalg.norm(cam[:2] - near) * 1000:.0f} mm '
+                           'sideways from it)')
+    face = edges[np.argmax(hist)] + .00075
+    band = P[(r < .12) & (np.abs(h - face) < .004)]
+    plate = connected_patch(band, near)
+    print(f'  {name}: cover face {face * 1000:.0f} mm above the table, {len(band)} points in that layer, '
+          f'{len(plate)} in the patch nearest the cover')
     if len(plate) < 150:
         raise RuntimeError(f'{name}: only {len(plate)} points on the cover near x {near[0] * 1000:.0f} '
                            f'y {near[1] * 1000:.0f} mm')
