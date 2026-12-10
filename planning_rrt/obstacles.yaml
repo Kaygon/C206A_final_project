@@ -39,15 +39,25 @@ obstacles:
     size: [1.530, 1.711, 0.030]      # top face at world z = 0.071
 
   # ---- Engine / place fixture -------------------------------------------
-  # Origin of place_fixture = hole plane of the engine, z up. The box is
-  # a guess: 300 x 300 mm, from 150 mm below the hole plane to 10 mm above.
+  # Origin of place_fixture = centre of the ignition cover seat, on the
+  # seat face, z up. +x = round end of the D, +y = 90 deg counter-clockwise
+  # seen from above.
+  # Measured by hand from photos (+/- 5 mm), from the seat centre:
+  #   +x round end, coil, lower stud  110 mm
+  #   -x sprocket, black stand        100 mm
+  #   +y studs, away from cylinder     62 mm
+  #   -y cylinder, to the head nut    165 mm
+  #   +z above the seat face           15 mm
+  #   -z seat face down to the mat    111 mm
+  # Box = these + 20 mm on every side, from 4 mm below the mat to 20 mm
+  # above the top: x -120..+130, y -185..+82, z -115..+35 mm.
+  # The cable lying on the mat is NOT in this box.
   - name: engine_fixture
-    UNMEASURED: true
     type: box
     frame: place_fixture
-    xyz: [0.0, 0.0, -0.070]
+    xyz: [0.005, -0.0515, -0.040]
     rpy_deg: [0, 0, 0]
-    size: [0.300, 0.300, 0.160]
+    size: [0.250, 0.267, 0.150]
 
   # ---- Fixed (overview) camera and its mount ----------------------------
   # Body: padded box around the calibrated camera frame.

@@ -1,0 +1,12 @@
+start joints (deg): [-53.0, -23.3, -96.3, -1.1, 54.2, -194.7], jaw 1.00
+obstacles: table_top, engine_fixture, overview_camera_body, overview_camera_mount, arm_b_camera_body, arm_b_camera_bracket, arm_a_camera_body, arm_a_camera_bracket
+goal joints (deg): [-55.2, -41.7, -86.4, 6.0, 51.7, -140.4]
+raw path: 2 points; shortening
+PLAN OK: 2 waypoints, 10.0 s at planning caps, 19.9 s at speed scale 0.5
+  waypoint 0 (deg): [-53.0, -23.3, -96.3, -1.1, 54.2, -194.7]
+  waypoint 1 (deg): [-55.2, -41.7, -86.4, 6.0, 51.7, -140.4]
+planner slack above the 20 mm margin (sphere model, sampled): 6 mm
+PREVIEW ONLY, UNMEASURED obstacles: table_top, overview_camera_body, overview_camera_mount, arm_b_camera_body, arm_b_camera_bracket, arm_a_camera_body, arm_a_camera_bracket
+saved /home/foundry/robot_starter_bimanual/planning_rrt/plans/plan_1210_030142.npz
+sha256 472d4de3e976886c6fc5e1d4f847be7e6df466c2ce7438b098a0139d823b67de
+Nothing was sent to the robot.
