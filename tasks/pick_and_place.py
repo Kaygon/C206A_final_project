@@ -344,8 +344,11 @@ def main():
                 except ValueError as exc:
                     print(f'  carry via +{up * 100:.0f} cm: {exc}', flush=True)
                     continue
-                low = min([traj.tcp[traj.stage == 0][:, 2, 3].min()] + [l.tcp[:, 2, 3].min() for l in legs])
-                if low >= targets[0][2, 3] - .05:
+                # sag = how far a joint move goes below the lower of its two ends (the lift end may sit below place_pre)
+                zs = [traj.tcp[traj.stage == 0][:, 2, 3]] + [l.tcp[:, 2, 3] for l in legs]
+                sag = max(min(z[0], z[-1]) - z.min() for z in zs)
+                print(f'  carry{f" via +{up * 100:.0f} cm" if up else ""}: sags {sag * 100:.1f} cm below its ends', flush=True)
+                if sag <= .05:
                     via = [stage_curve(l, 0, a.speed_scale) for l in legs]
                     if up:
                         print(f'  direct carry would dip below the place approach: going via {up * 100:.0f} cm above it',
@@ -354,7 +357,7 @@ def main():
             else:
                 traj = None
             if traj is None:
-                print('Carry move dips > 5 cm below place_pre even via a point 25 cm above it: not placing.', flush=True)
+                print('Carry move sags > 5 cm even via a point 25 cm above the place approach: not placing.', flush=True)
                 targets = None
             else:
                 pc = [stage_curve(traj, s, a.speed_scale) for s in range(3)]
