@@ -37,8 +37,8 @@ class GraspPoseTransformer(Node):
         self.declare_parameter('max_age_s', 5.0)
         self.declare_parameter('depth_correction_mm', 0.0)  # + = grasp deeper along the approach (measured bias)
         self.declare_parameter('lateral_correction_mm', 0.0)  # manual shift along the TCP x (jaw closing) axis
-        # auto_center: remove the wrist-camera centre bias learned by place_planner (calibration/grasp_center.yaml),
-        # so the jaw centre lands on the cover centre and both fingers touch together. Updated after every grasp.
+        # auto_center: shift the grasp along TCP x by the jaw-centre offset measured after each place
+        # (calibration/place_errors.yaml from tasks.check_place), so both fingers touch together.
         self.declare_parameter('auto_center', True)
         self.base = self.get_parameter('base_frame').value
         self.pre = self.get_parameter('pregrasp_mm').value / 1000.0
@@ -65,7 +65,8 @@ class GraspPoseTransformer(Node):
         self.auto_center = bool(self.get_parameter('auto_center').value)
         self.center_file = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
                                         'calibration', 'grasp_center.yaml')
-        self.center_mtime, self.learned = None, np.zeros(3)  # wrist-camera centre bias (m, camera frame)
+        self.errors_file = os.path.join(os.path.dirname(self.center_file), 'place_errors.yaml')
+        self.center_mtime, self.learned = None, 0.0  # learned shift along TCP x (m)
         self.timer = self.create_timer(0.1, self.update)
         self.get_logger().info(f'Visualization only: /grasp/base_waypoints in {self.base}; depth correction {self.depth*1000:+.1f} mm, lateral correction {self.lateral*1000:+.1f} mm (TCP x)')
 
@@ -156,24 +157,31 @@ class GraspPoseTransformer(Node):
             self.invalidate()
 
     def read_center(self):
-        """Wrist-camera centre bias (camera frame) learned by place_planner; re-read when the file changes.
-        SAM3 sees the cover centre e off in the camera's own frame, so the grasp is moved by -R_base_cam @ e."""
+        """Jaw-centre offset learned from the placements (calibration/place_errors.yaml, tasks.check_place).
+
+        After every place, check_place measures where the cover really sat in the hand: along the jaw closing
+        axis (TCP x) it is consistently ~+5 mm from the TCP, with or without a flip, so the real centre between
+        the fingers is that far from the URDF TCP and one finger touches first. The grasp is moved the other
+        way by the median of the last 5 placements, so both fingers touch together. Re-read when the file changes."""
         if not self.auto_center:
             return
         try:
-            m = os.path.getmtime(self.center_file)
+            m = os.path.getmtime(self.errors_file)
         except OSError:
             return
         if m == self.center_mtime:
             return
         self.center_mtime = m
         try:
-            ey, ez = (yaml.safe_load(open(self.center_file)) or {}).get('e_cam_mm', [0.0, 0.0])
+            runs = yaml.safe_load(open(self.errors_file)) or []
+            xs = [float(r['slide_x_mm']) for r in runs if 'slide_x_mm' in r][-5:]
         except Exception:
             return
-        e = np.clip([0.0, float(ey), float(ez)], -10.0, 10.0)
-        self.learned = e / 1000.0
-        self.get_logger().info(f'auto centre: wrist camera bias {e[1]:+.1f} {e[2]:+.1f} mm (camera y z) removed from grasps')
+        if not xs:
+            return
+        self.learned = -float(np.clip(np.median(xs), -10.0, 10.0)) / 1000.0
+        self.get_logger().info(f'auto centre: jaw centre is {-self.learned*1000:+.1f} mm along TCP x (median of '
+                               f'{len(xs)} placements) -> grasp shifted {self.learned*1000:+.1f} mm')
 
     def update(self):
         """Retry exact-time TF without blocking the listener's executor."""
@@ -207,10 +215,7 @@ class GraspPoseTransformer(Node):
             R_cg = self.matrix(p.orientation)
             p_cg = self.vector(p.position)
             n_c = self.matrix(self.table.pose.orientation)[:,2]
-            positions, R_bg = self.waypoints(R_bc,t_bc,R_cg,p_cg,n_c,self.pre,self.lift,self.depth,self.lateral)
-            if np.any(self.learned):
-                cam = self.buffer.lookup_transform(self.base, 'arm_b_wrist_camera_left_camera_frame', stamp)
-                positions = positions - self.matrix(cam.transform.rotation) @ self.learned
+            positions, R_bg = self.waypoints(R_bc,t_bc,R_cg,p_cg,n_c,self.pre,self.lift,self.depth,self.lateral+self.learned)
             out = PoseArray(header=Header(frame_id=self.base,stamp=header.stamp),poses=[self.pose(x,R_bg) for x in positions])
             self.pub.publish(out)
             self.published = key

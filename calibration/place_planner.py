@@ -47,6 +47,7 @@ ERRORS_PATH = os.path.join(cc.FOLDER, "place_errors.yaml")     # written by task
 LEARN_RUNS = 5
 
 
+USE_CAMERA_BIAS = False  # off: the in-hand offset from check_place (TCP frame, consistent) is used instead
 CAM = "arm_b_wrist_camera_left_camera_frame"   # frame of /grasp/object_cloud (x = viewing direction)
 
 
@@ -177,7 +178,7 @@ class AutoFlip:
             a_tool = in_hand(h[0], T_now[:3, :3])
             c_tool = T_now[:3, :3].T @ (np.array([h[1][0] / 1000, h[1][1] / 1000, T_now[2, 3]]) - T_now[:3, 3])
             info = f"{h[3]} views of the cover before the grasp ({h[2]:.0%} agree)"
-            learned = self.camera_bias(T_now)
+            learned = self.camera_bias(T_now) if USE_CAMERA_BIAS else None
             if learned is not None:
                 c_g, note = learned
                 c_tool = T_now[:3, :3].T @ (np.array([c_g[0] / 1000, c_g[1] / 1000, T_now[2, 3]]) - T_now[:3, 3])
@@ -187,8 +188,7 @@ class AutoFlip:
                 slide = float((c_tool - self.T_tool0_tcp[:3, 3]) @ x)
                 c_tool = c_tool - slide * x
                 info += f"; jaws centred it: seen {slide * 1000:+.1f} mm along the jaw axis"
-                print(f"  grasp: cover {slide * 1000:+.1f} mm off the jaw centre when it closed (0 = both fingers together)",
-                      flush=True)
+                print(f"  grasp: camera saw the cover {slide * 1000:+.1f} mm from the TCP along the jaw axis", flush=True)
             self.hand = {"a": a_tool, "c": c_tool, "info": info}
             with open(IN_HAND_PATH, "w") as f:
                 yaml.safe_dump({"a_tool": [round(float(v), 6) for v in a_tool],
