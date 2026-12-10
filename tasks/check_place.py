@@ -133,18 +133,17 @@ def main():
         m, s = arr.mean(axis=0), arr.std(axis=0)
         print(f'{len(arr)} logged runs: mean error dx {m[0]:+.1f} dy {m[1]:+.1f} mm yaw {m[2]:+.1f} deg '
               f'(spread +-{s[0]:.1f} / {s[1]:.1f} mm / {s[2]:.1f} deg)')
-        print(f'To cancel it: python3 calibration/place_planner.py run --check '
-              f'--offset-mm {-m[0]:.1f} {-m[1]:.1f} --yaw-offset-deg {-m[2]:.1f}'
-              + ('   (only 1 run: repeat first)' if len(arr) < 2 else ''))
+        # no manual command: the in-hand offset below is applied automatically
+        pass
 
     sl = np.array([[r['slide_x_mm'], r['slide_y_mm']] for r in runs if 'slide_x_mm' in r])
     if len(sl):
         m, sd = sl.mean(axis=0), sl.std(axis=0)
         print(f'{len(sl)} runs in the gripper frame: cover off-centre {m[0]:+.1f} mm along the jaw closing axis '
               f'(+-{sd[0]:.1f}), {m[1]:+.1f} mm across it (+-{sd[1]:.1f})')
-        print(f'Fix (follows flips): python3 calibration/place_planner.py run --check --lower-mm 10 '
-              f'--hand-offset-mm {m[0]:.1f} {m[1]:.1f}   (no --offset-mm)'
-              + ('   (only 1 run: repeat first)' if len(sl) < 2 else ''))
+        md = np.median(sl[-5:], axis=0)
+        print(f'Applied automatically on the next run (median of the last {min(len(sl), 5)}): place planner hand offset '
+              f'{md[0]:+.1f} / {md[1]:+.1f} mm, grasp shifted {-md[0]:+.1f} mm along the jaw axis. Nothing to type.')
 
 
 if __name__ == '__main__':
