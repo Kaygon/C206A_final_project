@@ -1,0 +1,20 @@
+{
+  "names": [
+    "engine",
+    "engine cover"
+  ],
+  "status": "failed",
+  "stage": "scout_preview",
+  "source_mode": "fresh",
+  "reference": "/home/foundry/robot_starter_bimanual/scouting/reference/filtered/consensus.npz",
+  "collision_screened_inspection": false,
+  "inspection_motion": "operator-controlled; no automated replay",
+  "parameters": {
+    "background_z_tolerance_m": 0.01,
+    "eps_m": 0.012,
+    "preferred_fill": 0.5,
+    "default_min_fill": 0.22
+  },
+  "scan": "/home/foundry/robot_starter_bimanual/scouting/pipeline_01/scan",
+  "error": "Command '['/home/foundry/venvs/sam3/bin/python', '-m', 'tasks.scout_workflow', 'preview', '--session', '/home/foundry/robot_starter_bimanual/scouting/pipeline_01/scout_preview', '--urdf', '/home/foundry/robot_starter_bimanual/urdf/cell_robotiq.urdf']' returned non-zero exit status 1."
+}

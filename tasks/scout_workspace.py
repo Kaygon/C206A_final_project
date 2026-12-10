@@ -225,7 +225,21 @@ def scan(a):
         if not all(np.isfinite(list(state.values()))):
             raise ValueError('Invalid start state')
         arm_a=np.array([state[PREFIX+'arm_a_joint'+str(i)] for i in range(6)])
-        if np.max(np.abs(arm_a-TAUGHT_ARM_A))>.003:
+        if a.current_arm_a:
+            # Both cameras record a joint snapshot. Reject inconsistent captures.
+            with np.load(root/'view_00'/'arm_a_wrist_camera.npz', allow_pickle=False) as f:
+                other = dict(zip(f['state_names'].tolist(), f['state_values'].tolist()))
+            keys = [PREFIX+'arm_a_joint'+str(i) for i in range(6)]
+            other_q = np.array([other[n] for n in keys], dtype=float)
+            if not np.isfinite(other_q).all() or np.max(np.abs(arm_a-other_q)) > .003:
+                raise ValueError('Arm A snapshots disagree; keep Arm A stationary and preview again')
+            model_a = RobotKinematics(a.urdf, 'arm_a_base', 'arm_a_tcp')
+            if model_a.names != keys or np.any(arm_a < model_a.lower) or np.any(arm_a > model_a.upper):
+                raise ValueError('Current Arm A pose violates URDF joint limits or naming')
+            print('Arm A frozen for this preview (deg):', np.round(np.degrees(arm_a), 3).tolist(), flush=True)
+            print('Difference from taught pose (deg):', np.round(np.degrees(arm_a-TAUGHT_ARM_A), 3).tolist(), flush=True)
+            print('Review all Arm B swept paths against this Arm A pose. No collision certification.', flush=True)
+        elif np.max(np.abs(arm_a-TAUGHT_ARM_A))>.003:
             raise ValueError('Arm A differs from taught stationary configuration')
         for arm,jaw in TAUGHT_JAWS.items():
             if abs(state[PREFIX+arm+'_gripper_width_joint']-jaw)>.01:
@@ -246,6 +260,8 @@ def scan(a):
         print('Preview only; no motion. Review all four segments including entry. No collision certification.',flush=True)
         return
 
+    if a.current_arm_a:
+        raise ValueError('--current-arm-a is preview-only; execution must use the reviewed snapshot')
     if not a.reviewed_session:
         raise ValueError('Provide --reviewed-session with the RViz-reviewed preview directory')
     state,names,segments=load_route(a.reviewed_session,a.urdf)
@@ -313,6 +329,7 @@ def main():
         else:
             s.add_argument('--config',default='config.yaml')
             s.add_argument('--reviewed-session',help='Directory of the reviewed RViz preview')
+            s.add_argument('--current-arm-a', action='store_true', help='Freeze current Arm A in a new read-only preview; review before replay')
             s.add_argument('--capture-only', action='store_true', help='Save captures without offline processing')
             s.add_argument('--execute',action='store_true'); s.set_defaults(func=scan,views=None)
     a=p.parse_args(); a.func(a)

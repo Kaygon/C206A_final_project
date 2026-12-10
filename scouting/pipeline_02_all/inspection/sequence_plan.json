@@ -1,0 +1,239 @@
+{
+  "object_order": [
+    2,
+    3,
+    1
+  ],
+  "requested_object_ids": [
+    1,
+    2,
+    3
+  ],
+  "order_strategy": "nearest",
+  "order_metric": "3D gripper TCP to object bounding-box center",
+  "visits": [
+    {
+      "object_id": 2,
+      "sample_index": 726,
+      "camera_world_xyz": [
+        1.002443103076024,
+        1.0152123409924796,
+        0.4117982453694654
+      ],
+      "image_fraction": [
+        0.4325445142883664,
+        0.5535478317024725
+      ],
+      "image_bounds": [
+        [
+          0.2574558497571091,
+          0.2519923682403
+        ],
+        [
+          0.6900003640454755,
+          0.8055401999427725
+        ]
+      ],
+      "standoff_m": 0.20929824537082234,
+      "requested_min_fill": 0.4,
+      "object_extent_mm": [
+        265.0,
+        320.00000000000006,
+        130.0
+      ],
+      "selection_tcp_world_xyz": [
+        1.0013457779826884,
+        0.8577552401401431,
+        0.5455748719967122
+      ],
+      "selection_distances": [
+        {
+          "object_id": 1,
+          "distance_m": 0.7528692081197534
+        },
+        {
+          "object_id": 2,
+          "distance_m": 0.4329872489813058
+        },
+        {
+          "object_id": 3,
+          "distance_m": 0.5211213984556461
+        }
+      ],
+      "selected_distance_m": 0.4329872489813058
+    },
+    {
+      "object_id": 3,
+      "sample_index": 1493,
+      "camera_world_xyz": [
+        0.951037658649303,
+        0.6063725952691718,
+        0.26749999980681877
+      ],
+      "image_fraction": [
+        0.23944947113433218,
+        0.381820246322626
+      ],
+      "image_bounds": [
+        [
+          0.37357935593724056,
+          0.357374506196099
+        ],
+        [
+          0.6130288270715727,
+          0.739194752518725
+        ]
+      ],
+      "standoff_m": 0.16999999980536887,
+      "requested_min_fill": 0.22,
+      "object_extent_mm": [
+        104.99999999999999,
+        114.99999999999999,
+        15.0
+      ],
+      "selection_tcp_world_xyz": [
+        1.0679056592897136,
+        1.0538848740277804,
+        0.33662663261638476
+      ],
+      "selection_distances": [
+        {
+          "object_id": 1,
+          "distance_m": 0.5627285395774385
+        },
+        {
+          "object_id": 3,
+          "distance_m": 0.5213062648759342
+        }
+      ],
+      "selected_distance_m": 0.5213062648759342
+    },
+    {
+      "object_id": 1,
+      "sample_index": 2698,
+      "camera_world_xyz": [
+        0.6419527222614076,
+        1.3589382936572623,
+        0.38021929808788846
+      ],
+      "image_fraction": [
+        0.4896712833616874,
+        0.5075857135402885
+      ],
+      "image_bounds": [
+        [
+          0.24975533004719971,
+          0.2918028975630433
+        ],
+        [
+          0.739426613408887,
+          0.7993886111033317
+        ]
+      ],
+      "standoff_m": 0.2977192980877881,
+      "requested_min_fill": 0.22,
+      "object_extent_mm": [
+        304.99999999999994,
+        324.99999999999994,
+        10.000000000000009
+      ],
+      "selection_tcp_world_xyz": [
+        1.0270666114976368,
+        0.6071328379018354,
+        0.1923284893945933
+      ],
+      "selection_distances": [
+        {
+          "object_id": 1,
+          "distance_m": 0.8254754696711547
+        }
+      ],
+      "selected_distance_m": 0.8254754696711547
+    }
+  ],
+  "segments": [
+    {
+      "label": "transfer_to_2_hover",
+      "object_id": 2,
+      "start_index": 0,
+      "end_index": 534,
+      "duration_s": 21.349106160851182
+    },
+    {
+      "label": "descend_to_2",
+      "object_id": 2,
+      "start_index": 534,
+      "end_index": 726,
+      "duration_s": 7.652493291169469
+    },
+    {
+      "label": "inspect_2_hold",
+      "object_id": 2,
+      "start_index": 726,
+      "end_index": 727,
+      "duration_s": 2.0
+    },
+    {
+      "label": "retract_from_2",
+      "object_id": 2,
+      "start_index": 727,
+      "end_index": 919,
+      "duration_s": 7.652493291169469
+    },
+    {
+      "label": "transfer_to_3_hover",
+      "object_id": 3,
+      "start_index": 919,
+      "end_index": 1298,
+      "duration_s": 15.146282059076258
+    },
+    {
+      "label": "descend_to_3",
+      "object_id": 3,
+      "start_index": 1298,
+      "end_index": 1493,
+      "duration_s": 7.782528347025375
+    },
+    {
+      "label": "inspect_3_hold",
+      "object_id": 3,
+      "start_index": 1493,
+      "end_index": 1494,
+      "duration_s": 2.0
+    },
+    {
+      "label": "retract_from_3",
+      "object_id": 3,
+      "start_index": 1494,
+      "end_index": 1689,
+      "duration_s": 7.782528347025375
+    },
+    {
+      "label": "transfer_to_1_hover",
+      "object_id": 1,
+      "start_index": 1689,
+      "end_index": 2510,
+      "duration_s": 32.81786523369649
+    },
+    {
+      "label": "descend_to_1",
+      "object_id": 1,
+      "start_index": 2510,
+      "end_index": 2698,
+      "duration_s": 7.504641021048204
+    },
+    {
+      "label": "inspect_1_hold",
+      "object_id": 1,
+      "start_index": 2698,
+      "end_index": 2699,
+      "duration_s": 2.0
+    }
+  ],
+  "trajectory_seconds": 113.68793775106181,
+  "camera_info_topic": "/arm_b_wrist_camera/zed_node/rgb/color/rect/image/camera_info",
+  "hover_m": 0.06,
+  "dwell_seconds": 2.0,
+  "sampled_screen": "skipped; preview only",
+  "sha256": "e601c4e2e190319a6f24bba1afe2389ac4871c9dd4cc8ea81601c43ec7046b7f"
+}

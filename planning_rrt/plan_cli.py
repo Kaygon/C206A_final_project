@@ -60,6 +60,9 @@ def parse_args():
     p.add_argument('--jaw', type=float, nargs='+',
                    help='arm B jaw fractions to check, default: measured')
     p.add_argument('--obstacles', default=str(OBSTACLES))
+    p.add_argument('--extra-obstacles',
+                   help='second obstacle file, added to --obstacles '
+                        '(e.g. planning_rrt/obstacles_test.yaml)')
     p.add_argument('--enable', nargs='*', default=[],
                    help='obstacle names to switch on, e.g. held_part')
     p.add_argument('--margin', type=float, default=.02)
@@ -136,6 +139,8 @@ def main():
         raise SystemExit('--joints-deg is for --diagnose; to plan from a '
                          'given pose use --state-json and --start-joints-deg')
     obstacles, pairs = load_obstacles(a.obstacles, a.enable)
+    if a.extra_obstacles:
+        obstacles = obstacles + load_obstacles(a.extra_obstacles)[0]
     state, poses = get_state(a)
     if a.save_state:
         Path(a.save_state).write_text(json.dumps(state, indent=1))

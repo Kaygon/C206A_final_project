@@ -566,7 +566,7 @@ def read_current(names, timeout=10.):
 def check(path, current=None, obstacles=None, ignore_pairs=None, enable=(),
           from_plan=False, step=.002, spacing=.006, min_clearance=.01,
           self_clearance=0., urdf=URDF, obstacles_file=OBSTACLES,
-          calib=CALIB, log=print, fast=True):
+          calib=CALIB, log=print, fast=True, extra_file=None):
     """Re-check one saved trajectory.
 
     In: path: the .npz. current: dict of the joints right now, or None.
@@ -576,6 +576,7 @@ def check(path, current=None, obstacles=None, ignore_pairs=None, enable=(),
         spacing: gap between surface points (m). min_clearance: required
         distance to everything else (m). self_clearance: arm B to itself.
         fast: False = the first, slower method (see Checker).
+        extra_file: second obstacle file added to obstacles_file.
     Out: dict with 'verdict' ('PASS', 'FAIL' or 'INCOMPLETE'), 'rows'
         (label, status, text), 'env' and 'own' (smallest distances).
     """
@@ -676,6 +677,8 @@ def check(path, current=None, obstacles=None, ignore_pairs=None, enable=(),
             ignore_pairs = json.loads(str(d['ignore_pairs_json']))
         else:
             obstacles, ignore_pairs = read_obstacles(obstacles_file, enable)
+            if extra_file:
+                obstacles = obstacles + read_obstacles(extra_file)[0]
     ignore_pairs = ignore_pairs or []
     names = sorted(o['name'] for o in obstacles)
     add('same obstacle names as the planner used',
@@ -737,6 +740,8 @@ def main():
                    help='read the current joints from /joint_states')
     p.add_argument('--current-json', help='file with {joint name: value}')
     p.add_argument('--obstacles', default=str(OBSTACLES))
+    p.add_argument('--extra-obstacles',
+                   help='second obstacle file, added to --obstacles')
     p.add_argument('--enable', nargs='*', default=[])
     p.add_argument('--obstacles-from-plan', action='store_true',
                    help='use the obstacle copy stored inside the plan file')
@@ -755,7 +760,8 @@ def main():
     result = check(a.plan, current, enable=a.enable,
                    from_plan=a.obstacles_from_plan, step=a.step,
                    spacing=a.spacing, min_clearance=a.min_clearance,
-                   obstacles_file=a.obstacles, fast=not a.old_method)
+                   obstacles_file=a.obstacles, fast=not a.old_method,
+                   extra_file=a.extra_obstacles)
     sys.exit({'PASS': 0, 'FAIL': 1, 'INCOMPLETE': 2}[result['verdict']])
 
 

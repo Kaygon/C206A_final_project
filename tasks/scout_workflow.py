@@ -58,7 +58,8 @@ def absolute(path):
 
 
 def preview(a):
-    call('tasks.scout_workspace', 'scan', '--session', absolute(a.session), '--urdf', absolute(a.urdf))
+    extra = ['--current-arm-a'] if a.current_arm_a else []
+    call('tasks.scout_workspace', 'scan', '--session', absolute(a.session), '--urdf', absolute(a.urdf), *extra)
 
 
 def get_views(session):
@@ -198,7 +199,9 @@ def main():
         s.add_argument('--session',type=Path,required=True)
         s.add_argument('--urdf',type=Path,default=Path('urdf/cell_robotiq.urdf'))
         s.set_defaults(func=func)
-        if name=='capture':
+        if name=='preview':
+            s.add_argument('--current-arm-a', action='store_true', help='Use current Arm A for new preview')
+        elif name=='capture':
             s.add_argument('--reviewed-session',type=Path,required=True)
             s.add_argument('--config',type=Path,default=Path('config.yaml'))
             s.add_argument('--execute',action='store_true')
