@@ -553,18 +553,23 @@ class Handover:
         T = self.T_wa @ self.model_a.fk(qa)
         return bool(np.linalg.norm(T[:2, 3] - self.seat_xy) < self.a.zone_r + .1)
 
-    def plan_a_to_seat(self):
-        """Arm A's camera --seat-view-dist straight above the seat. Returns (curve, duration) or raises."""
-        seat = np.r_[self.seat_xy, self.seat_z]
-        to_a = self.T_wa[:3, 3][:2] - self.seat_xy
+    def a_dirs(self, xy):
+        """View directions for arm A's camera above xy: straight down first, then tilted 15 and 30 deg, those
+        leaning towards arm A's base first (camera pose is in the capture, so a tilted view is fine)."""
+        to_a = self.T_wa[:3, 3][:2] - np.asarray(xy)
         to_a /= max(np.linalg.norm(to_a), 1e-6)
         dirs = [np.array([0., 0, 1])]
-        for tilt in (15, 30):  # camera may look at the seat at an angle (fixture_match uses the camera pose)
+        for tilt in (15, 30):
             for az in sorted(range(0, 360, 30), key=lambda d: -np.cos(np.radians(d))):
                 c, s_ = np.cos(np.radians(az)), np.sin(np.radians(az))
                 h = np.array([c * to_a[0] - s_ * to_a[1], s_ * to_a[0] + c * to_a[1]])
                 dirs.append(np.r_[h * np.sin(np.radians(tilt)), np.cos(np.radians(tilt))])
-        traj, q1, info = self.a_view_plan(seat, dirs, self.a.seat_view_dist,
+        return dirs
+
+    def plan_a_to_seat(self):
+        """Arm A's camera --seat-view-dist straight above the seat. Returns (curve, duration) or raises."""
+        seat = np.r_[self.seat_xy, self.seat_z]
+        traj, q1, info = self.a_view_plan(seat, self.a_dirs(self.seat_xy), self.a.seat_view_dist,
                                           [self.c.snapshot('arm_b')[0]], 'above the seat')
         say(f'  arm A: {info}')
         return stage_curve(traj, 0, 1.)
@@ -1127,6 +1132,50 @@ class Handover:
                                f'(> {self.a.max_dz * 1000:.0f}): not placing (no force control)')
 
 
+def cam_check(ho, a, node, link, cover, py):
+    """Arm A calibration check: the cover lies flat on the table. Arm B's camera looks at it from above and
+    captures, arm B goes back to where it started, then arm A's camera looks at it and captures, and arm A goes
+    back. tasks.compare_cameras fits the cover in both captures and prints where arm A's camera puts it compared
+    with arm B's. One arm moves at a time."""
+    if not ho.use_a:
+        raise SystemExit('The camera check needs arm A (--arm-a on).')
+    if a.look_at:
+        target = np.array(a.look_at, float) / 1000
+    elif cover and cover.get('height_mm', 99) < 30:
+        target = np.r_[np.array(cover['xy_mm'][:2]) / 1000, a.table_z + .013]
+    else:
+        raise SystemExit('Camera check: put the cover flat on the table (where the overview camera sees it, at '
+                         'least 30 cm from the engine), or give --look-at X Y Z (world mm).')
+    say(f'\n=== camera check: both wrist cameras look at the cover at x {target[0] * 1000:.0f} '
+        f'y {target[1] * 1000:.0f} mm, one arm at a time')
+    qb0 = ho.c.snapshot('arm_b')[0].copy()
+    traj_b = ho.b_look_down(target, a.check_dist)
+    say(f'  arm B: camera {a.check_dist * 100:.0f} cm above the cover ({traj_b.time[-1]:.1f} s), capture, back.')
+    traj_a, _, info = ho.a_view_plan(target, ho.a_dirs(target[:2]), a.check_dist, [qb0], 'above the cover')
+    say(f'  arm A (after arm B is back): {info}, capture, back.')
+    if not a.execute:
+        say('READ ONLY (no --execute): not moving.')
+        return
+    say('Arm B moves first. Keep clear of both arms.')
+    gate(node, '')
+    ho.move_traj(traj_b)
+    link.spin(1.5)
+    text = run([py, 'calibration/capture_view.py', '--camera', 'arm_b_wrist_camera', '--name', 'camcheck_b'],
+               "capture with arm B's camera")
+    fb = re.search(r'saved (\S+)', text).group(1)
+    ho.move_traj(ho.planner.plan_joint_trajectory(ho.c.snapshot('arm_b')[0], qb0))
+    say('Arm B is back. Arm A moves now.')
+    traj_a, _, info = ho.a_view_plan(target, ho.a_dirs(target[:2]), a.check_dist, [], 'above the cover')
+    ho.a_move(traj_a)
+    link.spin(1.5)
+    text = run([py, 'calibration/capture_view.py', '--camera', 'arm_a_wrist_camera', '--name', 'camcheck_a'],
+               "capture with arm A's camera")
+    fa = re.search(r'saved (\S+)', text).group(1)
+    ho.a_park()
+    run([py, '-m', 'tasks.compare_cameras', fb, fa, '--near', f'{target[0] * 1000:.1f}', f'{target[1] * 1000:.1f}',
+         '--table-z', str(a.table_z)], 'compare the two cameras')
+
+
 def table_pick(ho, a, node, link, cover, engine_xy_mm, out_dir, py):
     """The cover is on the table: arm B picks it up and places it (tasks.pick_and_place, the tested table pick),
     while arm A takes the seat picture. Together: arm B's camera goes above the cover while arm A's goes above the
@@ -1187,6 +1236,9 @@ def table_pick(ho, a, node, link, cover, engine_xy_mm, out_dir, py):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--execute', action='store_true')
+    p.add_argument('--cam-check', action='store_true', help="arm A calibration check: arm B's camera, then arm A's, "
+                   'look at the cover on the table; prints where each puts it (tasks.compare_cameras). No pick')
+    p.add_argument('--check-dist', type=float, default=.28, help='camera check: camera to the cover (m)')
     p.add_argument('--skip-overview', action='store_true', help='use the last calibration/scene_latest.yaml')
     p.add_argument('--skip-seat', action='store_true', help='engine has not moved: keep the matched seat')
     p.add_argument('--max-match-mm', type=float, default=1.5)
@@ -1356,6 +1408,9 @@ def main():
         ho.out_dir = out_dir
         ho.seat_xy = np.array(e, float) / 1000 if parallel else np.array(seat['translation'][:2])
         ho.seat_z = float(seat['translation'][2])
+        if a.cam_check:
+            cam_check(ho, a, node, link, cover, py)
+            return
         if on_table:
             table_pick(ho, a, node, link, cover, e, out_dir, py)
             return
