@@ -1406,7 +1406,10 @@ def main():
             run([py, 'calibration/scene_locate.py', '--capture', '--allow-no-cover'], 'overview: find the engine')
         scene = yaml.safe_load(open(SCENE)) if os.path.exists(SCENE) else {}
         if not scene.get('engine'):
-            raise SystemExit('The overview did not find the engine (calibration/scene_locate.py --capture).')
+            if not a.cam_check:
+                raise SystemExit('The overview did not find the engine (calibration/scene_locate.py --capture).')
+            say('  (no engine found: not needed for the camera check)')
+            scene['engine'] = {'xy_mm': [-10000., -10000.]}  # far away: no engine zone
         cover = scene.get('cover')
         on_table = bool(cover and cover.get('height_mm', 99) < 30)
         e = scene['engine']['xy_mm']
