@@ -2,18 +2,26 @@ arm_a_wrist_camera_handeye:
   parent: arm_a_tcp
   child: arm_a_wrist_camera_left_camera_frame_optical
   translation:
-  - -0.032584
-  - -0.098235
-  - -0.145985
+  - -0.019773
+  - -0.100758
+  - -0.122891
   rotation_xyzw:
-  - -0.13708585
-  - 0.00810819
-  - -0.02820606
-  - 0.99012431
-  date: '2026-12-10T02:31:51'
-  method: handeye_DANIILIDIS
-  samples: 31
-  board_spread_mm: 13.844
+  - -0.13644969
+  - 0.00052915
+  - 0.03570331
+  - 0.99000327
+  date: '2026-12-10T21:53:47'
+  method: handeye_TSAI
+  samples: 14
+  dropped:
+  - 0
+  - 1
+  - 2
+  - 3
+  - 4
+  - 5
+  - 6
+  board_spread_mm: 4.082
   publish: false
 arm_b_wrist_camera_handeye:
   parent: arm_b_tcp
@@ -53,32 +61,32 @@ place_fixture:
   parent: world
   child: place_fixture
   translation:
-  - 1.099983
-  - 0.696769
+  - 1.015795
+  - 1.04436
   - 0.185674
   rotation_xyzw:
-  - -0.01931895
-  - -0.00519877
-  - 0.04562166
-  - 0.99875844
-  date: '2026-12-10T02:47:12'
+  - 0.00345654
+  - -0.01205346
+  - -0.10456753
+  - 0.99443874
+  date: '2026-12-10T21:13:14'
   method: fixture_match
-  score_mm: 0.662
+  score_mm: 0.667
   z_source: touch
-  source: /home/foundry/robot_starter_bimanual/calibration/captures/engine_1210_024105
+  source: /home/foundry/robot_starter_bimanual/calibration/captures/engine_1210_211302
   holes_world_mm:
-  - - 1063.15
-    - 662.48
-    - 186.53
-  - - 1122.97
-    - 666.99
-    - 187.09
-  - - 1117.28
-    - 727.99
-    - 184.69
-  - - 1058.09
-    - 723.52
-    - 184.14
+  - - 970.47
+    - 1022.5
+    - 184.46
+  - - 1028.92
+    - 1009.08
+    - 185.84
+  - - 1041.56
+    - 1069.07
+    - 186.42
+  - - 983.71
+    - 1082.36
+    - 185.05
 place_fixture_touchoff:
   parent: world
   child: place_fixture_touchoff

@@ -1,0 +1,19 @@
+capture_b: calibration/captures/camcheck_b_1210_213302
+capture_a: calibration/captures/camcheck_a_1210_213327
+B_mm:
+- 749.0
+- 820.8
+- 95.2
+A_mm:
+- 752.0
+- 835.1
+- 95.2
+A_minus_B_mm:
+- 3.0
+- 14.3
+- 0.0
+yaw_A_minus_B_deg: 1.0
+table_A_minus_B_mm: 6.5
+fit:
+  A: 1.0
+  B: 0.58
