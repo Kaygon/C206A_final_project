@@ -195,7 +195,15 @@ def match(meta, depth, bgr, tpl, args):
     P = back_project(depth, K)
     valid = np.isfinite(depth)
     pts = P[valid]
-    sample = pts[np.random.default_rng(1).choice(len(pts), min(len(pts), 40000), replace=False)]
+    # fit the table only on points near the known table height in world, so a big engine top in view
+    # (camera close above it) cannot be taken for the table
+    T_wo = np.array(meta["T_world_optical"])
+    zw = pts @ T_wo[2, :3] + T_wo[2, 3]
+    near = pts[np.abs(zw - args.table_z) < 0.02]
+    if len(near) < 2000:
+        raise SystemExit(f"too little table in view ({len(near)} points near z {args.table_z * 1000:.0f} mm): "
+                         "raise the camera (look_at_cover --height 0.40) or check the table height")
+    sample = near[np.random.default_rng(1).choice(len(near), min(len(near), 40000), replace=False)]
     n, d = ransac_plane(sample)
     height = np.full(depth.shape, np.nan)
     height[valid] = (pts @ n + d) * 1000
@@ -310,6 +318,7 @@ def main():
     parser.add_argument("--clip-mm", type=float, default=6.0, help="cap on edge distance (robust to clutter)")
     parser.add_argument("--canny", type=int, nargs=2, default=[40, 120])
     parser.add_argument("--engine-min-mm", type=float, default=30.0)
+    parser.add_argument("--table-z", type=float, default=0.082, help="table top in world (m)")
     parser.add_argument("--rim-percentile", type=float, default=75.0, help="first guess of rim height")
     parser.add_argument("--rim-mm", type=float, default=None, help="force the rim height above the table")
     parser.add_argument("--max-hole-res", type=float, default=2.0)
