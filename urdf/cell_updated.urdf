@@ -652,7 +652,7 @@
   <joint name="arm_a_wrist_camera_left_camera_joint" type="fixed">
     <parent link="arm_a_wrist_camera_camera_center"/>
     <child link="arm_a_wrist_camera_left_camera_frame"/>
-    <origin rpy="0 0 0" xyz="-0.01 0.025 0"/>
+    <origin rpy="0 0 0" xyz="-0.005 0.025 0"/>
   </joint>
   <link name="arm_a_wrist_camera_left_camera_frame_optical"/>
   <joint name="arm_a_wrist_camera_left_camera_joint_optical" type="fixed">
@@ -1129,7 +1129,7 @@
   <joint name="arm_b_wrist_camera_left_camera_joint" type="fixed">
     <parent link="arm_b_wrist_camera_camera_center"/>
     <child link="arm_b_wrist_camera_left_camera_frame"/>
-    <origin rpy="0 0 0" xyz="-0.01 0.025 0"/>
+    <origin rpy="0 0 0" xyz="-0.005 0.025 0"/>
   </joint>
   <link name="arm_b_wrist_camera_left_camera_frame_optical"/>
   <joint name="arm_b_wrist_camera_left_camera_joint_optical" type="fixed">

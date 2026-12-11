@@ -29,14 +29,17 @@ obstacles:
 
   # ---- Table -----------------------------------------------------------
   # The URDF already has the cell base plate (top at world z = 0.0508).
-  # This slab is a guess 20 mm above it, over the whole cell.
+  # This slab is the mat: top at world z = 0.079. Its edge on the arm
+  # side is 90 mm in front of the mount frame (frame front face at
+  # x = 0.405, so the mat starts at x = 0.495). The other three edges
+  # are NOT measured: the slab still runs to the cell limits there.
   - name: table_top
-    UNMEASURED: true
+    # conservative, checked by Leo 2026-12-10
     type: box
     frame: world
-    xyz: [0.765, 0.856, 0.056]
+    xyz: [1.0125, 0.856, 0.060]
     rpy_deg: [0, 0, 0]
-    size: [1.530, 1.711, 0.030]      # top face at world z = 0.071
+    size: [1.035, 1.711, 0.038]      # top face at world z = 0.079
 
   # ---- Engine / place fixture -------------------------------------------
   # Origin of place_fixture = centre of the ignition cover seat, on the
@@ -62,7 +65,7 @@ obstacles:
   # ---- Fixed (overview) camera and its mount ----------------------------
   # Body: padded box around the calibrated camera frame.
   - name: overview_camera_body
-    UNMEASURED: true
+    # conservative, checked by Leo 2026-12-10
     type: box
     frame: overview_camera_camera_link
     xyz: [0.0, 0.0, 0.0]

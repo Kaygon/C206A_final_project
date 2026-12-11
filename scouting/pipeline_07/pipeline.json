@@ -1,0 +1,32 @@
+{
+  "names": [
+    "engine",
+    "engine cover"
+  ],
+  "status": "failed",
+  "stage": "reference_check",
+  "source_mode": "fresh",
+  "reference": "/home/foundry/robot_starter_bimanual/scouting/reference/filtered/consensus.npz",
+  "collision_screened_inspection": false,
+  "inspection_motion": "supervised replay, capture first, offline inference",
+  "parameters": {
+    "background_z_tolerance_m": 0.01,
+    "eps_m": 0.012,
+    "preferred_fill": 0.5,
+    "default_min_fill": 0.22
+  },
+  "scan": "/home/foundry/robot_starter_bimanual/scouting/pipeline_07/scan",
+  "stationary_arm_a_rad": [
+    1.2888195514678955,
+    0.3936982750892639,
+    1.0226004123687744,
+    0.17657408118247986,
+    -1.7247816324234009,
+    1.7652928829193115
+  ],
+  "reference_quality": {
+    "coverage": 0.9948279926233031,
+    "max_plane_height_difference_m": 0.010015135861640163
+  },
+  "error": "Reference compatibility check failed; inspect background maps and calibration before proceeding"
+}

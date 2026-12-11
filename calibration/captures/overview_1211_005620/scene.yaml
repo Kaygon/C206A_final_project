@@ -1,0 +1,13 @@
+time: '2026-12-11 00:56:24'
+stamp: 1796950584.8373263
+source: /home/foundry/robot_starter_bimanual/calibration/captures/overview_1211_005620
+table_z_mm: 82.0
+engine:
+  xy_mm:
+  - 906.7
+  - 1158.7
+  top_z_mm: 200.7
+  height_mm: 118.7
+  size_mm:
+  - 194.3
+  - 162.1

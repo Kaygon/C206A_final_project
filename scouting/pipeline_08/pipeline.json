@@ -1,0 +1,24 @@
+{
+  "names": [
+    "engine",
+    "metal cover with mounting holes"
+  ],
+  "status": "running",
+  "stage": "cluster_review",
+  "source_mode": "saved_scan",
+  "reference": "/home/foundry/robot_starter_bimanual/scouting/reference/filtered/consensus.npz",
+  "collision_screened_inspection": false,
+  "inspection_motion": "supervised replay, capture first, offline inference",
+  "parameters": {
+    "background_z_tolerance_m": 0.01,
+    "eps_m": 0.012,
+    "preferred_fill": 0.5,
+    "default_min_fill": 0.22
+  },
+  "scan": "/home/foundry/robot_starter_bimanual/scouting/pipeline_07/scan",
+  "reference_quality": {
+    "coverage": 0.9948279926233031,
+    "max_plane_height_difference_m": 0.010015135861640163
+  },
+  "clusters": "/home/foundry/robot_starter_bimanual/scouting/pipeline_08/analysis/objects"
+}

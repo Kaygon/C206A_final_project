@@ -22,6 +22,8 @@ from .scene import ARM_JOINTS, BASE, CALIB, TIP, URDF, Scene
 
 IK_POSITION_TOL = .001
 IK_ROTATION_TOL = np.deg2rad(.2)
+# Extra IK seed: the pre-place joints taught on Dec 10 (rad).
+TAUGHT_PRE_PLACE = np.radians([-55.2, -41.7, -86.4, 6.0, 51.7, -140.4])
 
 
 class PlanningError(RuntimeError):
@@ -110,16 +112,17 @@ def require_free(model, scene, q, error, label):
         raise error(f'{label} is too close to: {describe(found)}')
 
 
-def solve_goal(model, scene, goal_pose, start, rng, tries=40, spread=1.5):
+def solve_goal(model, scene, goal_pose, start, rng, tries=400):
     """In: model, scene, 4x4 arm_b_base-from-tcp goal, start joints,
-    random generator. Runs the team's IK from the start and from random
-    seeds near it. Out: the free solution closest to the start.
+    random generator. Runs the team's IK from the start, from the taught
+    pre-place joints and from random seeds over the whole joint range.
+    Out: the free solution closest to the start (smallest largest joint
+    change; ties go to the least wrist rotation).
     Raises GoalUnreachable or GoalInCollision."""
-    seeds = [np.asarray(start, float)]
-    for _ in range(tries):
-        seed = start + rng.uniform(-spread, spread, 6)
-        seeds.append(np.clip(seed, model.lower, model.upper))
-    reachable, free = [], []
+    start = np.asarray(start, float)
+    seeds = [start, TAUGHT_PRE_PLACE]
+    seeds += list(rng.uniform(model.lower, model.upper, (tries, 6)))
+    reachable = []
     for seed in seeds:
         try:
             rc, q, (pos, rot) = model.solve(goal_pose, seed)
@@ -128,17 +131,22 @@ def solve_goal(model, scene, goal_pose, start, rng, tries=40, spread=1.5):
         ok = rc >= 0 and pos <= IK_POSITION_TOL and rot <= IK_ROTATION_TOL
         if not ok or not inside_limits(model, q):
             continue
-        reachable.append(q)
-        if scene.free(q):
-            free.append(q)
+        if not any(np.abs(q - r).max() < 1e-3 for r in reachable):
+            reachable.append(q)
     if not reachable:
-        raise GoalUnreachable('IK found no solution inside the joint limits')
+        raise GoalUnreachable('IK found no solution inside the joint '
+                              f'limits ({len(seeds)} seeds)')
+    free = [q for q in reachable if scene.free(q)]
     if not free:
         found = []
         scene.slack(reachable[0], found=found)
         raise GoalInCollision(f'all {len(reachable)} IK solutions are too '
                               f'close to something, e.g. {describe(found)}')
-    return min(free, key=lambda q: float(np.max(np.abs(q - start))))
+
+    def cost(q):
+        change = np.abs(q - start)
+        return float(change.max()), float(change[3:].sum())
+    return min(free, key=cost)
 
 
 def plan(start, state, obstacles=(), goal_joints=None, goal_pose=None,

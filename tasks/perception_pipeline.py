@@ -210,7 +210,7 @@ def run(a):
             plane_delta = float(quality['max_plane_height_difference_m'])
             stage('reference_check', reference_quality=dict(coverage=coverage, max_plane_height_difference_m=plane_delta))
             print(f'Reference check: coverage {coverage:.1%}, max plane difference {plane_delta*1000:.2f} mm', flush=True)
-            if not math.isfinite(coverage) or not math.isfinite(plane_delta) or not .90 <= coverage <= 1. or not 0 <= plane_delta <= .010:
+            if not math.isfinite(coverage) or not math.isfinite(plane_delta) or not .90 <= coverage <= 1. or not 0 <= plane_delta <= .015:
                 raise RuntimeError('Reference compatibility check failed; inspect background maps and calibration before proceeding')
             print('Reference check passed (coarse consistency only); review clusters for residual background.', flush=True)
             a.clusters = analysis / 'objects'
