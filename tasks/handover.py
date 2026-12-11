@@ -390,6 +390,46 @@ class Handover:
                 return None, 'that is over the engine, where arm A is working: move the plate away from the engine'
         return q, F, G
 
+    def watch_q(self, c, q_seed):
+        """Lock-on goal: arm B's wrist camera aimed at the plate centre c (world, m), --watch-dist from it, from the
+        direction it already looks from (so a moving or turning plate gives small, smooth joint changes and the
+        camera roll stays as it is). Any plate tilt. Returns (q, '') or (None, why)."""
+        a = self.a
+        T_wc0 = self.tcp_world(q_seed) @ np.linalg.inv(self.T_c_tcp)
+        u = T_wc0[:3, 3] - c
+        n = np.linalg.norm(u)
+        if n < 1e-3:
+            return None, 'camera at the plate'
+        u /= n
+        z = -u
+        x = T_wc0[:3, 0] - z * (T_wc0[:3, 0] @ z)  # keep the camera roll
+        if np.linalg.norm(x) < 1e-3:
+            x = np.cross([0., 0, 1], z)
+        x /= np.linalg.norm(x)
+        T_wc = pg.make_T(np.column_stack([x, np.cross(z, x), z]), c + u * a.watch_dist)
+        G = T_wc @ self.T_c_tcp
+        lo, hi = self.box[[0, 2, 4]], self.box[[1, 3, 5]]
+        G[:3, 3] = np.clip(G[:3, 3], lo, hi)
+        top = self.wrist_top(G)
+        if top > a.max_wrist_z:  # lower the whole camera; the plate is then a bit off-centre, still in view
+            if top - a.max_wrist_z > a.follow_drop:
+                return None, f'plate too high to watch: lower it {(top - a.max_wrist_z) * 100:.0f} cm'
+            G[2, 3] -= top - a.max_wrist_z + .005
+        try:
+            q = self.ik_world(G, q_seed)
+        except ValueError as e:
+            return None, f'no IK to watch ({e})'
+        if np.max(np.abs(q - q_seed)) > a.max_jump:
+            return None, f'watching there needs a {np.degrees(np.max(np.abs(q - q_seed))):.0f} deg joint turn'
+        if self.use_a:
+            st = self.state()
+            st.update({f'{PREFIX}arm_b_joint{i}': float(v) for i, v in enumerate(q)})
+            if not self.boxes.clear(st):
+                return None, f'arm B would come within {a.arm_gap * 100:.0f} cm of arm A there'
+            if self.a_zone and self.b_in_zone(st):
+                return None, 'over the engine, where arm A is: move the plate away from the engine'
+        return q, ''
+
     # ------------------------------------------------------------------ controller
     def controller(self, cfg):
         c = FollowController(self.link.node, cfg, {})
@@ -842,19 +882,45 @@ class Handover:
             f'still {d["still_s"]:.1f} s, hand {d["hand"]}, fit {d["fit"]:.2f}, camera {d["cam_dist_m"] * 100:.0f} cm{extra}')
 
     def follow(self):
-        """Chase the plate at the standoff until it has been still for --still-s, held by one end."""
+        """Lock on to the plate and chase it until it has been still for --still-s, held by one end.
+
+        Two goals, chosen per tracker message:
+          grasp: gripper square to the plate face at --standoff (only when the plate is flat enough, < --max-tilt,
+                 with 5 deg hysteresis so it does not flip back and forth); needed before it comes in to grasp.
+          watch: otherwise (tilted, too far a turn, no IK): the camera stays aimed at the plate centre,
+                 --watch-dist away, from the side it already looks from. Any tilt or rotation.
+        The plate centre is smoothed (--watch-smooth), and a short tracker gap (< --hold-s) keeps the last goal
+        instead of braking, so the arm moves steadily instead of stop-and-go."""
         a, link = self.a, self.link
-        st = {'stamp': None, 'q': None, 'why': '', 'capped': ''}
+        st = {'stamp': None, 'q': None, 'why': '', 'capped': '', 'mode': 'watch', 'c': None}
 
         def goal_fn(q, t):
             d = link.plate()
-            if d is None:
-                return None
+            if d is None:  # tracker gap: keep the last goal for a moment, then stop where it is
+                return st['q'] if time.monotonic() - link.seen_t < a.hold_s else None
             if d['stamp'] != st['stamp']:
                 st['stamp'] = d['stamp']
-                r = self.target_q(d['T'], d['hand'], a.standoff, q, cap=True)
-                st['q'], st['why'] = (r[0], '') if r[0] is not None else (None, r[1])
-                st['capped'] = self.capped if r[0] is not None else ''
+                c = d['T'][:3, 3]
+                if st['c'] is None or np.linalg.norm(c - st['c']) > .15:  # first lock, or a jump: take it as is
+                    st['c'] = c.copy()
+                else:
+                    st['c'] = st['c'] + a.watch_smooth * (c - st['c'])
+                T = d['T'].copy()
+                T[:3, 3] = st['c']
+                limit = a.max_tilt - (0. if st['mode'] == 'grasp' else 5.)
+                if d['tilt_deg'] <= limit:
+                    r = self.target_q(T, d['hand'], a.standoff, q, cap=True)
+                else:
+                    r = (None, f'plate tilted {d["tilt_deg"]:.0f} deg (> {limit:.0f}): hold it flatter to be grasped')
+                if r[0] is not None:
+                    st.update(q=r[0], why='', capped=self.capped, mode='grasp')
+                else:
+                    w = self.watch_q(st['c'], q)
+                    st.update(why=r[1], capped='', mode='watch')
+                    if w[0] is not None:
+                        st['q'] = w[0]
+                    else:  # cannot watch from there either: keep the last goal
+                        st['why'] = r[1] + '; ' + w[1]
             return st['q']
 
         def done_fn(q, v, goal, t):
@@ -862,14 +928,15 @@ class Handover:
             if d is None:
                 self.status(None, 'follow')
                 return 'lost' if time.monotonic() - link.seen_t > a.lost_s else None
-            hint = st['why'] or (f'following from below; {st["capped"]}' if st['capped'] else '')
+            hint = (f'locked on, watching ({st["why"]})' if st['mode'] == 'watch' else
+                    f'following from below; {st["capped"]}' if st['capped'] else '')
             if not hint and d['still_s'] >= a.still_s and d['hand'] not in ('+x', '-x'):
                 hint = 'hold it by one END' if d['hand'] in ('side', 'under') else 'cannot tell where your hand is'
             if not hint and d['still_s'] >= a.still_s and d['fit'] < a.grasp_fit:
                 hint = f'outline fit {d["fit"]:.2f} < {a.grasp_fit}: turn the top face to the camera'
             self.status(d, 'follow', f' | {hint}' if hint else '')
             arrived = st['q'] is not None and np.max(np.abs(st['q'] - q)) < .01 and np.max(np.abs(v)) < .02
-            if (arrived and not st['capped'] and d['still_s'] >= a.still_s and d['hand'] in ('+x', '-x')
+            if (arrived and st['mode'] == 'grasp' and not st['capped'] and d['still_s'] >= a.still_s and d['hand'] in ('+x', '-x')
                     and d['fit'] >= a.grasp_fit and d['stamp'] == st['stamp']):
                 return 'still'
             return None
@@ -1443,6 +1510,12 @@ def main():
     # follow
     p.add_argument('--standoff', type=float, default=.18, help='fingertips to the plate face while following (m)')
     p.add_argument('--still-s', type=float, default=2.0)
+    p.add_argument('--watch-dist', type=float, default=.30,
+                   help='lock-on: camera this far from the plate centre while the plate is too tilted to grasp (m)')
+    p.add_argument('--watch-smooth', type=float, default=.5,
+                   help='0-1: share of each new plate position used (lower = smoother, slower)')
+    p.add_argument('--hold-s', type=float, default=.8,
+                   help='tracker gap shorter than this: keep going to the last goal instead of braking (s)')
     p.add_argument('--follow-mps', type=float, default=.12, help='TCP speed cap while following (m/s)')
     p.add_argument('--follow-vmax', type=float, default=.35, help='joint speed cap (rad/s)')
     p.add_argument('--follow-amax', type=float, default=.8)
@@ -1525,6 +1598,8 @@ def main():
         p.error('Invalid jaw parameters')
     if a.streamlined and not a.execute:
         p.error('--streamlined requires --execute')
+    if not 0 < a.watch_smooth <= 1 or not .15 <= a.watch_dist <= .45 or not 0 <= a.hold_s <= 2:
+        p.error('--watch-smooth 0-1, --watch-dist 0.15-0.45 m, --hold-s 0-2 s')
     if not 0 <= a.follow_drop <= .15:
         p.error('--follow-drop must be 0-0.15 m')
     try:
