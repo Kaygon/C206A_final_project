@@ -189,7 +189,7 @@ import rclpy  # noqa: E402
 from rclpy.qos import QoSProfile, ReliabilityPolicy  # noqa: E402
 from sensor_msgs.msg import JointState  # noqa: E402
 
-from control.follow_controller import servo_step  # noqa: E402
+from control.follow_controller import drain, servo_step  # noqa: E402
 
 
 class DualController(FollowController):
@@ -261,6 +261,7 @@ class DualController(FollowController):
                 self.request_arm(arm, 'external-control/start', {'controlledBy': 'rosJazzy', 'streamType': 'joints'})
                 started.append(arm)
             self.active = True
+            drain(self.node, .04, 400)  # the start requests take time: fresh feedback of both arms before the 1st check
             start = previous = time.monotonic()
             rec = {'arm_a': collections.deque([(start, qa.copy())]), 'arm_b': collections.deque([(start, qb.copy())])}
             hb, tick = self.hold_before, 0
@@ -270,7 +271,7 @@ class DualController(FollowController):
                 if dt > .05:
                     raise RuntimeError('Streaming loop missed 50 ms deadline')
                 previous = now
-                rclpy.spin_once(self.node, timeout_sec=0)
+                drain(self.node)
                 for arm in rec:
                     while len(rec[arm]) > 1 and now - rec[arm][0][0] > self.track_lag_s:
                         rec[arm].popleft()

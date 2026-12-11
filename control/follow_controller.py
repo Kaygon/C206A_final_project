@@ -20,6 +20,20 @@ from sensor_msgs.msg import JointState
 from tasks.full_place import PlaceController
 
 
+def drain(node, budget_s=.002, max_n=48):
+    """Handle the waiting callbacks, not just one. rclpy.spin_once runs ONE callback, but tasks.handover has ~18
+    feedback subscriptions at 200 Hz on this node (each controller keeps its own: arm B, arm A, both arms) plus
+    /joint_states and the tracker. One callback per 5 ms tick let some of them go > 0.3 s without an update, and
+    after the external-control start request(s) the first tick saw stale feedback: 'Stale gripper feedback arm_a',
+    'Stale external joint feedback arm_a', 'Missing/stale hardware joint feedback' (12/11 runs). Bounded by
+    budget_s so the loop keeps its 5 ms tick."""
+    end = time.monotonic() + budget_s
+    for _ in range(max_n):
+        rclpy.spin_once(node, timeout_sec=0)
+        if time.monotonic() >= end:
+            break
+
+
 def servo_step(q, v, goal, dt, vmax, amax, kp):
     """One tick of the follower. q, v, goal (6,) -> (q_next, v_next). Pure, for tests."""
     err = goal - q
@@ -57,6 +71,7 @@ class FollowController(PlaceController):
         try:
             self.active = True
             self.request('external-control/start', {'controlledBy': 'rosJazzy', 'streamType': 'joints'})
+            drain(self.node, .04, 400)  # fresh feedback after the start request, before the first check
             start = previous = time.monotonic()
             recent = collections.deque([(start, q.copy())])
             hb = self.hold_before
@@ -66,7 +81,7 @@ class FollowController(PlaceController):
                 if dt > .05:
                     raise RuntimeError('Streaming loop missed 50 ms deadline')
                 previous = now
-                rclpy.spin_once(self.node, timeout_sec=0)
+                drain(self.node)
                 while len(recent) > 1 and now - recent[0][0] > self.track_lag_s:
                     recent.popleft()
                 self.verify(np.array([r[1] for r in recent]), initial=t < min(hb, 1.))
@@ -154,7 +169,7 @@ class FollowController(PlaceController):
                 if now - previous > .05:
                     raise RuntimeError('Streaming deadline missed')
                 previous = now
-                rclpy.spin_once(self.node, timeout_sec=0)
+                drain(self.node)
                 qa, ga = self.snapshot('arm_a')
                 ra, rg = self.reference('arm_a')
                 qb, g = self.snapshot('arm_b')
