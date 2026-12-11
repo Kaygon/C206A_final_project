@@ -38,6 +38,10 @@ NOT checked against the table, engine or a person. Hold the E-stop.
   python -u -m tasks.handover --execute
   python -u -m tasks.handover --execute --hand                    # cover in your hand: ignore marks on the table
   python -u -m tasks.handover --execute --look-at 900 800 450     # skip the search: look there (world mm)
+  python -u -m tasks.handover --execute --hand --streamlined --max-wrist-z 0.92
+      # like tasks.full_grasp --streamlined: one START, then search/follow/approach/close without Enter;
+      # jaw defaults are Chaewon's measured --close-target 0.82 --contact-window 0.83 0.90 --gripper-speed 0.1.
+      # Plate held too high: arm B still follows (up to --follow-drop below), but only grasps once it is lower.
 """
 import argparse
 import glob
@@ -269,17 +273,26 @@ def find_person(P, a, scene, joints, urdf, out_dir, cam):
         near = C[np.linalg.norm(C - tip, axis=1) < 0.08]
         cd = {'n': len(C), 'tip': tip, 'target': near.mean(0), 'touches_edge': bool(inner.min() < 0.05),
               'label': k, 'plate': None}
+        fixed = [xy for xy in getattr(a, 'ignore_xy', []) if np.linalg.norm(cd['target'][:2] - xy) < a.ignore_r]
+        if fixed:  # a known fixed thing (corner, mounted object): it showed up as "plate seen" in every run
+            say(f'  (skipping a cluster at x {cd["target"][0] * 1000:.0f} y {cd["target"][1] * 1000:.0f} mm: '
+                f'--ignore-xy {fixed[0][0] * 1000:.0f},{fixed[0][1] * 1000:.0f})')
+            continue
         # is the plate itself visible at the tip? (a flat ~98 x 74 mm patch in the raw points there)
         T_pl, info = pg.find_flat_plate(P[np.linalg.norm(P - tip, axis=1) < 0.15], cam)
         if T_pl is not None:
             cd['plate'], cd['target'] = info, T_pl[:3, 3]
         cands.append(cd)
-    # a plate-like cluster first; a cluster far bigger than a hand + plate is a parked arm that the robot mask
-    # missed, so it goes last; then the bigger one
-    cands.sort(key=lambda c: (c['plate'] is None, c['n'] > a.max_cluster_cm3, -c['n']))
+    # a cluster far bigger than a hand + plate is a parked arm that the robot mask missed: last, even when a
+    # flat patch at its tip looks like a plate (parked arm A did, 1680-2068 cm^3). Then plate-like first, then bigger.
+    cands.sort(key=lambda c: (c['n'] > a.max_cluster_cm3, c['plate'] is None, -c['n']))
     try:
         col = np.array([PALETTE[l % len(PALETTE)] if l >= 0 else [90, 90, 90] for l in labels], np.uint8)
-        write_ply(out_dir / 'search_clusters.ply', V, col)
+        k = 0
+        while (out_dir / f'search_clusters_{k}.ply').exists():  # one file per snapshot (was: File exists)
+            k += 1
+        write_ply(out_dir / f'search_clusters_{k}.ply', V, col)
+        find_person.last_ply = out_dir / f'search_clusters_{k}.ply'
     except Exception as e:
         say(f'  (could not save search_clusters.ply: {e})')
     return cands
@@ -329,10 +342,13 @@ class Handover:
     def ik_world(self, T_w_tcp, seed):
         return self.planner.ik(self.T_bw @ T_w_tcp, seed)
 
-    def target_q(self, T_p, side, standoff, q_seed, offset=None, check_a=True):
+    def target_q(self, T_p, side, standoff, q_seed, offset=None, check_a=True, cap=False):
         """Joint goal that puts the TCP `standoff` (m) out from the plate face along its normal, jaws across the
-        plate (on the free half when the hand end is known). Returns (q, F world, G world grasp) or (None, why)."""
+        plate (on the free half when the hand end is known). Returns (q, F world, G world grasp) or (None, why).
+        cap=True (following only): a plate held too high still gets a goal, lowered by up to --follow-drop so the
+        wrist stays under --max-wrist-z; self.capped then says why it will not grasp from there ('' otherwise)."""
         a = self.a
+        self.capped = ''
         tilt = np.degrees(np.arccos(np.clip(T_p[2, 2], -1, 1)))
         if tilt > a.max_tilt:
             return None, f'plate tilted {tilt:.0f} deg (> {a.max_tilt:.0f}): hold it flatter'
@@ -349,9 +365,16 @@ class Handover:
         top = self.wrist_top(F)
         if top > a.max_wrist_z:
             over = top - a.max_wrist_z
-            return None, (f'wrist would go {over * 100:.0f} cm above the overhead limit ({a.max_wrist_z * 1000:.0f} mm): '
-                          f'lower the plate to at most {(T_p[2, 3] - over - a.table_z) * 100:.0f} cm above the table '
-                          f'(now {(T_p[2, 3] - a.table_z) * 100:.0f} cm)')
+            why = (f'wrist would go {over * 100:.0f} cm above the overhead limit ({a.max_wrist_z * 1000:.0f} mm): '
+                   f'lower the plate to at most {(T_p[2, 3] - over - a.table_z) * 100:.0f} cm above the table '
+                   f'(now {(T_p[2, 3] - a.table_z) * 100:.0f} cm)')
+            if not cap or over + .005 > a.follow_drop:
+                return None, why + (' (too high even to follow)' if cap else '')
+            # follow from below: same direction, just lower, so the wrist camera keeps the plate in view
+            F[:3, 3] -= np.array([0., 0., over + .005])
+            if F[2, 3] < lo[2]:
+                return None, why + ' (too high even to follow)'
+            self.capped = why
         try:
             q = self.ik_world(F, q_seed)
         except ValueError as e:
@@ -406,13 +429,20 @@ class Handover:
         self.c.acquire()
         return self.c.reference('arm_b')
 
+    def b_path_problem(self, qs, every=None):
+        """Arm B joint path vs arm A and the overhead frame (every link, every sample on the way, not only the
+        wrist at the goal). Text, or None if clear."""
+        if not self.use_a or self.c is None:
+            return None
+        st = self.state()
+        kw = {} if every is None else {'every': every}
+        return (self.boxes.path_problem(np.asarray(qs), 'arm_b', st, **kw) or
+                self.boxes.ceiling_problem(np.asarray(qs), 'arm_b', st, self.a.frame_margin, **kw))
+
     def check_b_path(self, qs):
-        if self.use_a:
-            st = self.state()
-            pr = self.boxes.path_problem(np.asarray(qs), 'arm_b', st) or \
-                self.boxes.ceiling_problem(np.asarray(qs), 'arm_b', st, self.a.frame_margin)
-            if pr:
-                raise RuntimeError(pr)
+        pr = self.b_path_problem(qs)
+        if pr:
+            raise RuntimeError(pr)
 
     def move_traj(self, traj, scale=1.):
         self.link.spin(.3)
@@ -742,6 +772,12 @@ class Handover:
             problems.append(f'joint travel {travel:.0f} deg')
         if z_path.min() < a.table_z + .10:
             problems.append(f'TCP goes down to {(z_path.min() - a.table_z) * 1000:.0f} mm above the table')
+        if not problems:
+            # The same check move_traj runs after Enter, done now so a view whose path swings a link into the
+            # frame (forearm / wrist_2 at 16-49 % of the move in the 12/11 runs) is skipped, not a STOP.
+            pr = self.b_path_problem(traj.q)
+            if pr:
+                problems.append(pr)
         return traj, travel, problems
 
     def wait_lock(self, seconds):
@@ -776,7 +812,7 @@ class Handover:
     def follow(self):
         """Chase the plate at the standoff until it has been still for --still-s, held by one end."""
         a, link = self.a, self.link
-        st = {'stamp': None, 'q': None, 'why': ''}
+        st = {'stamp': None, 'q': None, 'why': '', 'capped': ''}
 
         def goal_fn(q, t):
             d = link.plate()
@@ -784,8 +820,9 @@ class Handover:
                 return None
             if d['stamp'] != st['stamp']:
                 st['stamp'] = d['stamp']
-                r = self.target_q(d['T'], d['hand'], a.standoff, q)
+                r = self.target_q(d['T'], d['hand'], a.standoff, q, cap=True)
                 st['q'], st['why'] = (r[0], '') if r[0] is not None else (None, r[1])
+                st['capped'] = self.capped if r[0] is not None else ''
             return st['q']
 
         def done_fn(q, v, goal, t):
@@ -793,13 +830,15 @@ class Handover:
             if d is None:
                 self.status(None, 'follow')
                 return 'lost' if time.monotonic() - link.seen_t > a.lost_s else None
-            hint = st['why']
+            hint = st['why'] or (f'following from below; {st["capped"]}' if st['capped'] else '')
             if not hint and d['still_s'] >= a.still_s and d['hand'] not in ('+x', '-x'):
                 hint = 'hold it by one END' if d['hand'] in ('side', 'under') else 'cannot tell where your hand is'
+            if not hint and d['still_s'] >= a.still_s and d['fit'] < a.grasp_fit:
+                hint = f'outline fit {d["fit"]:.2f} < {a.grasp_fit}: turn the top face to the camera'
             self.status(d, 'follow', f' | {hint}' if hint else '')
             arrived = st['q'] is not None and np.max(np.abs(st['q'] - q)) < .01 and np.max(np.abs(v)) < .02
-            if (arrived and d['still_s'] >= a.still_s and d['hand'] in ('+x', '-x') and d['fit'] >= a.grasp_fit
-                    and d['stamp'] == st['stamp']):
+            if (arrived and not st['capped'] and d['still_s'] >= a.still_s and d['hand'] in ('+x', '-x')
+                    and d['fit'] >= a.grasp_fit and d['stamp'] == st['stamp']):
                 return 'still'
             return None
 
@@ -1392,9 +1431,20 @@ def main():
     p.add_argument('--grasp-offset', type=float, default=.015, help='grasp this far from the centre, away from the hand')
     p.add_argument('--insertion', type=float, default=.007, help='fingertips below the face (same as the table pick)')
     p.add_argument('--max-opening', type=float, default=.080)
-    p.add_argument('--close-target', type=float, default=.80)
-    p.add_argument('--contact-window', type=float, nargs=2, default=[.81, .91])
+    # jaw values measured on the cover by Chaewon (tasks.full_grasp / tasks.pick_and_place)
+    p.add_argument('--close-target', type=float, default=.82)
+    p.add_argument('--contact-window', type=float, nargs=2, default=[.83, .90])
     p.add_argument('--gripper-speed', type=float, default=.1)
+    p.add_argument('--streamlined', action='store_true',
+                   help='like tasks.full_grasp --streamlined: type START once; then search moves, follow, approach '
+                        'and close run without Enter. "Let go" + Enter after the close still applies.')
+    p.add_argument('--follow-drop', type=float, default=.10,
+                   help='plate held too high: arm B still follows, up to this far (m) below the usual pose to keep '
+                        'the wrist under --max-wrist-z. It never grasps from there: lower the plate.')
+    p.add_argument('--ignore-xy', nargs='*', default=['40,75', '992,1680', '1516,1100', '290,680'],
+                   metavar='X,Y', help='world mm of fixed things the search keeps taking for a hand (table corner, '
+                   'fixed objects). Give --ignore-xy with nothing to use none.')
+    p.add_argument('--ignore-r', type=float, default=.10, help='radius around each --ignore-xy (m)')
     p.add_argument('--release-wait', type=float, default=0., help='s to wait for you to let go instead of Enter')
     p.add_argument('--measure-s', type=float, default=4.)
     p.add_argument('--max-hand-tilt', type=float, default=8.)
@@ -1435,8 +1485,17 @@ def main():
     a = p.parse_args()
     if a.execute and not sys.stdin.isatty():
         p.error('Physical execution requires an interactive terminal')
-    if not a.close_target <= a.contact_window[0] <= a.contact_window[1] < .99:
+    if not 0 <= a.close_target <= a.contact_window[0] <= a.contact_window[1] < .99 or not 0 < a.gripper_speed <= .2:
         p.error('Invalid jaw parameters')
+    if a.streamlined and not a.execute:
+        p.error('--streamlined requires --execute')
+    if not 0 <= a.follow_drop <= .15:
+        p.error('--follow-drop must be 0-0.15 m')
+    try:
+        a.ignore_xy = [np.array([float(v) for v in s.split(',')]) / 1000 for s in a.ignore_xy]
+        assert all(len(v) == 2 for v in a.ignore_xy)
+    except (ValueError, AssertionError):
+        p.error('--ignore-xy takes X,Y pairs in mm, e.g. --ignore-xy 40,75 992,1680')
     a.urdf = str(Path(a.urdf).resolve())
     limits = MotionLimits(a.velocity, a.acceleration, 1.)
     model = RobotKinematics(a.urdf, 'arm_b_base', 'arm_b_tcp')
@@ -1530,6 +1589,11 @@ def main():
             return
         if a.execute:  # from here the place planner treats the cover as handed over (no table views, nothing learned)
             ho.alive()
+        if a.streamlined:
+            say('\nSTREAMLINED: START lets arm B search for you, follow the plate, come in and close WITHOUT more '
+                'Enter prompts (Enter during follow/approach still stops it). After the close you still confirm '
+                'that you let go. Hold the plate up now, top face to the robot, by one END. Hand on the E-stop.')
+            gate(node, 'START')
 
         # 3. search
         for attempt in range(3):
@@ -1562,7 +1626,7 @@ def main():
                         f'({a.search_min_h * 100:.0f}-{a.search_max_h * 100:.0f} cm above the table) and wait.')
                     link.spin(5.)
                     continue
-                say(f'  saved {out_dir / "search_clusters.ply"} (open in RViz/MeshLab to check)')
+                say(f'  saved {getattr(find_person, "last_ply", out_dir)} (open in RViz/MeshLab to check)')
                 targets = [cd['target'] for cd in cands[:2]]
             locked = None
             for target in targets:
@@ -1572,8 +1636,9 @@ def main():
                 q_now, _ = c.snapshot('arm_b')
                 dist_used, elev_used = a.look_distance, a.look_elevation
                 traj, travel, problems = ho.look_plan(target, q_now)
-                if problems and all(p.startswith('wrist rises') for p in problems):
-                    # only the overhead beam is in the way: a closer or flatter (lower) camera view before giving up
+                if problems and all(p.startswith('wrist rises') or 'overhead frame' in p or 'other arm' in p
+                                    for p in problems):
+                    # only the overhead frame (or arm A) is in the way: a closer or flatter (lower) camera view
                     for d2, e2 in ((.34, a.look_elevation), (.30, a.look_elevation), (.27, a.look_elevation),
                                    (.34, 30.), (.30, 30.), (.27, 30.)):
                         if d2 > a.look_distance:
@@ -1598,7 +1663,8 @@ def main():
                     say('READ ONLY (no --execute): not moving.')
                     raise SystemExit(0)
                 say('Arm B will turn its camera towards your hand.')
-                gate(node, '')
+                if not a.streamlined:
+                    gate(node, '')
                 ho.move_traj(traj)
                 say('Looking for the plate (SAM3 + tracker)...')
                 locked = ho.wait_lock(12.)
@@ -1619,9 +1685,10 @@ def main():
         say(f'Plate found: hand {d["hand"]}, tilt {d["tilt_deg"]:.0f} deg, camera {d["cam_dist_m"] * 100:.0f} cm away.')
         if not a.execute:
             q_now, _ = c.snapshot('arm_b')
-            r = ho.target_q(d['T'], d['hand'], a.standoff, q_now)
+            r = ho.target_q(d['T'], d['hand'], a.standoff, q_now, cap=True)
             say('Follow target: ' + ('joint (deg) ' + str(np.round(np.degrees(r[0]), 1).tolist()) if r[0] is not None
-                                     else 'not reachable: ' + r[1]))
+                                     else 'not reachable: ' + r[1])
+                + (f' (following from below, no grasp: {ho.capped})' if r[0] is not None and ho.capped else ''))
             say('READ ONLY (no --execute): not moving.')
             return
 
@@ -1634,7 +1701,8 @@ def main():
                 raise SystemExit(f'Arm A cannot get above the seat: {e}. Run with --arm-a off.')
         say('\n=== follow: arm B keeps its distance and follows the plate. Hold it by one END, top face to the robot. '
             f'Hold still {a.still_s:.0f} s and it comes to take it. Enter stops the arm.')
-        gate(node, '')
+        if not a.streamlined:
+            gate(node, '')
         searches = 0
         while True:
             res, q = ho.follow()
