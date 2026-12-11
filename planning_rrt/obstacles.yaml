@@ -71,15 +71,16 @@ obstacles:
     xyz: [0.0, 0.0, 0.0]
     rpy_deg: [0, 0, 0]
     size: [0.100, 0.160, 0.100]
-  # Mount: guessed as a vertical post from the table up to the camera.
+  # Mount: a vertical post from the table up to the camera, 120 mm
+  # guessed + 80 mm on each horizontal side = 280 x 280 mm.
   # The calibrated camera position is world (0.125, 1.555, 0.692).
   - name: overview_camera_mount
-    UNMEASURED: true
+    # enlarged conservative, not measured, Leo 2026-12-10
     type: box
     frame: world
     xyz: [0.125, 1.555, 0.400]
     rpy_deg: [0, 0, 0]
-    size: [0.120, 0.120, 0.700]
+    size: [0.280, 0.280, 0.700]
 
   # ---- Shelving ---------------------------------------------------------
   # DISABLED: I do not know where the shelving is, so no position can be
@@ -104,7 +105,8 @@ obstacles:
   # Box = these + 10 mm for slide, rounded up:
   # x -50..+50, y -70..+70, z -20..+30 mm.
   - name: held_part
-    UNMEASURED: true
+    # conservative: cover 101 x 76 x 13.2 mm + slide margin, checked by
+    # Leo 2026-12-10
     enabled: false
     type: box
     frame: arm_b_tcp
@@ -122,7 +124,7 @@ obstacles:
   # yet: 94 mm used (ZED X Mini width from memory, no datasheet).
   # Each side + 12 mm for the CAD / hand-eye disagreement.
   - name: arm_b_camera_body
-    UNMEASURED: true
+    # conservative, checked by Leo 2026-12-10
     type: box
     frame: arm_b_wrist_camera_camera_center
     xyz: [0.003, 0.0, 0.0]
@@ -136,23 +138,24 @@ obstacles:
   # connector 22 mm behind the plate (-z).
   # Box: x +-30, y -130..0, z -40..+20 mm. The cable is NOT covered.
   - name: arm_b_camera_bracket
-    UNMEASURED: true
+    # conservative, checked by Leo 2026-12-10
     type: box
     frame: arm_b_tool0
     xyz: [0.0, -0.065, -0.010]
     rpy_deg: [0, 0, 0]
     size: [0.060, 0.130, 0.060]
+  # Arm A: same ZED X Mini and bracket as arm B, same boxes.
   - name: arm_a_camera_body
-    UNMEASURED: true
+    # conservative, checked by Leo 2026-12-10
     type: box
     frame: arm_a_wrist_camera_camera_center
-    xyz: [0.0, 0.0, 0.0]
+    xyz: [0.003, 0.0, 0.0]
     rpy_deg: [0, 0, 0]
-    size: [0.045, 0.100, 0.040]
+    size: [0.075, 0.120, 0.064]
   - name: arm_a_camera_bracket
-    UNMEASURED: true
+    # conservative, checked by Leo 2026-12-10
     type: box
     frame: arm_a_tool0
-    xyz: [0.0, -0.055, 0.020]
+    xyz: [0.0, -0.065, -0.010]
     rpy_deg: [0, 0, 0]
-    size: [0.060, 0.130, 0.070]
+    size: [0.060, 0.130, 0.060]
