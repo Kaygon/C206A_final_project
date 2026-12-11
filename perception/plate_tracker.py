@@ -105,7 +105,13 @@ class PlateTracker(Node):
 
     # ------------------------------------------------------------------ helpers
     def lookup(self, frame, stamp):
-        return T_of(self.buf.lookup_transform(WORLD, frame, Time.from_msg(stamp), timeout=Duration(seconds=0.1)))
+        try:
+            return T_of(self.buf.lookup_transform(WORLD, frame, Time.from_msg(stamp), timeout=Duration(seconds=0.1)))
+        except Exception as e:
+            # the cloud is a few ms newer than the newest joint/TF data: use the newest transform (slow arm)
+            if 'future' not in str(e):
+                raise
+            return T_of(self.buf.lookup_transform(WORLD, frame, Time(), timeout=Duration(seconds=0.1)))
 
     def pose_at(self, t):
         """Tracked pose nearest to time t (s), or None."""

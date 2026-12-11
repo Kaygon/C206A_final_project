@@ -273,7 +273,9 @@ def find_person(P, a, scene, joints, urdf, out_dir, cam):
         if T_pl is not None:
             cd['plate'], cd['target'] = info, T_pl[:3, 3]
         cands.append(cd)
-    cands.sort(key=lambda c: (c['plate'] is None, -c['n']))  # a cluster that shows a plate first
+    # a plate-like cluster first; a cluster far bigger than a hand + plate is a parked arm that the robot mask
+    # missed, so it goes last; then the bigger one
+    cands.sort(key=lambda c: (c['plate'] is None, c['n'] > a.max_cluster_cm3, -c['n']))
     try:
         col = np.array([PALETTE[l % len(PALETTE)] if l >= 0 else [90, 90, 90] for l in labels], np.uint8)
         write_ply(out_dir / 'search_clusters.ply', V, col)
@@ -343,8 +345,12 @@ class Handover:
         lo, hi = self.box[[0, 2, 4]], self.box[[1, 3, 5]]
         if np.any(p < lo) or np.any(p > hi):
             F[:3, 3] = np.clip(p, lo, hi)  # stay inside the box; the camera may lose the plate if you go further
-        if self.wrist_top(F) > a.max_wrist_z:
-            return None, 'wrist would go above the overhead beam: lower the plate'
+        top = self.wrist_top(F)
+        if top > a.max_wrist_z:
+            over = top - a.max_wrist_z
+            return None, (f'wrist would go {over * 100:.0f} cm above the overhead limit ({a.max_wrist_z * 1000:.0f} mm): '
+                          f'lower the plate to at most {(T_p[2, 3] - over - a.table_z) * 100:.0f} cm above the table '
+                          f'(now {(T_p[2, 3] - a.table_z) * 100:.0f} cm)')
         try:
             q = self.ik_world(F, q_seed)
         except ValueError as e:
@@ -688,8 +694,9 @@ class Handover:
         if res != 'done':
             raise RuntimeError(f'{what} stopped: {res}')
 
-    def look_plan(self, target, q0):
+    def look_plan(self, target, q0, dist=None):
         a = self.a
+        dist = a.look_distance if dist is None else dist
         base = self.T_wb[:3, 3]
         h = base[:2] - target[:2]
         h = h / max(np.linalg.norm(h), 1e-6)
@@ -703,7 +710,7 @@ class Handover:
         for k in range(12):
             ang = np.radians(30 * ((k + 1) // 2) * (1 if k % 2 else -1)) if k else 0.
             x = np.cos(ang) * x0 + np.sin(ang) * np.cross(z, x0)
-            T_wc = pg.make_T(np.column_stack([x, np.cross(z, x), z]), target + u * a.look_distance)
+            T_wc = pg.make_T(np.column_stack([x, np.cross(z, x), z]), target + u * dist)
             goal = T_wc @ self.T_c_tcp
             for seed in seeds:
                 try:
@@ -1342,6 +1349,8 @@ def main():
     p.add_argument('--background-m', type=float, default=.02)
     p.add_argument('--search-min-h', type=float, default=.12, help='m above the table')
     p.add_argument('--search-max-h', type=float, default=.70)
+    p.add_argument('--max-cluster-cm3', type=int, default=1000,
+                   help='search clusters bigger than this (cm^3) are ranked last: a parked arm, not a hand')
     p.add_argument('--robot-tol', type=float, default=.04)
     p.add_argument('--min-voxels', type=int, default=40)
     p.add_argument('--overview-topic', default='/overview_camera/zed_node/point_cloud/cloud_registered')
@@ -1554,8 +1563,18 @@ def main():
                 # the feedback age limit. Process pending callbacks before reading.
                 link.spin(.3)
                 q_now, _ = c.snapshot('arm_b')
+                dist_used = a.look_distance
                 traj, travel, problems = ho.look_plan(target, q_now)
-                say(f'Camera {a.look_distance * 100:.0f} cm from x {target[0] * 1000:.0f} y {target[1] * 1000:.0f} '
+                if problems and all(p.startswith('wrist rises') for p in problems):
+                    # only the overhead beam is in the way: come closer (lower camera) before giving up
+                    for d2 in (.34, .30, .27):
+                        if d2 >= a.look_distance:
+                            continue
+                        t2, tr2, pr2 = ho.look_plan(target, q_now, d2)
+                        if not pr2:
+                            traj, travel, problems, dist_used = t2, tr2, pr2, d2
+                            break
+                say(f'Camera {dist_used * 100:.0f} cm from x {target[0] * 1000:.0f} y {target[1] * 1000:.0f} '
                     f'z {target[2] * 1000:.0f} mm: joint move {traj.time[-1]:.1f} s, largest joint travel {travel:.0f} deg. '
                     'NOT collision checked.')
                 if problems:
