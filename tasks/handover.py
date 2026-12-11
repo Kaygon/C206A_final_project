@@ -9,9 +9,9 @@ while arm A takes the seat picture.
      engine -> clusters (her DBSCAN) = your arm; a flat ~98 x 74 mm patch at its tip = the plate. (Her taught
      4-pose scan as a second try with --scout-session.) Arm B points its wrist camera there (Enter); SAM3 +
      perception.plate_tracker confirm it is the cover and that it is held.
-  3. BOTH ARMS: arm B follows the plate at --standoff (18 cm, Enter starts, Enter stops) while arm A goes above
-     the engine, takes the seat picture and the match runs in the background (tasks/seat_job.py). Arm B may not
-     enter the engine zone (--zone-r 30 cm) while arm A works there.
+  3. ARM A FIRST, ALONE: camera above the engine, seat picture (the match runs in the background); it waits there.
+     Then ARM B ALONE follows the plate at --standoff (18 cm, Enter starts, Enter stops); arm A does not move
+     while arm B follows. Arm B may not enter the engine zone (--zone-r 30 cm) while arm A is there.
   4. plate still 2 s, held by one END -> arm B approaches to 6 cm (a move > 15 mm -> back to following), straight
      in, close
   5. "let go" + Enter -> first grip estimate (arm B's camera), back out 8 cm
@@ -621,6 +621,29 @@ class Handover:
                                           [self.c.snapshot('arm_b')[0]], 'above the seat')
         say(f'  arm A: {info}')
         return stage_curve(traj, 0, 1.)
+
+    def seat_first(self, out_dir, timeout=60.):
+        """Arm A alone (arm B holds still): camera above the engine, seat picture, then arm A STAYS there for the
+        grip check. Arm B follows and grasps afterwards on its own, so arm A is never streamed at the same time as
+        a following arm B. The seat match keeps running in the background. Raises on failure."""
+        seat = np.r_[self.seat_xy, self.seat_z]
+        traj, _, info = self.a_view_plan(seat, self.a_dirs(self.seat_xy), self.a.seat_view_dist,
+                                         [self.c.snapshot('arm_b')[0]], 'above the seat')
+        say(f'  arm A: {info}')
+        self.a_move(traj)
+        self.a_zone = True  # from here arm B keeps out of the engine zone
+        self.start_seat_job(out_dir)
+        say('Arm A: seat picture...')
+        end = time.monotonic() + timeout
+        while self.seat_job.poll() is None and not self.seat_job_state().get('captured'):
+            if time.monotonic() > end:
+                raise RuntimeError(f'arm A took no seat picture in {timeout:.0f} s')
+            self.link.spin(.3)
+        if self.seat_job.poll() not in (None, 0) and not self.seat_job_state().get('captured'):
+            raise RuntimeError('seat picture failed: ' + str(self.seat_job_state().get('message')))
+        say('  seat picture taken; the match runs in the background. Arm A waits above the engine for the grip check.')
+        self.link.spin(.3)
+        set_state(self.c, self.state())  # arm B's controller: arm A's new pose is the reference now
 
     def start_seat_job(self, out_dir):
         """Arm A has arrived above the engine: seat picture + match in the background (low priority)."""
@@ -1552,7 +1575,8 @@ def main():
         # 2. seat
         parallel = a.arm_a != 'off'
         if parallel:
-            say('Parallel mode: arm A will take the seat picture while arm B works on the plate.')
+            say('Arm A takes the seat picture first and waits above the engine; then arm B follows and grasps on '
+                'its own; then arm A measures the grip.')
         if a.execute and not a.skip_seat and not parallel:
             run([py, '-u', '-m', 'tasks.look_at_cover', '--target', 'engine', '--execute', '--velocity', '.15'],
                 'camera above the engine')
@@ -1590,10 +1614,23 @@ def main():
         if a.execute:  # from here the place planner treats the cover as handed over (no table views, nothing learned)
             ho.alive()
         if a.streamlined:
-            say('\nSTREAMLINED: START lets arm B search for you, follow the plate, come in and close WITHOUT more '
+            say('\nSTREAMLINED: START lets arm A take the seat picture (it then waits above the engine), and arm B '
+                'search for you, follow the plate, come in and close WITHOUT more '
                 'Enter prompts (Enter during follow/approach still stops it). After the close you still confirm '
                 'that you let go. Hold the plate up now, top face to the robot, by one END. Hand on the E-stop.')
             gate(node, 'START')
+        # Arm A first, alone: seat picture, then it waits above the engine for the grip check. Arm B never
+        # follows while arm A moves (the paired stream is where the stale-feedback stops happened).
+        if parallel and a.execute and not a.skip_seat:
+            say('\n=== arm A: camera above the engine for the seat picture (arm B holds still)')
+            if not a.streamlined:
+                gate(node, '')
+            try:
+                ho.seat_first(out_dir)
+            except RuntimeError as e:
+                if 'stopped' in str(e).lower() or 'stale' in str(e).lower() or 'deadline' in str(e).lower():
+                    raise
+                raise SystemExit(f'Arm A cannot take the seat picture: {e}. Run with --arm-a off.')
 
         # 3. search
         for attempt in range(3):
@@ -1693,12 +1730,7 @@ def main():
             return
 
         # 4/5. follow until still, approach, insert, close
-        if parallel and a.execute and not a.skip_seat:
-            try:
-                ho.pending_a = ho.plan_a_to_seat()
-                ho.a_zone = True
-            except RuntimeError as e:
-                raise SystemExit(f'Arm A cannot get above the seat: {e}. Run with --arm-a off.')
+        # (arm A already took the seat picture and waits above the engine: arm B follows on its own)
         say('\n=== follow: arm B keeps its distance and follows the plate. Hold it by one END, top face to the robot. '
             f'Hold still {a.still_s:.0f} s and it comes to take it. Enter stops the arm.')
         if not a.streamlined:
