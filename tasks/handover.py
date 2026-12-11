@@ -597,7 +597,10 @@ class Handover:
         self.seat_job_file = out_dir / 'seat_job.yaml'
         self.seat_job = subprocess.Popen([sys.executable, '-m', 'tasks.seat_job', '--camera', 'arm_a_wrist_camera',
                                           '--out', str(self.seat_job_file), '--max-match-mm', str(self.a.max_match_mm)],
-                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                         env={**os.environ, 'OMP_NUM_THREADS': '1', 'OPENBLAS_NUM_THREADS': '1',
+                                              'MKL_NUM_THREADS': '1'},
+                                         preexec_fn=lambda: os.nice(19))  # never steal CPU from the 200 Hz arm loop
 
     def seat_job_state(self):
         try:
