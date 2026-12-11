@@ -249,6 +249,8 @@ class LiveGrasp(Sam3LiveCloud):
         # See the centre: camera image with SAM3's outline (green), the centre from the outline (magenta +),
         # the old centre from the depth points alone (grey x) and the planned grasp line (cyan).
         self.centre_pub = self.create_publisher(ROSImage, '/sam3/arm_b/centroid', 1)
+        # ... also written to a file each frame, to open in VS Code (no display needed); '' = off
+        self.declare_parameter('centroid_image', str(self.output_dir / 'centroid_latest.png'))
         self.pipeline = GraspPipeline(boundary=BoundaryExtractor(float(self.get_parameter('outline_band_mm').value)))
         self.mesh_model = RobotiqMeshModel(self.get_parameter('urdf').value)
         self.frame_id = 'arm_b_wrist_camera_left_camera_frame'
@@ -300,6 +302,16 @@ class LiveGrasp(Sam3LiveCloud):
         msg = self.bridge.cv2_to_imgmsg(img, encoding='rgb8')
         msg.header = Header(stamp=header.stamp, frame_id='arm_b_wrist_camera_left_camera_frame_optical')
         self.centre_pub.publish(msg)
+        path = self.get_parameter('centroid_image').value
+        if path:
+            try:
+                path = Path(path).expanduser()
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_name('.' + path.name)
+                cv2.imwrite(str(tmp), cv2.cvtColor(img, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_PNG_COMPRESSION, 1])
+                tmp.replace(path)  # whole file at once: a viewer never reads half an image
+            except Exception as exc:
+                self.get_logger().warn(f'centroid image not written: {exc}', throttle_duration_sec=30.0)
 
     def plan_observation(self, header, xyz, rgb, object_xyz, object_rgb, P, mask, stamp, image=None):
         """Plan from one capture; publish only camera-frame diagnostic hypotheses.
