@@ -26,6 +26,7 @@ def swap_name(k):
 def arm_a_controller(node, cfg):
     """FollowController that moves the REAL arm A (its 'arm_b' is arm A). Set .frozen with set_state()."""
     c = FollowController(node, {'arm_a': cfg['arm_b'], 'arm_b': cfg['arm_a']}, {})
+    c.swapped = True  # for control.one_arm: this controller's 'arm_b' is the real arm A
     return c
 
 

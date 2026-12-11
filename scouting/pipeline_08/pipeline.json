@@ -3,7 +3,7 @@
     "engine",
     "metal cover with mounting holes"
   ],
-  "status": "running",
+  "status": "interrupted",
   "stage": "cluster_review",
   "source_mode": "saved_scan",
   "reference": "/home/foundry/robot_starter_bimanual/scouting/reference/filtered/consensus.npz",
@@ -20,5 +20,6 @@
     "coverage": 0.9948279926233031,
     "max_plane_height_difference_m": 0.010015135861640163
   },
-  "clusters": "/home/foundry/robot_starter_bimanual/scouting/pipeline_08/analysis/objects"
+  "clusters": "/home/foundry/robot_starter_bimanual/scouting/pipeline_08/analysis/objects",
+  "error": ""
 }

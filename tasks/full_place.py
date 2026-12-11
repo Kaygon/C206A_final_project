@@ -29,6 +29,7 @@ from scipy.spatial.transform import Rotation
 from sensor_msgs.msg import JointState
 from std_msgs.msg import Float64MultiArray, String
 
+from control import one_arm
 from control.remaining_controller import RemainingController
 from motion_planning.motion_limits import MotionLimits
 from motion_planning.robot_kinematics import RobotKinematics
@@ -42,6 +43,7 @@ class PlaceController(RemainingController):
 
     def open_jaw(self, target=1.0, speed=.1, timeout=12.):
         self.verify(initial=True)
+        one_arm.require_alone(self)  # one arm at a time
         q0, g0 = self.reference('arm_b')
         if not g0 < target <= 1. or not 0 < speed <= .2:
             raise ValueError('Invalid open parameters')

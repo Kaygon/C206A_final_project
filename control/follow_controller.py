@@ -17,6 +17,7 @@ import rclpy
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import JointState
 
+from control import one_arm
 from tasks.full_place import PlaceController
 
 
@@ -55,6 +56,8 @@ class FollowController(PlaceController):
         """
         self.max_rate = max(self.max_rate or 0., vmax)  # feedback-disagreement tolerance grows with speed
         self.verify(initial=True)
+        one_arm.require_alone(self)  # one arm at a time
+        guard = one_arm.GapGuard(self, vmax)
         q0, _ = self.reference('arm_b')
         q, v = q0.copy(), np.zeros(6)
         topic = self.arms['arm_b'].prefix + '/external/joints'
@@ -85,6 +88,7 @@ class FollowController(PlaceController):
                 while len(recent) > 1 and now - recent[0][0] > self.track_lag_s:
                     recent.popleft()
                 self.verify(np.array([r[1] for r in recent]), initial=t < min(hb, 1.))
+                guard.tick()
                 goal = q
                 if t >= hb and result is None:
                     if enter_aborts and select.select([sys.stdin], [], [], 0)[0]:
@@ -148,6 +152,7 @@ class FollowController(PlaceController):
         than it (missed). The caller opens the jaw again on any error. Returns the jaw value."""
         from std_msgs.msg import Float64MultiArray
         self.verify(initial=True)
+        one_arm.require_alone(self)  # one arm at a time
         q0, g0 = self.reference('arm_b')
         if not 0 <= target < g0 or not 0 < speed <= .2 or not target <= window[0] <= window[1] < g0:
             raise ValueError('Invalid close parameters')

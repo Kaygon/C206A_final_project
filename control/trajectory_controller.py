@@ -13,6 +13,7 @@ from sensor_msgs.msg import JointState
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 import rclpy
 from .arm_controller import ArmController
+from . import one_arm
 
 NAMES=tuple(f'joint{i}' for i in range(6))
 
@@ -71,6 +72,7 @@ class TrajectoryController:
         tracking error, stationary arm movement or excessive loop delay.
         """
         self.verify(initial=True); q0=curve(0.); last=q0.copy()
+        one_arm.require_alone(self); guard=one_arm.GapGuard(self,self.max_rate)  # one arm at a time
         self.pub=self.node.create_publisher(JointState,self.arms['arm_b'].prefix+'/external/joints',QoSProfile(depth=1,reliability=ReliabilityPolicy.RELIABLE))
         if self.node.count_publishers(self.arms['arm_b'].prefix+'/external/joints')>1: raise RuntimeError('Another command publisher exists')
         try:
@@ -86,6 +88,7 @@ class TrajectoryController:
                 rclpy.spin_once(self.node,timeout_sec=0)
                 while len(recent)>1 and now-recent[0][0]>self.track_lag_s: recent.popleft()
                 self.verify(np.array([r[1] for r in recent]),initial=elapsed<min(hb,1.))
+                guard.tick()
                 q=curve(np.clip(elapsed-hb,0.,duration))
                 # A late tick only means a proportionally larger step of the same smooth curve.
                 step_cap=.004 if self.max_rate is None else max(.004,1.5*self.max_rate*dt)
