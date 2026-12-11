@@ -1577,8 +1577,11 @@ def main():
                             continue
                         try:
                             t2, tr2, pr2 = ho.look_plan(target, q_now, d2, e2)
-                        except RuntimeError:  # no IK for that view: try the next one
+                        except RuntimeError as err:  # no IK for that view: try the next one
+                            say(f'  view {d2 * 100:.0f} cm, {e2:.0f} deg up: {err}')
                             continue
+                        if pr2:
+                            say(f'  view {d2 * 100:.0f} cm, {e2:.0f} deg up: ' + '; '.join(pr2))
                         if not pr2:
                             traj, travel, problems, dist_used, elev_used = t2, tr2, pr2, d2, e2
                             break
