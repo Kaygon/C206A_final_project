@@ -177,7 +177,9 @@ def bright_cover(bgr, depth, K, T, table_z, area, near=None, engine_mask=None, p
 
 def classify(blobs, area):
     blobs = [b for b in blobs if in_area(b["center_xy_mm"], area)]
-    cover = [b for b in blobs if 6 <= b["top_mm"] <= 30 and 70 <= b["size_mm"][0] <= 130 and 40 <= b["size_mm"][1] <= 100]
+    # the real cover measured 107-110 x 78-79 mm, top 14-17 mm; 72 x 54 mm / 9 mm and 125 x 59 mm / 6 mm
+    # (flat marks on the table) were taken for it and sent the arms to the wrong place
+    cover = [b for b in blobs if 10 <= b["top_mm"] <= 30 and 85 <= b["size_mm"][0] <= 130 and 60 <= b["size_mm"][1] <= 100]
     engine = [b for b in blobs if 90 <= b["top_mm"] <= 160 and 150 <= b["size_mm"][0] <= 1300]  # engine top ~118 mm (blob may merge with clutter)
     cover = min(cover, key=lambda b: abs(b["size_mm"][0] - 98.0)) if cover else None
     engine = max(engine, key=lambda b: b["pixels"]) if engine else None

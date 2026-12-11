@@ -36,6 +36,7 @@ NOT checked against the table, engine or a person. Hold the E-stop.
 
   python -u -m tasks.handover                     # read only: checks, search, plans; no motion
   python -u -m tasks.handover --execute
+  python -u -m tasks.handover --execute --hand                    # cover in your hand: ignore marks on the table
   python -u -m tasks.handover --execute --look-at 900 800 450     # skip the search: look there (world mm)
 """
 import argparse
@@ -1342,6 +1343,7 @@ def main():
     p.add_argument('--skip-overview', action='store_true', help='use the last calibration/scene_latest.yaml')
     p.add_argument('--skip-seat', action='store_true', help='engine has not moved: keep the matched seat')
     p.add_argument('--max-match-mm', type=float, default=1.5)
+    p.add_argument('--hand', action='store_true', help='the cover is in your hand: ignore anything on the table that looks like it')
     p.add_argument('--look-at', type=float, nargs=3, metavar=('X', 'Y', 'Z'), help='skip the search: look here (world mm)')
     # search
     p.add_argument('--background', default='auto', help="Chaewon's environment map (.npz/.ply), 'auto' = newest "
@@ -1472,7 +1474,9 @@ def main():
             say('  (no engine found: not needed for the camera check)')
             scene['engine'] = {'xy_mm': [-10000., -10000.]}  # far away: no engine zone
         cover = scene.get('cover')
-        on_table = bool(cover and cover.get('height_mm', 99) < 30)
+        on_table = bool(cover and cover.get('height_mm', 99) < 30) and not a.hand
+        if a.hand and cover:
+            say(f'--hand: ignoring the cover-like thing on the table at x {cover["xy_mm"][0]:.0f} y {cover["xy_mm"][1]:.0f} mm.')
         e = scene['engine']['xy_mm']
         if on_table and a.arm_a == 'off':
             raise SystemExit(f'The overview sees the cover ON THE TABLE at x {cover["xy_mm"][0]:.0f} y {cover["xy_mm"][1]:.0f} '
