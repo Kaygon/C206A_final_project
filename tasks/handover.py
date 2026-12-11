@@ -429,18 +429,27 @@ class Handover:
         self.c.acquire()
         return self.c.reference('arm_b')
 
-    def b_path_problem(self, qs, every=None):
+    def b_path_problem(self, qs, every=None, strict=False):
         """Arm B joint path vs arm A and the overhead frame (every link, every sample on the way, not only the
-        wrist at the goal). Text, or None if clear."""
+        wrist at the goal). Text, or None if clear. strict=False (planning): the arms are not moving, so when the
+        controller's feedback has gone stale during long IK work, /joint_states is good enough for this check."""
         if not self.use_a or self.c is None:
             return None
-        st = self.state()
+        try:
+            st = self.state()
+        except RuntimeError:
+            if strict:
+                raise
+            self.link.spin(.1)
+            st = {k: float(v) for k, v in self.link.joints.items()}
+            if not all(f'{PREFIX}{arm}_joint{i}' in st for arm in ('arm_a', 'arm_b') for i in range(6)):
+                return 'no joint state for the path check (/joint_states)'
         kw = {} if every is None else {'every': every}
         return (self.boxes.path_problem(np.asarray(qs), 'arm_b', st, **kw) or
                 self.boxes.ceiling_problem(np.asarray(qs), 'arm_b', st, self.a.frame_margin, **kw))
 
     def check_b_path(self, qs):
-        pr = self.b_path_problem(qs)
+        pr = self.b_path_problem(qs, strict=True)
         if pr:
             raise RuntimeError(pr)
 
@@ -1634,9 +1643,13 @@ def main():
 
         # 3. search
         for attempt in range(3):
-            if link.plate() is not None:
+            # SAM3 runs at ~1 Hz: give the tracker a few seconds before searching with the point clouds
+            if link.plate() is not None or (attempt == 0 and not a.look_at and ho.wait_lock(4.) is not None):
                 say('The wrist camera already sees the plate.')
                 break
+            if attempt == 0 and not a.look_at:
+                say('  arm B\'s wrist camera does not see the plate. Easiest: hold it in front of that camera '
+                    '(about x 1100 y 650 mm, 20-30 cm above the table, top face to the camera).')
             if a.look_at:
                 targets = [np.array(a.look_at) / 1000]
                 say(f'Looking at the given point x {a.look_at[0]:.0f} y {a.look_at[1]:.0f} z {a.look_at[2]:.0f} mm.')
@@ -1672,7 +1685,11 @@ def main():
                 link.spin(.3)
                 q_now, _ = c.snapshot('arm_b')
                 dist_used, elev_used = a.look_distance, a.look_elevation
-                traj, travel, problems = ho.look_plan(target, q_now)
+                try:
+                    traj, travel, problems = ho.look_plan(target, q_now)
+                except RuntimeError as err:  # e.g. no IK for any camera pose there: try the next cluster
+                    say(f'  x {target[0] * 1000:.0f} y {target[1] * 1000:.0f} z {target[2] * 1000:.0f} mm: {err}')
+                    continue
                 if problems and all(p.startswith('wrist rises') or 'overhead frame' in p or 'other arm' in p
                                     for p in problems):
                     # only the overhead frame (or arm A) is in the way: a closer or flatter (lower) camera view
