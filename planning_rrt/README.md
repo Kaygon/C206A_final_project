@@ -197,6 +197,35 @@ python3 -m planning_rrt.preview PLAN.npz --sim ~/rrt_data/sim/NAME
 - The URDF and the meshes are still read from the repository. The check
   fails if the URDF changed since planning.
 
+### Sim demo: carry the cover from "lifted" to pre-place
+
+```bash
+python3 -m planning_rrt.sim_demo --sim ~/rrt_data/sim/NAME \
+    --cover X Y YAW_DEG [--engine-pose X Y YAW_DEG] \
+    [--foam-auto | --extra-obstacles planning_rrt/obstacles_foam.yaml]
+```
+
+One command: poses, obstacles, plan, independent check, saved SIM plan.
+
+- Start: the lifted pose above the cover at world X, Y (YAW = direction
+  of its long axis). Rebuilt like the team's grasp code: tool straight
+  down, jaw across the cover width, tool point 18.5 mm above the mat
+  (`place_goal.yaml`), then a 100 mm lift. The joints are the IK
+  solution closest to the snapshot's arm B joints. SAM3 is not run, so
+  this is not the team's exact pose.
+- Goal: pre-place, 100 mm above the seat, same formula as
+  `place_planner.place_targets`. `place_goal.yaml` is read from the
+  repository (it is not in the snapshot); the cover is held as taught.
+- `held_part` is always on; the jaw is set to `--jaw` (0.86).
+- `--table-z` (0.079) is the mat top used for the grasp height and for
+  the foam block. It does not change `table_top` in the obstacle list.
+- `--foam-auto` adds the foam block (65 x 251 x 325 mm, standing) on
+  the mat half way between the two tool points, wide face across the
+  line. `obstacles_foam.yaml` is the manual version (edit its xyz).
+- The plan goes to `SNAPSHOT/plans/demo_*.npz`. To re-check it later
+  use `check_trajectory PLAN --sim DIR --enable held_part
+  --obstacles-from-plan` (the auto foam block is only in the plan).
+
 ## How the output fits the team's controller
 
 The `.npz` has the team's keys (`time`, `q`, `tcp`, `stage`, `joint_names`,

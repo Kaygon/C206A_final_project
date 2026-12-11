@@ -91,16 +91,23 @@ obstacles:
     size: [0.0, 0.0, 0.0]
 
   # ---- Held part (enable with: --enable held_part) ----------------------
-  # Box around the part in the closed gripper. arm_b_tcp z points out of
-  # the gripper, so the part hangs mostly at +z.
+  # Box around the engine cover in the closed gripper. arm_b_tcp: x = jaw
+  # closing axis, z = out of the gripper.
+  # Cover 101 x 76 x 13.2 mm (calibration/cover_template.yaml). The jaw
+  # closes across the 76 mm width, the 101 mm length lies along y.
+  # Along z the cover sits between -6 and +19 mm (from place_goal.yaml,
+  # 18.5 mm, and --lower-mm 11; NOT measured in the hand). Fingertip ends
+  # are at z = +20.6 mm (tcp_tip.yaml).
+  # Box = these + 10 mm for slide, rounded up:
+  # x -50..+50, y -70..+70, z -20..+30 mm.
   - name: held_part
     UNMEASURED: true
     enabled: false
     type: box
     frame: arm_b_tcp
-    xyz: [0.0, 0.0, 0.030]
+    xyz: [0.0, 0.0, 0.005]
     rpy_deg: [0, 0, 0]
-    size: [0.200, 0.200, 0.080]
+    size: [0.100, 0.140, 0.050]
 
   # ---- Wrist cameras: wider body and bracket (not in the URDF) ----------
   # The URDF camera box is 37 x 57 x 32 mm. Frame camera_center:
