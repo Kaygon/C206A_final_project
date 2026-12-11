@@ -1416,6 +1416,10 @@ def main():
     p.add_argument('--check-dist', type=float, default=.28, help='camera check: camera to the cover (m)')
     p.add_argument('--skip-overview', action='store_true', help='use the last calibration/scene_latest.yaml')
     p.add_argument('--skip-seat', action='store_true', help='engine has not moved: keep the matched seat')
+    p.add_argument('--engine-max-move', type=float, default=.30,
+                   help='the overview\'s engine must be within this (m) of the last matched seat, else stop')
+    p.add_argument('--engine-moved', action='store_true',
+                   help='the engine really was moved: accept an overview engine far from the last matched seat')
     p.add_argument('--max-match-mm', type=float, default=1.5)
     p.add_argument('--hand', action='store_true', help='the cover is in your hand: ignore anything on the table that looks like it')
     p.add_argument('--look-at', type=float, nargs=3, metavar=('X', 'Y', 'Z'), help='skip the search: look here (world mm)')
@@ -1572,6 +1576,20 @@ def main():
         if a.hand and cover:
             say(f'--hand: ignoring the cover-like thing on the table at x {cover["xy_mm"][0]:.0f} y {cover["xy_mm"][1]:.0f} mm.')
         e = scene['engine']['xy_mm']
+        # Safety: the overview can take a person (arm + hand + plate seen from above) for the engine; arm A then
+        # goes "above the engine", i.e. to your hand (12/11 00:52: engine x 1220 y 618, really ~x 895 y 1162).
+        # The engine is bolted down: it must be near the last matched seat unless you say it moved.
+        last = (yaml.safe_load(open(CAL)) or {}).get('place_fixture') if os.path.exists(CAL) else None
+        if last and not a.cam_check:
+            lx, ly = np.array(last['translation'][:2]) * 1000
+            off = float(np.hypot(e[0] - lx, e[1] - ly))
+            if off > a.engine_max_move * 1000 and not a.engine_moved:
+                raise SystemExit(
+                    f'The overview put the engine at x {e[0]:.0f} y {e[1]:.0f} mm, {off:.0f} mm from the last matched '
+                    f'seat (x {lx:.0f} y {ly:.0f}). That is probably a person or arm, not the engine: NOT moving. '
+                    f'Check {os.path.join(scene.get("folder", "calibration/captures"), "scene.jpg")} (orange = '
+                    'engine). Stand back from the table during the overview (it runs before START), then run '
+                    'again. Only if the engine really was moved: add --engine-moved.')
         if on_table and a.arm_a == 'off':
             raise SystemExit(f'The overview sees the cover ON THE TABLE at x {cover["xy_mm"][0]:.0f} y {cover["xy_mm"][1]:.0f} '
                              'mm. That is a table pick: python -u -m tasks.pick_and_place.')
