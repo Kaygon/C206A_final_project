@@ -1550,6 +1550,9 @@ def main():
                 targets = [cd['target'] for cd in cands[:2]]
             locked = None
             for target in targets:
+                # The blocking cloud search or a previous IK attempt can outlast
+                # the feedback age limit. Process pending callbacks before reading.
+                link.spin(.3)
                 q_now, _ = c.snapshot('arm_b')
                 traj, travel, problems = ho.look_plan(target, q_now)
                 say(f'Camera {a.look_distance * 100:.0f} cm from x {target[0] * 1000:.0f} y {target[1] * 1000:.0f} '
