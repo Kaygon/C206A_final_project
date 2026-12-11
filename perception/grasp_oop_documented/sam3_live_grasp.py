@@ -246,6 +246,9 @@ class LiveGrasp(Sam3LiveCloud):
         self.declare_parameter('use_mask_outline', True)
         self.declare_parameter('mask_outline_step', 2)  # every 2nd pixel row/column
         self.outline_pub = self.create_publisher(PointCloud2, '/grasp/outline_cloud', 1)
+        # See the centre: camera image with SAM3's outline (green), the centre from the outline (magenta +),
+        # the old centre from the depth points alone (grey x) and the planned grasp line (cyan).
+        self.centre_pub = self.create_publisher(ROSImage, '/sam3/arm_b/centroid', 1)
         self.pipeline = GraspPipeline(boundary=BoundaryExtractor(float(self.get_parameter('outline_band_mm').value)))
         self.mesh_model = RobotiqMeshModel(self.get_parameter('urdf').value)
         self.frame_id = 'arm_b_wrist_camera_left_camera_frame'
@@ -274,6 +277,29 @@ class LiveGrasp(Sam3LiveCloud):
         """Clear old hypotheses when acquisition stops (wall-clock watchdog)."""
         if self.last_success is not None and time.monotonic()-self.last_success > self.get_parameter('max_observation_age_s').value:
             self.clear_grasps(self.capture_header)
+
+    @staticmethod
+    def at(p):
+        T = np.eye(4); T[:3, 3] = p
+        return T
+
+    def publish_centre_image(self, image, mask, P, centre, old, contacts, text, header):
+        """Camera image with the outline, both centres and the grasp line (cloud-frame points, metres)."""
+        def uv(p):
+            p = np.atleast_2d(p)
+            o = np.column_stack([-p[:, 1], -p[:, 2], p[:, 0]]) @ P[:, :3].T + P[:, 3]  # optical = (-y, -z, x)
+            return [tuple(int(round(v)) for v in q[:2] / q[2]) for q in o]
+        img = np.ascontiguousarray(image.copy())
+        contours, _ = cv2.findContours((mask > 0).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        cv2.drawContours(img, contours, -1, (0, 255, 0), 1)
+        a, b = uv(contacts)
+        cv2.line(img, a, b, (0, 220, 255), 2)
+        cv2.drawMarker(img, uv(old)[0], (160, 160, 160), cv2.MARKER_TILTED_CROSS, 14, 2)
+        cv2.drawMarker(img, uv(centre)[0], (255, 0, 255), cv2.MARKER_CROSS, 20, 2)
+        cv2.putText(img, text, (10, 25), cv2.FONT_HERSHEY_SIMPLEX, .7, (255, 0, 255), 2)
+        msg = self.bridge.cv2_to_imgmsg(img, encoding='rgb8')
+        msg.header = Header(stamp=header.stamp, frame_id='arm_b_wrist_camera_left_camera_frame_optical')
+        self.centre_pub.publish(msg)
 
     def plan_observation(self, header, xyz, rgb, object_xyz, object_rgb, P, mask, stamp, image=None):
         """Plan from one capture; publish only camera-frame diagnostic hypotheses.
@@ -336,6 +362,16 @@ class LiveGrasp(Sam3LiveCloud):
             if age < -0.5 or age > self.get_parameter('max_observation_age_s').value:
                 raise ValueError(f'Observation timestamp age {age:.2f} s outside limit')
             markers.append(self.marker('candidate_tcp',0,Marker.SPHERE,(.2,.6,1,1),(.005,)*3,T=tcp))
+            centre = result.boundary.pca.centroid                       # what the grasp is centred on
+            old = np.asarray(object_xyz, float)
+            old = old[np.isfinite(old).all(axis=1)].mean(axis=0)       # depth points alone (the old centre)
+            markers.append(self.marker('cover_centroid',0,Marker.SPHERE,(1,0,1,1),(.008,)*3,T=self.at(centre)))
+            markers.append(self.marker('depth_centroid',0,Marker.SPHERE,(.6,.6,.6,.9),(.006,)*3,T=self.at(old)))
+            if image is not None:
+                self.publish_centre_image(image, mask, P, centre, old, contacts=result.boundary.pca.to_camera(
+                    np.column_stack([result.best.contacts_mm, np.full(2, result.boundary.plane_center_mm)])),
+                    text=f'{size[0]:.0f}x{size[1]:.0f} mm, shift {np.linalg.norm(centre-old)*1000:.1f} mm',
+                    header=header)
             for m in markers:
                 m.lifetime = Duration(sec=12)
             self.marker_pub.publish(MarkerArray(markers=[Marker(header=header,action=Marker.DELETEALL)]+markers))
