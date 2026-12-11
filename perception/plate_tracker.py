@@ -123,6 +123,9 @@ class PlateTracker(Node):
 
     def reset(self, T, t, why):
         self.T, self.t_pose, self.vel = T, t, np.zeros(3)
+        # a fresh SAM3 pose counts as a good fix: the next weak outline fit gets the usual --lost-s / --coarse-s
+        # grace instead of being dropped at once (it was: re-acquired, lost 0.1 s later, every second)
+        self.last_ok = self.last_any = time.time()
         self.d_checked, self.d_margin = False, 0.0
         self.hist.clear()
         self.sides.clear()
@@ -193,6 +196,8 @@ class PlateTracker(Node):
         P = pg.voxel(P @ T_wc[:3, :3].T + T_wc[:3, 3], 0.0025)
         T_new, q = (None, f'{len(P)} points around the plate') if len(P) < 80 else \
             pg.track(P, T_pred, self.side, self.poly, self.outline)
+        if T_new is not None and not isinstance(q, dict):  # never crash the tracker on a bad quality value
+            T_new, q = None, str(q)
         if T_new is not None and q['fit'] < self.a.min_fit:
             T_new, q = None, f"outline fit {q['fit']:.2f} < {self.a.min_fit}"
         if T_new is not None:

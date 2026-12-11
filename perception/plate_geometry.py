@@ -202,13 +202,14 @@ def kabsch2(A, B):
 
 def track(scene, T_pred, side, poly, outline=None, passes=2, **kw):
     """track_once, repeated from its own result (the crop and the hand cut follow the plate)."""
-    T, q = T_pred, None
+    T, q_good = T_pred, None
     for _ in range(passes):
         T_new, q = track_once(scene, T, side, poly, outline, **kw)
         if T_new is None:
-            return (None, q) if T is T_pred else (T, q)
-        T = T_new
-    return T, q
+            # a later pass failed: keep the earlier pass with ITS quality (q is only the failure text here)
+            return (None, q) if T is T_pred else (T, q_good)
+        T, q_good = T_new, q
+    return T, q_good
 
 
 def track_once(scene, T_pred, side, poly, outline=None, res=0.002, cut=0.028):
