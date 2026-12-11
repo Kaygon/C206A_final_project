@@ -187,7 +187,7 @@ class Sam3LiveCloud(Node):
                      cloud_shape=np.array([cloud_msg.height, cloud_msg.width]))
         self.get_logger().info(f'Prompt: {prompt} | Scores: {scores.round(3)} | Points: {len(selected_records)}/{len(records)} | Time: {time.perf_counter()-start:.3f} s')
 
-        self.plan_observation(cloud_msg.header, xyz, colors, object_xyz, object_rgb, P, mask, stamp)
+        self.plan_observation(cloud_msg.header, xyz, colors, object_xyz, object_rgb, P, mask, stamp, image=rgb)
 
 
 # The existing offline modules are siblings within this directory.
@@ -200,6 +200,7 @@ from grasp_boundary import BoundaryExtractor
 from grasp_pipeline import GraspPipeline
 from grasp_visualizer import GraspVisualizer
 from grasp_mesh_visualizer import RobotiqMeshModel
+from mask_outline import mask_surface_points
 
 
 class LiveGrasp(Sam3LiveCloud):
@@ -238,6 +239,13 @@ class LiveGrasp(Sam3LiveCloud):
         # 10 mm should keep the whole rim, BUT on 2026-12-09 it produced no grasps at all (blurred depth at
         # the edges widened the outline past the 85 mm jaw), so the default stays 3 mm. Try 5-6 if needed.
         self.declare_parameter('outline_band_mm', 3.0)
+        # Grasp outline from SAM3's mask (every mask pixel's ray hits the cover's top plane, fitted to the depth
+        # points that exist), not from the depth points alone: reflections on the silver cover leave holes in
+        # the depth, which pulled the centre off and cut corners off the outline. Falls back to the depth
+        # points (and says why) when the plane or the mask cannot be trusted. -p use_mask_outline:=false = old way.
+        self.declare_parameter('use_mask_outline', True)
+        self.declare_parameter('mask_outline_step', 2)  # every 2nd pixel row/column
+        self.outline_pub = self.create_publisher(PointCloud2, '/grasp/outline_cloud', 1)
         self.pipeline = GraspPipeline(boundary=BoundaryExtractor(float(self.get_parameter('outline_band_mm').value)))
         self.mesh_model = RobotiqMeshModel(self.get_parameter('urdf').value)
         self.frame_id = 'arm_b_wrist_camera_left_camera_frame'
@@ -267,7 +275,7 @@ class LiveGrasp(Sam3LiveCloud):
         if self.last_success is not None and time.monotonic()-self.last_success > self.get_parameter('max_observation_age_s').value:
             self.clear_grasps(self.capture_header)
 
-    def plan_observation(self, header, xyz, rgb, object_xyz, object_rgb, P, mask, stamp):
+    def plan_observation(self, header, xyz, rgb, object_xyz, object_rgb, P, mask, stamp, image=None):
         """Plan from one capture; publish only camera-frame diagnostic hypotheses.
 
         XYZ is in metres, RGB uint8, P is 3x4, mask is HxW, stamp is (sec,nsec).
@@ -281,7 +289,18 @@ class LiveGrasp(Sam3LiveCloud):
         try:
             if len(object_xyz) < self.get_parameter('min_points').value:
                 raise ValueError('Too few segmented points')
-            result = self.pipeline.run(object_xyz, object_rgb, header.frame_id,
+            grasp_xyz, grasp_rgb, outline = object_xyz, object_rgb, 'depth points'
+            if self.get_parameter('use_mask_outline').value and image is not None:
+                try:
+                    pts, px, info = mask_surface_points(mask, P, object_xyz,
+                                                        step=max(1, int(self.get_parameter('mask_outline_step').value)))
+                    grasp_xyz, grasp_rgb = pts, image[px[:, 1], px[:, 0]]
+                    outline = (f"SAM3 mask, depth on {info['depth_coverage']:.0%} of it, "
+                               f"centre moved {info['centre_shift_mm']:.1f} mm")
+                    self.outline_pub.publish(self.cloud_message(grasp_xyz, grasp_rgb))
+                except ValueError as exc:
+                    outline = f'depth points (mask not used: {exc})'
+            result = self.pipeline.run(grasp_xyz, grasp_rgb, header.frame_id,
                                        xyz=xyz, P=P, mask=mask, stamp=np.asarray(stamp))
             if not result.candidates or result.table is None:
                 raise ValueError('No grasp or table plane')
@@ -323,7 +342,7 @@ class LiveGrasp(Sam3LiveCloud):
             self.candidates_pub.publish(PoseArray(header=header,poses=[self.pose(c.T_camera_grasp) for c in result.candidates]))
             self.tcp_pub.publish(PoseArray(header=header,poses=[self.pose(tcp)]))
             self.last_success = time.monotonic()
-            self.get_logger().info(f'Grasp score={result.best.score:.3f} | opening={result.best.opening_mm:.2f} mm | object {size[0]:.0f} x {size[1]:.0f} mm | min table clearance={min(heights):.2f} mm | planning={time.perf_counter()-start:.2f} s | age={age:.2f} s')
+            self.get_logger().info(f'Grasp score={result.best.score:.3f} | opening={result.best.opening_mm:.2f} mm | object {size[0]:.0f} x {size[1]:.0f} mm | min table clearance={min(heights):.2f} mm | planning={time.perf_counter()-start:.2f} s | age={age:.2f} s | outline: {outline}')
         except Exception as exc:
             self.clear_grasps(header)
             self.get_logger().warn(f'Grasp unavailable: {type(exc).__name__}: {exc}')
