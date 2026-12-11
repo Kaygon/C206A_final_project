@@ -154,11 +154,14 @@ class Link:
         except ValueError:
             pass
 
-    def plate(self, max_age=0.6, cam='b'):
+    def plate(self, max_age=0.6, cam='b', coarse=False):
         """Latest tracked plate message (dict with T as 4x4) if fresh and not lost, else None.
-        cam 'b': arm B's camera (with SAM3), 'a': arm A's camera."""
+        cam 'b': arm B's camera (with SAM3), 'a': arm A's camera. coarse=True also returns the tracker's coarse
+        poses (centre only, while the outline does not fit): for keeping the camera locked on, never for a grasp."""
         d, t = (self.msg, self.msg_t) if cam == 'b' else (self.msg_a, self.msg_a_t)
         if d is None or d.get('lost') or time.monotonic() - t > max_age:
+            return None
+        if d.get('source') == 'coarse' and not coarse:
             return None
         d = dict(d)
         d['T'] = np.array(d['T']).reshape(4, 4)
@@ -878,6 +881,10 @@ class Handover:
             say(f'  [{what}] plate not seen ({m.get("reason", "no tracker message")}){extra}')
             return
         p = d['T'][:3, 3] * 1000
+        if d.get('source') == 'coarse':
+            say(f'  [{what}] plate x {p[0]:.0f} y {p[1]:.0f} z {p[2]:.0f} mm (coarse: centre only, outline not '
+                f'matched), camera {d["cam_dist_m"] * 100:.0f} cm{extra}')
+            return
         say(f'  [{what}] plate x {p[0]:.0f} y {p[1]:.0f} z {p[2]:.0f} mm, tilt {d["tilt_deg"]:.0f} deg, '
             f'still {d["still_s"]:.1f} s, hand {d["hand"]}, fit {d["fit"]:.2f}, camera {d["cam_dist_m"] * 100:.0f} cm{extra}')
 
@@ -895,7 +902,7 @@ class Handover:
         st = {'stamp': None, 'q': None, 'why': '', 'capped': '', 'mode': 'watch', 'c': None}
 
         def goal_fn(q, t):
-            d = link.plate()
+            d = link.plate(coarse=True)
             if d is None:  # tracker gap: keep the last goal for a moment, then stop where it is
                 return st['q'] if time.monotonic() - link.seen_t < a.hold_s else None
             if d['stamp'] != st['stamp']:
@@ -908,7 +915,9 @@ class Handover:
                 T = d['T'].copy()
                 T[:3, 3] = st['c']
                 limit = a.max_tilt - (0. if st['mode'] == 'grasp' else 5.)
-                if d['tilt_deg'] <= limit:
+                if d.get('source') == 'coarse':  # centre only: watch, never line up for a grasp on it
+                    r = (None, 'outline not matched just now (' + str(d.get('why', '')) + ')')
+                elif d['tilt_deg'] <= limit:
                     r = self.target_q(T, d['hand'], a.standoff, q, cap=True)
                 else:
                     r = (None, f'plate tilted {d["tilt_deg"]:.0f} deg (> {limit:.0f}): hold it flatter to be grasped')
@@ -924,7 +933,7 @@ class Handover:
             return st['q']
 
         def done_fn(q, v, goal, t):
-            d = link.plate()
+            d = link.plate(coarse=True)
             if d is None:
                 self.status(None, 'follow')
                 return 'lost' if time.monotonic() - link.seen_t > a.lost_s else None
@@ -936,7 +945,8 @@ class Handover:
                 hint = f'outline fit {d["fit"]:.2f} < {a.grasp_fit}: turn the top face to the camera'
             self.status(d, 'follow', f' | {hint}' if hint else '')
             arrived = st['q'] is not None and np.max(np.abs(st['q'] - q)) < .01 and np.max(np.abs(v)) < .02
-            if (arrived and st['mode'] == 'grasp' and not st['capped'] and d['still_s'] >= a.still_s and d['hand'] in ('+x', '-x')
+            if (arrived and st['mode'] == 'grasp' and d.get('source') != 'coarse' and not st['capped']
+                    and d['still_s'] >= a.still_s and d['hand'] in ('+x', '-x')
                     and d['fit'] >= a.grasp_fit and d['stamp'] == st['stamp']):
                 return 'still'
             return None

@@ -73,6 +73,7 @@ class PlateTracker(Node):
         self.sides = collections.deque(maxlen=7)
         self.side = '?'
         self.last_ok = 0.0        # wall time of the last good update
+        self.last_any = 0.0       # wall time of the last good OR coarse update
         self.last_raw = 0.0
         self.sam3_miss, self.sam3_seen = 0, 0.0
         self.d_checked, self.d_margin = False, 0.0  # D direction (+x = round end) checked against the free end
@@ -200,6 +201,8 @@ class PlateTracker(Node):
                 T_new, q = None, f'jump {jump * 1000:.0f} mm'
         if T_new is None:
             self.last_reason = q
+            if self.coarse(P, T_pred, T_wc, stamp, now, q, msg.header.stamp):
+                return
             if now - self.last_ok > self.a.lost_s:
                 self.lose(q)
             return
@@ -223,7 +226,7 @@ class PlateTracker(Node):
         if self.t_pose is not None and stamp > self.t_pose:
             v = (T_new[:3, 3] - self.T[:3, 3]) / max(stamp - self.t_pose, 1e-3)
             self.vel = 0.5 * self.vel + 0.5 * v
-        self.T, self.t_pose, self.last_ok = T_new, stamp, now
+        self.T, self.t_pose, self.last_ok, self.last_any = T_new, stamp, now, now
         self.hist.append((stamp, T_new))
         still = pg.still_seconds(list(self.hist), self.a.still_mm / 1000, np.radians(self.a.still_deg))
         n = T_new[:3, 2]
@@ -236,6 +239,36 @@ class PlateTracker(Node):
                'd_margin': round(abs(self.d_margin), 3), 'source': 'track', 'lost': False}
         self.pub.publish(String(data=json.dumps(out)))
         self.publish_rviz(T_new, msg.header.stamp)
+
+    def coarse(self, P, T_pred, T_wc, stamp, now, why, ros_stamp):
+        """The D outline did not fit (plate edge-on, turning fast, partly hidden) but the plate's points are still
+        where it was predicted: publish only their centre, orientation kept, marked source 'coarse', for at most
+        --coarse-s after the last good fit. Enough for arm B's camera to stay locked on; tasks.handover never
+        grasps on a coarse pose. SAM3 (~1 Hz) still resets the track if it disagrees. True if published."""
+        if self.a.coarse_s <= 0 or now - self.last_ok > self.a.coarse_s:
+            return False
+        C = P[np.linalg.norm(P - T_pred[:3, 3], axis=1) < self.a.coarse_r]
+        if len(C) < 40:
+            return False
+        c = np.median(C, axis=0)
+        if np.linalg.norm(c - T_pred[:3, 3]) > 0.05:
+            return False
+        T = self.T.copy()
+        T[:3, 3] = c
+        if self.t_pose is not None and stamp > self.t_pose:
+            v = (c - self.T[:3, 3]) / max(stamp - self.t_pose, 1e-3)
+            self.vel = 0.5 * self.vel + 0.5 * v
+        self.T, self.t_pose, self.last_any = T, stamp, now
+        n = T[:3, 2]
+        out = {'stamp': stamp, 'T': np.round(T, 5).reshape(-1).tolist(), 'fit': 0.0, 'rmse_mm': 0.0, 'still_s': 0.0,
+               'hand': self.side, 'hand_now': '?', 'counts': {}, 'speed_mm_s': round(float(np.linalg.norm(self.vel)) * 1000, 1),
+               'tilt_deg': round(float(np.degrees(np.arccos(np.clip(n[2], -1, 1)))), 1),
+               'cam_dist_m': round(float(np.linalg.norm(T_wc[:3, 3] - c)), 3),
+               'sam3_age_s': round(now - self.sam3_seen, 1), 'd_checked': self.d_checked,
+               'd_margin': round(abs(self.d_margin), 3), 'source': 'coarse', 'why': str(why), 'lost': False}
+        self.pub.publish(String(data=json.dumps(out)))
+        self.publish_rviz(T, ros_stamp)
+        return True
 
     def publish_rviz(self, T, stamp):
         ps = PoseStamped()
@@ -257,7 +290,7 @@ class PlateTracker(Node):
 
     def watchdog(self):
         now = time.time()
-        if self.T is not None and now - self.last_ok > self.a.lost_s and (now - self.sam3_seen > self.a.lost_s
+        if self.T is not None and now - self.last_any > self.a.lost_s and (now - self.sam3_seen > self.a.lost_s
                                                                            or self.a.sam3_topic == 'none'):
             self.lose(self.last_reason or 'no update')
         if self.T is None and now - self.last_lost_pub > 0.5:
@@ -278,6 +311,10 @@ def main():
     p.add_argument('--gate-m', type=float, default=0.12, help='only camera points this close to the predicted plate')
     p.add_argument('--min-fit', type=float, default=0.55, help='share of the outline that must match')
     p.add_argument('--lost-s', type=float, default=1.0, help='no good update this long = lost (SAM3 re-acquires)')
+    p.add_argument('--coarse-s', type=float, default=3.0,
+                   help='outline fit fails: keep publishing the centre of the points there (source coarse) this '
+                        'long after the last good fit, so the camera stays locked on; 0 = off')
+    p.add_argument('--coarse-r', type=float, default=0.07, help='coarse: points this close to the predicted centre (m)')
     p.add_argument('--sam3-misses', type=int, default=6, help='SAM3 frames without the cover before lost')
     p.add_argument('--sam3-reset-m', type=float, default=0.03, help='SAM3 vs tracker disagreement that resets')
     p.add_argument('--still-mm', type=float, default=8.)
