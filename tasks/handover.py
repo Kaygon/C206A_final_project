@@ -694,13 +694,13 @@ class Handover:
         if res != 'done':
             raise RuntimeError(f'{what} stopped: {res}')
 
-    def look_plan(self, target, q0, dist=None):
+    def look_plan(self, target, q0, dist=None, elev=None):
         a = self.a
         dist = a.look_distance if dist is None else dist
         base = self.T_wb[:3, 3]
         h = base[:2] - target[:2]
         h = h / max(np.linalg.norm(h), 1e-6)
-        el = np.radians(a.look_elevation)
+        el = np.radians(a.look_elevation if elev is None else elev)
         u = np.r_[h * np.cos(el), np.sin(el)]
         z = -u
         x0 = np.cross([0., 0, 1], z)
@@ -1563,18 +1563,22 @@ def main():
                 # the feedback age limit. Process pending callbacks before reading.
                 link.spin(.3)
                 q_now, _ = c.snapshot('arm_b')
-                dist_used = a.look_distance
+                dist_used, elev_used = a.look_distance, a.look_elevation
                 traj, travel, problems = ho.look_plan(target, q_now)
                 if problems and all(p.startswith('wrist rises') for p in problems):
-                    # only the overhead beam is in the way: come closer (lower camera) before giving up
-                    for d2 in (.34, .30, .27):
-                        if d2 >= a.look_distance:
+                    # only the overhead beam is in the way: a closer or flatter (lower) camera view before giving up
+                    for d2, e2 in ((.34, a.look_elevation), (.30, a.look_elevation), (.27, a.look_elevation),
+                                   (.34, 30.), (.30, 30.), (.27, 30.)):
+                        if d2 > a.look_distance:
                             continue
-                        t2, tr2, pr2 = ho.look_plan(target, q_now, d2)
+                        try:
+                            t2, tr2, pr2 = ho.look_plan(target, q_now, d2, e2)
+                        except RuntimeError:  # no IK for that view: try the next one
+                            continue
                         if not pr2:
-                            traj, travel, problems, dist_used = t2, tr2, pr2, d2
+                            traj, travel, problems, dist_used, elev_used = t2, tr2, pr2, d2, e2
                             break
-                say(f'Camera {dist_used * 100:.0f} cm from x {target[0] * 1000:.0f} y {target[1] * 1000:.0f} '
+                say(f'Camera {dist_used * 100:.0f} cm ({elev_used:.0f} deg up) from x {target[0] * 1000:.0f} y {target[1] * 1000:.0f} '
                     f'z {target[2] * 1000:.0f} mm: joint move {traj.time[-1]:.1f} s, largest joint travel {travel:.0f} deg. '
                     'NOT collision checked.')
                 if problems:
