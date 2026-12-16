@@ -1999,7 +1999,7 @@ def main():
                 if up:
                     V = targets[0].copy()
                     V[2, 3] += up
-                    legs = [planner.plan_joint_trajectory(q_lift, planner.ik(V, q_lift))]
+                    legs = [planner.plan_joint_trajectory(q_lift, planner.ik(V, q_lift, multi=True))]
                     q0 = legs[0].q[-1]
                 tr = planner.plan(q0, targets)
             except ValueError as exc:

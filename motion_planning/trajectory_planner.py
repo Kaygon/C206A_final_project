@@ -30,12 +30,38 @@ class TrajectoryPlanner:
         if not np.isfinite(q).all() or np.any(q<self.model.lower-1e-8) or np.any(q>self.model.upper+1e-8):
             raise ValueError('Joint limits violated')
 
-    def ik(self,target,seed):
+    def _ik_once(self,target,seed):
         rc,q,(p,r)=self.model.solve(target,seed)
         self.check_q(q)
         if rc!=0 or p>.001 or r>np.deg2rad(.2):
             raise ValueError(f'IK failed: code={rc}, {p*1000:.3f} mm, {np.degrees(r):.3f} deg')
         return q
+
+    def ik(self,target,seed,multi=False):
+        """IK from seed. multi=True: if that fails, retry from other start poses (wrist flipped, then small random
+        offsets) and take the solution closest to seed (smallest largest-joint move). Same limits and error checks."""
+        try:
+            return self._ik_once(target,seed)
+        except ValueError as first:
+            if not multi: raise
+            seed=np.asarray(seed,float); starts=[]
+            for d3 in (0.,np.pi,-np.pi):
+                for d5 in (0.,np.pi,-np.pi):
+                    for s4 in (1.,-1.):
+                        if d3 or d5 or s4<0:
+                            x=seed.copy(); x[3]+=d3; x[4]*=s4; x[5]+=d5; starts.append(x)
+            rng=np.random.default_rng(0)
+            starts+=[seed+rng.uniform(-.6,.6,6) for _ in range(40)]
+            best=None
+            for x in starts:
+                try:
+                    q=self._ik_once(target,np.clip(x,self.model.lower,self.model.upper))
+                except (ValueError,RuntimeError):
+                    continue
+                cost=np.max(np.abs(q-seed))
+                if best is None or cost<best[0]: best=(cost,q)
+            if best is None: raise first
+            return best[1]
 
     def cartesian_knots(self,q0,target):
         """Sample straight translation and shortest rotation, using sequential IK."""
@@ -97,7 +123,7 @@ class TrajectoryPlanner:
     def plan(self,q0,targets):
         """Generate current→pre→grasp→lift diagnostic trajectory, in that order."""
         self.check_q(q0)
-        pre=self.ik(targets[0],q0)
+        pre=self.ik(targets[0],q0,multi=True)
         a=self.plan_joint_trajectory(q0,pre)
         b=self.plan_cartesian_trajectory(a.q[-1],targets[1],1)
         c=self.plan_cartesian_trajectory(b.q[-1],targets[2],2)
