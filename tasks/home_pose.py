@@ -249,6 +249,8 @@ def main():
           print(f'{arm} -> HOME ...', flush=True)
           for traj in trajs:
             curve, dur = stage_curve(traj, 0, 1.)
+            for _ in range(10):  # fresh feedback: planning above ran without spinning (stale > 0.3 s otherwise)
+                rclpy.spin_once(node, timeout_sec=.02)
             state, qs, _ = read_state(c)  # fresh: the other arm is where it stands now
             if np.max(np.abs(curve(0.) - qs[arm])) > .003:
                 raise RuntimeError(f'{arm} is not where the plan step started; stopped there. Run again.')
