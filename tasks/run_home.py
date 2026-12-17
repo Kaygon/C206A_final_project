@@ -4,7 +4,9 @@
 
 1. If the arms are not at HOME: 5 s countdown, then both arms go HOME (the same start pose every run).
 2. Your task runs (all prompts work as usual).
-3. When it ends for ANY reason (finished, error, Ctrl-C): 5 s countdown, then both arms go HOME again.
+3. When it ends: if it finished normally, 5 s countdown, then both arms go HOME again. If it STOPPED (error,
+   safety stop, Ctrl-C, E-stop): nothing moves until you type HOME (after an E-stop someone may be in the cell,
+   and the arm may be in a pose the trip home was never checked from).
 
 Ctrl-C during a countdown cancels that trip (the arms stay where they are). The E-stop always wins: if the arms
 cannot move, the trip fails with a message and nothing else happens. Options go BEFORE the "--":
@@ -13,6 +15,8 @@ cannot move, the trip fails with a message and nothing else happens. Options go 
   --no-end-home    skip step 3
 """
 import argparse
+import os
+import re
 import subprocess
 import sys
 import time
@@ -30,6 +34,19 @@ def countdown(what, delay):
         print('    cancelled: the arms stay where they are.', flush=True)
         return False
     return True
+
+
+STOP_WORDS = re.compile(r'STOPPED|Traceback|Interrupted|stopped \(exit|E-stop|Conflict|emergency', re.I)
+
+
+def ask_home():
+    print('\n>>> The task STOPPED. Nothing moves on its own now. Check the robot and the cell.', flush=True)
+    print('    Type HOME (Enter) to send both arms home (planned and checked first), anything else to leave them.',
+          flush=True)
+    try:
+        return input().strip() == 'HOME'
+    except (KeyboardInterrupt, EOFError):
+        return False
 
 
 def go_home(delay, what):
@@ -67,12 +84,21 @@ def main():
             return 1
 
     print('\n$ ' + ' '.join(cmd) + '\n', flush=True)
-    proc = subprocess.Popen(cmd)  # same terminal: prompts and Ctrl-C reach it
+    # same terminal: stdin and Ctrl-C reach the task; its output is echoed live and watched for stop messages
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    tail, interrupted = b'', False
     while True:
         try:
-            rc = proc.wait()
-            break
+            chunk = os.read(proc.stdout.fileno(), 4096)
+            if not chunk:
+                rc = proc.wait()
+                break
+            sys.stdout.buffer.write(chunk)
+            sys.stdout.flush()
+            tail = (tail + chunk)[-20000:]
+            continue
         except KeyboardInterrupt:  # the child got the same SIGINT; give it time to stop the arm cleanly
+            interrupted = True
             try:
                 rc = proc.wait(timeout=20)
                 break
@@ -80,10 +106,14 @@ def main():
                 proc.terminate()
             except subprocess.TimeoutExpired:
                 proc.terminate()
-    print(f'\nTask ended (exit {rc}).', flush=True)
+    stopped = interrupted or rc != 0 or bool(STOP_WORDS.search(tail.decode(errors='replace')))
+    print(f'\nTask ended (exit {rc}){" with a STOP" if stopped else ""}.', flush=True)
 
     if not a.no_end_home:
-        go_home(a.delay, 'Both arms go back to the HOME pose')
+        if not stopped:
+            go_home(a.delay, 'Both arms go back to the HOME pose')
+        elif ask_home():
+            subprocess.call(HOME_CMD[:-1])  # without --yes: it shows the plan and asks HOME once more
     return rc
 
 

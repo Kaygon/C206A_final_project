@@ -843,8 +843,11 @@ class Handover:
             problems.append(f'the move dips {dip * 100:.0f} cm')
         if top > a.max_wrist_z:
             problems.append(f'wrist rises to {top * 1000:.0f} mm (overhead beam {a.max_wrist_z * 1000:.0f})')
-        if travel > a.max_travel_deg:
-            problems.append(f'joint travel {travel:.0f} deg')
+        if travel > min(a.max_travel_deg, a.max_look_travel_deg):
+            problems.append(f'joint travel {travel:.0f} deg (limit {min(a.max_travel_deg, a.max_look_travel_deg):.0f})')
+        base_turn = abs(np.degrees(traj.q[-1][0] - traj.q[0][0]))
+        if base_turn > a.max_look_base_deg:  # a big base swing sends the whole arm sideways (the arm "went over there")
+            problems.append(f'base turns {base_turn:.0f} deg (limit {a.max_look_base_deg:.0f})')
         if z_path.min() < a.table_z + .10:
             problems.append(f'TCP goes down to {(z_path.min() - a.table_z) * 1000:.0f} mm above the table')
         if not problems:
@@ -1615,6 +1618,10 @@ def main():
     p.add_argument('--urdf', default='urdf/cell_robotiq.urdf')
     p.add_argument('--config', default='config.yaml')
     p.add_argument('--max-travel-deg', type=float, default=120.)
+    p.add_argument('--max-look-travel-deg', type=float, default=70.,
+                   help='arm B turning its camera to a hand/target: refuse bigger joint moves')
+    p.add_argument('--max-look-base-deg', type=float, default=45.,
+                   help='arm B turning its camera to a hand/target: refuse a bigger turn of the base joint')
     a = p.parse_args()
     if a.execute and not sys.stdin.isatty():
         p.error('Physical execution requires an interactive terminal')
