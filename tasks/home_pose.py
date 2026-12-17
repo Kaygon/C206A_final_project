@@ -155,19 +155,44 @@ def main():
             print('Both arms are already at HOME.', flush=True)
             return
 
+        def check_seg(arm, st, q0, q1):
+            traj = planners[arm].plan_joint_trajectory(q0, q1)
+            pr = boxes.path_problem(traj.q, arm, st) or boxes.ceiling_problem(traj.q, arm, st, a.frame_margin)
+            if pr:
+                return None, pr
+            z = np.array([(T_wb[arm] @ T)[2, 3] for T in traj.tcp])
+            if z.min() < min(z[0], z[-1]) - .05:
+                return None, f'{arm}: path dips {1000 * (min(z[0], z[-1]) - z.min()):.0f} mm below its end points'
+            return traj, None
+
+        # if the straight joint move is not clear, go in two steps: first only some joints (fold the elbow first,
+        # ...), then the rest. Each step is checked the same way.
+        VIAS = ([], [2], [2, 3, 4, 5], [1], [0, 3, 4, 5], [0], [1, 2])
+
         def plan_arm(arm, st):
             q0 = np.array([st[f'{PREFIX}{arm}_joint{i}'] for i in range(6)])
             travel = np.degrees(np.max(np.abs(home[arm][:5] - q0[:5])))
             if travel > a.max_travel_deg:
                 return None, None, f'{arm}: joint travel {travel:.0f} deg > {a.max_travel_deg:.0f}'
-            traj = planners[arm].plan_joint_trajectory(q0, home[arm])
-            pr = boxes.path_problem(traj.q, arm, st) or boxes.ceiling_problem(traj.q, arm, st, a.frame_margin)
-            if pr:
-                return None, None, pr
-            z = np.array([(T_wb[arm] @ T)[2, 3] for T in traj.tcp])
-            if z.min() < min(z[0], z[-1]) - .05:
-                return None, None, f'{arm}: path dips {1000 * (min(z[0], z[-1]) - z.min()):.0f} mm below its end points'
-            return traj, travel, None
+            first_why = None
+            for first in VIAS:
+                pts = [q0, home[arm]]
+                if first:
+                    v = q0.copy()
+                    v[first] = home[arm][first]
+                    if np.max(np.abs(v - q0)) < 1e-3 or np.max(np.abs(v - home[arm])) < 1e-3:
+                        continue
+                    pts = [q0, v, home[arm]]
+                trajs, why = [], None
+                for p0, p1 in zip(pts[:-1], pts[1:]):
+                    traj, why = check_seg(arm, st, p0, p1)
+                    if why:
+                        break
+                    trajs.append(traj)
+                if why is None:
+                    return trajs, (travel, f'joints {first} first' if first else 'one move'), None
+                first_why = first_why or why
+            return None, None, first_why
 
         plans, reasons = None, []
         for order in (('arm_b', 'arm_a'), ('arm_a', 'arm_b')):
@@ -189,9 +214,10 @@ def main():
         if plans is None:
             raise RuntimeError('No clear way home, nothing moved. ' + ' | '.join(reasons) +
                                '. Move the arm that is in the way by hand (web page) and run again.')
-        for arm, traj, travel in plans:
-            spin = np.degrees(traj.q[-1][5] - traj.q[0][5])
-            print(f'{arm}: joint move {traj.time[-1]:.1f} s, largest travel of joints 0-4 {travel:.0f} deg, '
+        for arm, trajs, (travel, how) in plans:
+            spin = np.degrees(trajs[-1].q[-1][5] - trajs[0].q[0][5])
+            print(f'{arm}: {how} ({len(trajs)} step{"s" if len(trajs) > 1 else ""}), '
+                  f'{sum(t.time[-1] for t in trajs):.1f} s, largest travel of joints 0-4 {travel:.0f} deg, '
                   f'wrist 3 turns {spin:+.0f} deg. '
                   f'NOT checked against the engine, table, cables or people.', flush=True)
         if not a.execute:
@@ -205,12 +231,13 @@ def main():
             pass
 
         ca = None
-        for arm, traj, _ in plans:
+        for arm, trajs, _ in plans:
+          print(f'{arm} -> HOME ...', flush=True)
+          for traj in trajs:
             curve, dur = stage_curve(traj, 0, 1.)
             state, qs, _ = read_state(c)  # fresh: the other arm is where it stands now
             if np.max(np.abs(curve(0.) - qs[arm])) > .003:
-                raise RuntimeError(f'{arm} is not where the plan started; nothing moved for it. Run again.')
-            print(f'{arm} -> HOME ...', flush=True)
+                raise RuntimeError(f'{arm} is not where the plan step started; stopped there. Run again.')
             if arm == 'arm_b':
                 c.frozen = state
                 c.hold_before, c.hold_after, c.acquire_s = .3, 1., .3
@@ -225,7 +252,7 @@ def main():
                 ca.max_rate = limits.execution_velocity
                 ca.acquire()
                 ca.move(curve, dur)
-            print(f'{arm} at HOME.', flush=True)
+          print(f'{arm} at HOME.', flush=True)
         print('Both arms at HOME.', flush=True)
     except KeyboardInterrupt:
         print('Interrupted. Inspect robot.', flush=True)
