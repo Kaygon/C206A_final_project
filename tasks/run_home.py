@@ -4,9 +4,10 @@
 
 1. If the arms are not at HOME: 5 s countdown, then both arms go HOME (the same start pose every run).
 2. Your task runs (all prompts work as usual).
-3. When it ends: if it finished normally, 5 s countdown, then both arms go HOME again. If it STOPPED (error,
-   safety stop, Ctrl-C, E-stop): nothing moves until you type HOME (after an E-stop someone may be in the cell,
-   and the arm may be in a pose the trip home was never checked from).
+3. When it ends for any reason (finished, error, safety stop, Ctrl-C): countdown, then both arms go HOME again
+   (5 s after a normal end, 10 s after a stop). The trip home is planned and checked first; if it is not clear,
+   nothing moves. EXCEPTION: after an E-stop or a sign of contact (tracking error, an arm moved that should not
+   have, robot refusing control) nothing moves until you type HOME.
 
 Ctrl-C during a countdown cancels that trip (the arms stay where they are). The E-stop always wins: if the arms
 cannot move, the trip fails with a message and nothing else happens. Options go BEFORE the "--":
@@ -37,10 +38,13 @@ def countdown(what, delay):
 
 
 STOP_WORDS = re.compile(r'STOPPED|Traceback|Interrupted|stopped \(exit|E-stop|Conflict|emergency', re.I)
+# a possible collision or E-stop: never move on our own after these
+DANGER_WORDS = re.compile(r'Tracking error|Frozen configuration changed|Conflict|E-stop|emergency|'
+                          r'moved unexpectedly|STOP NOT CONFIRMED|Unexpected jaw travel', re.I)
 
 
 def ask_home():
-    print('\n>>> The task STOPPED. Nothing moves on its own now. Check the robot and the cell.', flush=True)
+    print('\n>>> Possible E-stop or contact. Nothing moves on its own now. Check the robot and the cell.', flush=True)
     print('    Type HOME (Enter) to send both arms home (planned and checked first), anything else to leave them.',
           flush=True)
     try:
@@ -106,12 +110,14 @@ def main():
                 proc.terminate()
             except subprocess.TimeoutExpired:
                 proc.terminate()
-    stopped = interrupted or rc != 0 or bool(STOP_WORDS.search(tail.decode(errors='replace')))
+    text = tail.decode(errors='replace')
+    stopped = interrupted or rc != 0 or bool(STOP_WORDS.search(text))
+    danger = bool(DANGER_WORDS.search(text))
     print(f'\nTask ended (exit {rc}){" with a STOP" if stopped else ""}.', flush=True)
 
     if not a.no_end_home:
-        if not stopped:
-            go_home(a.delay, 'Both arms go back to the HOME pose')
+        if not danger:
+            go_home(a.delay if not stopped else max(a.delay, 10), 'Both arms go back to the HOME pose')
         elif ask_home():
             subprocess.call(HOME_CMD[:-1])  # without --yes: it shows the plan and asks HOME once more
     return rc

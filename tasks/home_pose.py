@@ -13,6 +13,7 @@ The gripper is not touched (a cover that is still held stays held).
 Wrist 3 (joint 5) goes to the nearest equivalent angle (+-360 deg is the same pose), not the stored number.
 """
 import argparse
+import itertools
 import sys
 import time
 
@@ -69,6 +70,7 @@ def main():
     p.add_argument('--velocity', type=float, default=.25)
     p.add_argument('--acceleration', type=float, default=.5)
     p.add_argument('--max-travel-deg', type=float, default=220., help='refuse bigger moves of joints 0-4 (wrist 3 = joint 5 may turn up to its limits: it only spins the gripper)')
+    p.add_argument('--plan-budget-s', type=float, default=60., help='seconds to search for a clear way home')
     p.add_argument('--arm-gap', type=float, default=.03, help='margin between the two arms\' boxes (m)')
     p.add_argument('--frame-margin', type=float, default=.03, help='margin to the overhead frame (m)')
     p.add_argument('--urdf', default='urdf/cell_robotiq.urdf')
@@ -189,14 +191,26 @@ def main():
                 return None, None, f'{arm}: joint travel {travel:.0f} deg > {a.max_travel_deg:.0f}'
             floor = min(lowest(arm, st, q0), lowest(arm, st, home[arm])) - .01
             first_why = None
-            for first in VIAS:
+            # candidate middle poses: whole joints first (VIAS), then a grid of fractions of the way per joint
+            # (0, 1/2, 1 for joints 0-4; wrist 3 half way), simplest first; every step is checked the same way
+            grid = [np.r_[f, .5] for f in itertools.product((0., .5, 1.), repeat=5)]
+            grid.sort(key=lambda f: np.sum(np.abs(f[:5] - np.round(f[:5]))))
+            cands = [None] + [('first', f) for f in VIAS if f] + [('frac', f) for f in grid]
+            t_end = time.monotonic() + a.plan_budget_s
+            for cand in cands:
+                if time.monotonic() > t_end:
+                    break
                 pts = [q0, home[arm]]
-                if first:
+                if cand is not None:
                     v = q0.copy()
-                    v[first] = home[arm][first]
+                    if cand[0] == 'first':
+                        v[cand[1]] = home[arm][cand[1]]
+                    else:
+                        v = q0 + cand[1] * (home[arm] - q0)
                     if np.max(np.abs(v - q0)) < 1e-3 or np.max(np.abs(v - home[arm])) < 1e-3:
                         continue
                     pts = [q0, v, home[arm]]
+                first = cand
                 trajs, why = [], None
                 for p0, p1 in zip(pts[:-1], pts[1:]):
                     traj, why = check_seg(arm, st, p0, p1, floor)
@@ -204,7 +218,9 @@ def main():
                         break
                     trajs.append(traj)
                 if why is None:
-                    return trajs, (travel, f'joints {first} first' if first else 'one move'), None
+                    how = 'one move' if first is None else (f'joints {first[1]} first' if first[0] == 'first' else
+                                                            'via a middle pose')
+                    return trajs, (travel, how), None
                 first_why = first_why or why
             return None, None, first_why
 
