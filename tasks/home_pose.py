@@ -155,14 +155,27 @@ def main():
             print('Both arms are already at HOME.', flush=True)
             return
 
-        def check_seg(arm, st, q0, q1):
+        def lowest(arm, st, q):
+            """Lowest world z of the wrist end of `arm` at joints q: wrists, camera, gripper, fingers (the parts that
+            reach the engine; the shoulder parts near the base are always low and say nothing)."""
+            s2 = dict(st)
+            s2.update({f'{PREFIX}{arm}_joint{i}': float(v) for i, v in enumerate(q)})
+            R, cc, h, names = boxes.boxes(s2, arm)
+            bot = cc[:, 2] - np.sum(np.abs(R[:, 2, :]) * h, axis=1)
+            keep = [any(k in n for k in ('wrist', 'rq', 'camera', 'tcp', 'gripper', 'tool')) for n in names]
+            return float(np.min(bot[keep]))
+
+        def check_seg(arm, st, q0, q1, floor):
+            """floor: no part of the arm may go lower than this (world z) anywhere on the way. It is set from the
+            START and HOME poses of the whole trip, so a two-step plan cannot reach down between them."""
             traj = planners[arm].plan_joint_trajectory(q0, q1)
             pr = boxes.path_problem(traj.q, arm, st) or boxes.ceiling_problem(traj.q, arm, st, a.frame_margin)
             if pr:
                 return None, pr
-            z = np.array([(T_wb[arm] @ T)[2, 3] for T in traj.tcp])
-            if z.min() < min(z[0], z[-1]) - .05:
-                return None, f'{arm}: path dips {1000 * (min(z[0], z[-1]) - z.min()):.0f} mm below its end points'
+            low = min(lowest(arm, st, q) for q in traj.q[::3])
+            if low < floor:
+                return None, (f'{arm}: a part would go {1000 * (floor - low):.0f} mm lower than at the start/HOME '
+                              f'(down to z {1000 * low:.0f} mm: engine/table)')
             return traj, None
 
         # if the straight joint move is not clear, go in two steps: first only some joints (fold the elbow first,
@@ -174,6 +187,7 @@ def main():
             travel = np.degrees(np.max(np.abs(home[arm][:5] - q0[:5])))
             if travel > a.max_travel_deg:
                 return None, None, f'{arm}: joint travel {travel:.0f} deg > {a.max_travel_deg:.0f}'
+            floor = min(lowest(arm, st, q0), lowest(arm, st, home[arm])) - .01
             first_why = None
             for first in VIAS:
                 pts = [q0, home[arm]]
@@ -185,7 +199,7 @@ def main():
                     pts = [q0, v, home[arm]]
                 trajs, why = [], None
                 for p0, p1 in zip(pts[:-1], pts[1:]):
-                    traj, why = check_seg(arm, st, p0, p1)
+                    traj, why = check_seg(arm, st, p0, p1, floor)
                     if why:
                         break
                     trajs.append(traj)
@@ -213,7 +227,7 @@ def main():
             reasons.append(f'order {" then ".join(order)}: {bad}')
         if plans is None:
             raise RuntimeError('No clear way home, nothing moved. ' + ' | '.join(reasons) +
-                               '. Move the arm that is in the way by hand (web page) and run again.')
+                               '. Move the arm by hand (web page): UP and away from the engine first, then run again.')
         for arm, trajs, (travel, how) in plans:
             spin = np.degrees(trajs[-1].q[-1][5] - trajs[0].q[0][5])
             print(f'{arm}: {how} ({len(trajs)} step{"s" if len(trajs) > 1 else ""}), '
