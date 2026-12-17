@@ -1,0 +1,91 @@
+"""Run any task between two trips to the fixed HOME pose (tasks.home_pose).
+
+  python -u -m tasks.run_home -- python -u -m tasks.handover --execute --max-wrist-z 0.92
+
+1. If the arms are not at HOME: 5 s countdown, then both arms go HOME (the same start pose every run).
+2. Your task runs (all prompts work as usual).
+3. When it ends for ANY reason (finished, error, Ctrl-C): 5 s countdown, then both arms go HOME again.
+
+Ctrl-C during a countdown cancels that trip (the arms stay where they are). The E-stop always wins: if the arms
+cannot move, the trip fails with a message and nothing else happens. Options go BEFORE the "--":
+  --delay 5        seconds of countdown
+  --no-start-home  skip step 1
+  --no-end-home    skip step 3
+"""
+import argparse
+import subprocess
+import sys
+import time
+
+HOME_CMD = [sys.executable, '-u', '-m', 'tasks.home_pose', '--execute', '--yes']
+
+
+def countdown(what, delay):
+    print(f'\n>>> {what} in {delay} s. Hand on the E-stop. Ctrl-C cancels.', flush=True)
+    try:
+        for s in range(delay, 0, -1):
+            print(f'    {s} ...', flush=True)
+            time.sleep(1.)
+    except KeyboardInterrupt:
+        print('    cancelled: the arms stay where they are.', flush=True)
+        return False
+    return True
+
+
+def go_home(delay, what):
+    """'ok', 'cancel' (you pressed Ctrl-C in the countdown) or 'fail'."""
+    if not countdown(what, delay):
+        return 'cancel'
+    try:
+        rc = subprocess.call(HOME_CMD)
+    except KeyboardInterrupt:
+        print('Home trip interrupted. Inspect robot.', flush=True)
+        return 'fail'
+    if rc != 0:
+        print(f'Home trip failed (exit {rc}). The arms may not be home: look at them before the next run.', flush=True)
+        return 'fail'
+    return 'ok'
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('--delay', type=int, default=5)
+    p.add_argument('--no-start-home', action='store_true')
+    p.add_argument('--no-end-home', action='store_true')
+    p.add_argument('cmd', nargs=argparse.REMAINDER, help='-- command to run')
+    a = p.parse_args()
+    cmd = a.cmd[1:] if a.cmd and a.cmd[0] == '--' else a.cmd
+    if not cmd:
+        p.error('Give the command after "--", e.g. -- python -u -m tasks.handover --execute')
+    if not sys.stdin.isatty():
+        p.error('Requires an interactive terminal')
+
+    if not a.no_start_home:
+        # home_pose only moves an arm that is away from HOME (it prints "already at HOME" otherwise)
+        if go_home(a.delay, 'Both arms go to the HOME pose (start)') == 'fail':
+            print('Not starting the task: the arms could not be brought to HOME.', flush=True)
+            return 1
+
+    print('\n$ ' + ' '.join(cmd) + '\n', flush=True)
+    proc = subprocess.Popen(cmd)  # same terminal: prompts and Ctrl-C reach it
+    while True:
+        try:
+            rc = proc.wait()
+            break
+        except KeyboardInterrupt:  # the child got the same SIGINT; give it time to stop the arm cleanly
+            try:
+                rc = proc.wait(timeout=20)
+                break
+            except KeyboardInterrupt:
+                proc.terminate()
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+    print(f'\nTask ended (exit {rc}).', flush=True)
+
+    if not a.no_end_home:
+        go_home(a.delay, 'Both arms go back to the HOME pose')
+    return rc
+
+
+if __name__ == '__main__':
+    sys.exit(main())
