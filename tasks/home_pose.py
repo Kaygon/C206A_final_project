@@ -68,7 +68,7 @@ def main():
     p.add_argument('--yes', action='store_true', help='no HOME prompt (used by tasks.run_home, which counts down 5 s)')
     p.add_argument('--velocity', type=float, default=.25)
     p.add_argument('--acceleration', type=float, default=.5)
-    p.add_argument('--max-travel-deg', type=float, default=220., help='refuse bigger joint moves')
+    p.add_argument('--max-travel-deg', type=float, default=220., help='refuse bigger moves of joints 0-4 (wrist 3 = joint 5 may turn up to its limits: it only spins the gripper)')
     p.add_argument('--arm-gap', type=float, default=.03, help='margin between the two arms\' boxes (m)')
     p.add_argument('--frame-margin', type=float, default=.03, help='margin to the overhead frame (m)')
     p.add_argument('--urdf', default='urdf/cell_robotiq.urdf')
@@ -147,7 +147,8 @@ def main():
         print(f'HOME saved {saved}.', flush=True)
         for arm in ARMS:
             err = np.degrees(np.max(np.abs(qs[arm] - home[arm])))
-            print(f'  {arm}: {"at HOME" if arm not in todo else f"{err:.0f} deg away"}  (jaw {jaws[arm]:.2f})', flush=True)
+            print(f'  {arm}: {"at HOME" if arm not in todo else f"{err:.0f} deg away"}  (jaw {jaws[arm]:.2f}); now (deg) '
+                  f'{np.round(np.degrees(qs[arm]), 1).tolist()}', flush=True)
         if jaws['arm_b'] < .9:
             print('  Arm B jaw is closed: it keeps whatever it holds on the way home.', flush=True)
         if not todo:
@@ -156,7 +157,7 @@ def main():
 
         def plan_arm(arm, st):
             q0 = np.array([st[f'{PREFIX}{arm}_joint{i}'] for i in range(6)])
-            travel = np.degrees(np.max(np.abs(home[arm] - q0)))
+            travel = np.degrees(np.max(np.abs(home[arm][:5] - q0[:5])))
             if travel > a.max_travel_deg:
                 return None, None, f'{arm}: joint travel {travel:.0f} deg > {a.max_travel_deg:.0f}'
             traj = planners[arm].plan_joint_trajectory(q0, home[arm])
@@ -189,7 +190,9 @@ def main():
             raise RuntimeError('No clear way home, nothing moved. ' + ' | '.join(reasons) +
                                '. Move the arm that is in the way by hand (web page) and run again.')
         for arm, traj, travel in plans:
-            print(f'{arm}: joint move {traj.time[-1]:.1f} s, largest joint travel {travel:.0f} deg. '
+            spin = np.degrees(traj.q[-1][5] - traj.q[0][5])
+            print(f'{arm}: joint move {traj.time[-1]:.1f} s, largest travel of joints 0-4 {travel:.0f} deg, '
+                  f'wrist 3 turns {spin:+.0f} deg. '
                   f'NOT checked against the engine, table, cables or people.', flush=True)
         if not a.execute:
             print('READ ONLY (no --execute). No robot commands.', flush=True)
