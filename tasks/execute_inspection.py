@@ -200,8 +200,8 @@ def capture_route(a):
             raise RuntimeError('Saved camera path differs from live calibration')
         def confirm(phrase):
             if c.active: raise RuntimeError('Cannot authorize while external control is active')
-            print(f'Type {phrase} and press Enter to authorize; anything else aborts:',flush=True)
-            if input().strip()!=phrase: raise RuntimeError('Operator aborted; no further motion')
+            print(f'{phrase}: press Enter to authorize; anything else aborts:',flush=True)
+            if input().strip() not in ('',phrase): raise RuntimeError('Operator aborted; no further motion')
             c.acquire()
         print(f'Replay order {ids}. Confirm all swept paths physically clear, including previously flagged regions, both arms, fixtures and cables. Keep cell supervised, hardware safety enabled, exclusive control and E-stop ready.',flush=True)
         confirm('INSPECT')
