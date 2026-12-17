@@ -1771,7 +1771,7 @@ def main():
             if link.plate() is not None or (attempt == 0 and not a.look_at and ho.wait_lock(4.) is not None):
                 say('The wrist camera already sees the plate.')
                 break
-            if attempt == 0 and not a.look_at:
+            if not a.look_at:
                 where = 'about x 1100 y 650 mm, 20-30 cm above the table'
                 try:  # where arm B's wrist camera looks NOW (it depends on the start pose): 30 cm in front of it
                     T_c = T_of(link.buf.lookup_transform('world', CAM_OPT, Time(), timeout=Duration(seconds=.5)))
@@ -1781,6 +1781,13 @@ def main():
                     pass
                 say('  arm B\'s wrist camera does not see the plate. Easiest: hold it in front of that camera '
                     f'({where}, top face to the camera).')
+                # arm B's look-at moves are often refused (overhead beam, travel limits), so give the person
+                # time to bring the plate to where the camera already looks before searching with the clouds
+                wait_s = 15. if attempt == 0 else 8.
+                say(f'  waiting {wait_s:.0f} s for the plate there (arm B does not move)...')
+                if ho.wait_lock(wait_s) is not None or link.plate() is not None:
+                    say('The wrist camera sees the plate.')
+                    break
             if a.look_at:
                 targets = [np.array(a.look_at) / 1000]
                 say(f'Looking at the given point x {a.look_at[0]:.0f} y {a.look_at[1]:.0f} z {a.look_at[2]:.0f} mm.')
