@@ -130,13 +130,13 @@ class FullPreview(Node):
 
 def gate(node, phrase):
     """Keep preview/feedback callbacks alive while awaiting terminal approval."""
-    print(('Type '+phrase+' to authorize; anything else aborts:') if phrase else
+    print((phrase+': press Enter to continue; anything else aborts:') if phrase else
           'Press Enter ONLY after confirming secure object retention and clear lift path; any other input aborts:', flush=True)
     while rclpy.ok():
         rclpy.spin_once(node, timeout_sec=.05)
         if select.select([sys.stdin], [], [], 0)[0]:
             line = sys.stdin.readline()
-            if not line or line.strip() != phrase:
+            if not line or line.strip() not in ('', phrase):  # Enter (or the old typed word)
                 raise RuntimeError('Operator aborted; no further stage')
             return
     raise RuntimeError('ROS stopped')

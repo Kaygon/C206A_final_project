@@ -22,7 +22,7 @@ def main():
         if not all(np.isfinite(v) for v in [a.close_target,a.gripper_speed,*a.contact_window]) or not 0<=a.close_target<=a.contact_window[0]<=a.contact_window[1]<.99 or not 0<a.gripper_speed<=.2: raise ValueError('Invalid gripper parameters')
         print('Existing plan may be old. Revalidate the ORIGINAL object pose and remaining full-mesh preview now; confirm no workspace changes, supervisor approval, approved hardware gripping settings, E-stop readiness. No automatic replanning.')
         def gate(label):
-            if input('Type '+label+' to authorize, anything else aborts: ').strip()!=label: raise RuntimeError('Operator aborted; no further stage')
+            if input(label+': press Enter to continue, anything else aborts: ').strip() not in ('',label): raise RuntimeError('Operator aborted; no further stage')
         gate('EXECUTE ARM B DESCENT'); c.acquire(); c.move(lambda t:plan.curve(1,t),plan.duration(1)); print('Descent completed; inspect fingertip placement.')
         c.set_start(plan.curve(2,0),1.); c.acquire(); gate('EXECUTE ARM B GRASP'); c.acquire(); g=c.close(a.close_target,a.gripper_speed,a.contact_window); print('Observed jaw fraction:',g,'Position only; no verified gripping force. Check actual retention and that gripper holds after session stop.')
         c.set_start(plan.curve(2,0),g); c.acquire(); gate('EXECUTE ARM B LIFT'); c.acquire(); c.move(lambda t:plan.curve(2,t),plan.duration(2)); print('Lift completed. Inspect retained object; no automatic release.')

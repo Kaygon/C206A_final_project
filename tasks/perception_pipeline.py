@@ -56,7 +56,7 @@ def visualizer(module, *args):
 
 def gate(word, message):
     print(message, flush=True)
-    if input(f'Type {word} to continue (anything else aborts): ').strip() != word:
+    if input(f'{word}: press Enter to continue (anything else aborts): ').strip() not in ('', word):
         raise RuntimeError('Operator cancelled')
 
 

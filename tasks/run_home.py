@@ -7,7 +7,7 @@
 3. When it ends for any reason (finished, error, safety stop, Ctrl-C): countdown, then both arms go HOME again
    (5 s after a normal end, 10 s after a stop). The trip home is planned and checked first; if it is not clear,
    nothing moves. EXCEPTION: after an E-stop or a sign of contact (tracking error, an arm moved that should not
-   have, robot refusing control) nothing moves until you type HOME.
+   have, robot refusing control) nothing moves until you press Enter.
 
 Ctrl-C during a countdown cancels that trip (the arms stay where they are). The E-stop always wins: if the arms
 cannot move, the trip fails with a message and nothing else happens. Options go BEFORE the "--":
@@ -45,10 +45,10 @@ DANGER_WORDS = re.compile(r'Tracking error|Frozen configuration changed|Conflict
 
 def ask_home():
     print('\n>>> Possible E-stop or contact. Nothing moves on its own now. Check the robot and the cell.', flush=True)
-    print('    Type HOME (Enter) to send both arms home (planned and checked first), anything else to leave them.',
+    print('    Press Enter to send both arms home (planned and checked first); type anything else to leave them.',
           flush=True)
     try:
-        return input().strip() == 'HOME'
+        return input().strip() in ('', 'HOME')
     except (KeyboardInterrupt, EOFError):
         return False
 

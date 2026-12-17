@@ -1,9 +1,9 @@
 """Fixed HOME pose for both arms: save it once, go back to it any time.
 
-  python -u -m tasks.home_pose --save      # arms are standing in the pose you want (type SAVE)
+  python -u -m tasks.home_pose --save      # arms are standing in the pose you want (press Enter)
   python -u -m tasks.home_pose --set-deg A0 .. A5 B0 .. B5   # write HOME from typed joint angles (no motion)
   python -u -m tasks.home_pose             # plan + print only (no motion)
-  python -u -m tasks.home_pose --execute   # both arms to HOME, one at a time (type HOME)
+  python -u -m tasks.home_pose --execute   # both arms to HOME, one at a time (press Enter)
 
 The pose is stored in calibration/home_pose.yaml (joint angles of arm A and arm B).
 The move is a joint interpolation, one arm at a time. Before any motion, both orders (B then A, A then B) are

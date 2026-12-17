@@ -63,7 +63,7 @@ def main():
         if not args.execute: return
         if args.reviewed_sha256!=digest: raise RuntimeError('Reviewed digest missing or mismatched')
         print('Only proceed with cleared workspace, full mesh path reviewed, object unchanged, lab supervisor approval, approved hardware limits and E-stop accessible.')
-        if input('Type EXECUTE ARM B PREGRASP to authorize: ').strip()!='EXECUTE ARM B PREGRASP': return
+        if input('EXECUTE ARM B PREGRASP: press Enter to authorize: ').strip() not in ('','EXECUTE ARM B PREGRASP'): return
         if not 0<=time.time()-created<=300: raise RuntimeError('Frozen plan older than 300 seconds; regenerate and review')
         acquire(); controller.run(curve,duration); print('Pre-grasp completed; external-control stop returned. Inspect before any further motion.')
     finally:

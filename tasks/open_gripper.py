@@ -1,6 +1,6 @@
 """Open the Arm B gripper where the arm is (recovery after an interrupted run). The arm does not move.
 
-  python -u -m tasks.open_gripper          # type OPEN to confirm
+  python -u -m tasks.open_gripper          # press Enter to confirm
 Hold the cover or make sure it can drop safely before confirming.
 """
 import argparse

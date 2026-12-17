@@ -288,7 +288,7 @@ def scan(a):
         c=RemainingController(node,cfg,state)
         # Existing feedback check compares both arms and jaws to the preview state.
         c.acquire()
-        if input('Confirm all four swept paths including entry have been verified, cell unchanged, exclusive control and E-stop ready. Type SCAN: ').strip()!='SCAN':
+        if input('Confirm all four swept paths including entry have been verified, cell unchanged, exclusive control and E-stop ready. Press Enter: ').strip() not in ('','SCAN'):
             print('Cancelled; no robot motion.')
             return
         c.acquire()
