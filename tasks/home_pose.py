@@ -1,6 +1,7 @@
 """Fixed HOME pose for both arms: save it once, go back to it any time.
 
   python -u -m tasks.home_pose --save      # arms are standing in the pose you want (type SAVE)
+  python -u -m tasks.home_pose --set-deg A0 .. A5 B0 .. B5   # write HOME from typed joint angles (no motion)
   python -u -m tasks.home_pose             # plan + print only (no motion)
   python -u -m tasks.home_pose --execute   # both arms to HOME, one at a time (type HOME)
 
@@ -9,6 +10,7 @@ The move is a joint interpolation, one arm at a time. Before any motion, both or
 checked against the arm-arm boxes, the overhead frame and a dip limit; if neither order is clear nothing moves.
 It is NOT checked against the engine, the table, cables or a person: watch it and hold the E-stop.
 The gripper is not touched (a cover that is still held stays held).
+Wrist 3 (joint 5) goes to the nearest equivalent angle (+-360 deg is the same pose), not the stored number.
 """
 import argparse
 import sys
@@ -60,6 +62,8 @@ def load_home():
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--save', action='store_true', help='store the arms\' CURRENT joints as HOME')
+    p.add_argument('--set-deg', type=float, nargs=12, metavar='DEG',
+                   help='store HOME from 12 joint angles in degrees (arm A j0..j5, then arm B j0..j5); no motion')
     p.add_argument('--execute', action='store_true')
     p.add_argument('--yes', action='store_true', help='no HOME prompt (used by tasks.run_home, which counts down 5 s)')
     p.add_argument('--velocity', type=float, default=.25)
@@ -72,6 +76,16 @@ def main():
     a = p.parse_args()
     if (a.save or (a.execute and not a.yes)) and not sys.stdin.isatty():
         p.error('This needs an interactive terminal (or --yes for --execute)')
+
+    if a.set_deg:
+        qd = {'arm_a': a.set_deg[:6], 'arm_b': a.set_deg[6:]}
+        with open(HOME_FILE, 'w') as f:
+            yaml.safe_dump({'saved': time.strftime('%Y-%m-%d %H:%M:%S') + ' (typed with --set-deg)',
+                            **{arm: {'joints_rad': [float(np.radians(v)) for v in qd[arm]],
+                                     'joints_deg': [float(v) for v in qd[arm]]} for arm in ARMS}}, f, sort_keys=False)
+        print(f'Saved {HOME_FILE}: arm A {qd["arm_a"]}, arm B {qd["arm_b"]} (deg). Nothing moved.', flush=True)
+        print('Next: python -u -m tasks.home_pose   (plan only), then --execute', flush=True)
+        return
 
     with open(a.config) as f:
         cfg = yaml.safe_load(f)['arms']
@@ -119,6 +133,8 @@ def main():
             except Exception as e:
                 raise RuntimeError(f'No tf {arm}_base <- world ({e}). Is the calibration terminal running?')
 
+        for arm in ARMS:  # wrist 3: nearest equivalent angle, no full turn for nothing
+            home[arm][5] = qs[arm][5] + (home[arm][5] - qs[arm][5] + np.pi) % (2 * np.pi) - np.pi
         todo = [arm for arm in ARMS if np.max(np.abs(qs[arm] - home[arm])) > AT_HOME_RAD]
         print(f'HOME saved {saved}.', flush=True)
         for arm in ARMS:
