@@ -1765,8 +1765,15 @@ def main():
                 say('The wrist camera already sees the plate.')
                 break
             if attempt == 0 and not a.look_at:
+                where = 'about x 1100 y 650 mm, 20-30 cm above the table'
+                try:  # where arm B's wrist camera looks NOW (it depends on the start pose): 30 cm in front of it
+                    T_c = T_of(link.buf.lookup_transform('world', CAM_OPT, Time(), timeout=Duration(seconds=.5)))
+                    pt = T_c[:3, 3] + .3 * T_c[:3, 2]
+                    where = f'about x {pt[0] * 1000:.0f} y {pt[1] * 1000:.0f} z {pt[2] * 1000:.0f} mm, 30 cm in front of it'
+                except Exception:
+                    pass
                 say('  arm B\'s wrist camera does not see the plate. Easiest: hold it in front of that camera '
-                    '(about x 1100 y 650 mm, 20-30 cm above the table, top face to the camera).')
+                    f'({where}, top face to the camera).')
             if a.look_at:
                 targets = [np.array(a.look_at) / 1000]
                 say(f'Looking at the given point x {a.look_at[0]:.0f} y {a.look_at[1]:.0f} z {a.look_at[2]:.0f} mm.')
@@ -1794,7 +1801,15 @@ def main():
                     link.spin(5.)
                     continue
                 say(f'  saved {getattr(find_person, "last_ply", out_dir)} (open in RViz/MeshLab to check)')
-                targets = [cd['target'] for cd in cands[:2]]
+                # a plate seen at the tip of a cluster wins, even a big one (a person's arm reaching in with the
+                # plate is 1500-2000 cm^3), unless that cluster is at arm A (its parked arm looked like that)
+                try:
+                    tip_a = (ho.T_wa @ ho.model_a.fk(ho.qa()))[:3, 3] if ho.use_a else None
+                except Exception:
+                    tip_a = np.array([np.inf, np.inf, 0.]) if ho.use_a else None  # unknown: treat no cluster as arm A
+                cands.sort(key=lambda cd: not (cd['plate'] is not None and
+                                               (tip_a is None or np.linalg.norm(cd['target'][:2] - tip_a[:2]) > .35)))
+                targets = [cd['target'] for cd in cands[:3]]
             locked = None
             for target in targets:
                 # The blocking cloud search or a previous IK attempt can outlast
