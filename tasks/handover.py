@@ -1434,8 +1434,22 @@ def table_pick(ho, a, node, link, cover, engine_xy_mm, out_dir, py):
     seat. Arm A captures the seat and parks (the match runs in the background); when the match is done,
     pick_and_place picks and places with arm B (its own Enter, its own check)."""
     if node.count_publishers('/grasp/base_waypoints') == 0:
-        raise SystemExit('Table pick needs the grasp transformer terminal: python3 '
-                         'perception/grasp_oop_documented/grasp_pose_transformer.py --ros-args -p depth_correction_mm:=3.0')
+        # Not running in its own terminal: start it here (stopped again when this run ends).
+        say('Grasp transformer not running: starting it.')
+        tf_proc = subprocess.Popen(
+            [py, 'perception/grasp_oop_documented/grasp_pose_transformer.py', '--ros-args',
+             '-p', 'depth_correction_mm:=3.0'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        import atexit
+        atexit.register(lambda: tf_proc.poll() is None and tf_proc.terminate())
+        t0 = time.time()
+        while node.count_publishers('/grasp/base_waypoints') == 0 and time.time() - t0 < 20:
+            if tf_proc.poll() is not None:
+                break
+            rclpy.spin_once(node, timeout_sec=.2)
+        if node.count_publishers('/grasp/base_waypoints') == 0:
+            raise SystemExit('Could not start the grasp transformer. Start it in its own terminal: python3 '
+                             'perception/grasp_oop_documented/grasp_pose_transformer.py --ros-args '
+                             '-p depth_correction_mm:=3.0')
     target = np.r_[np.array(cover['xy_mm']) / 1000, a.table_z + .01]
     traj_b = ho.b_look_down(target, a.cover_view_h)
     cb, db = stage_curve(traj_b, 0, 1.)
