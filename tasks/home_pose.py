@@ -133,8 +133,16 @@ def main():
             except Exception as e:
                 raise RuntimeError(f'No tf {arm}_base <- world ({e}). Is the calibration terminal running?')
 
-        for arm in ARMS:  # wrist 3: nearest equivalent angle, no full turn for nothing
-            home[arm][5] = qs[arm][5] + (home[arm][5] - qs[arm][5] + np.pi) % (2 * np.pi) - np.pi
+        for arm in ARMS:  # wrist 3: the equivalent angle (+-360) nearest to now that is inside the joint limits
+            lo, hi = models[arm].lower[5], models[arm].upper[5]
+            opts = [home[arm][5] + k * 2 * np.pi for k in range(-2, 3)]
+            opts = [v for v in opts if lo <= v <= hi] or [home[arm][5]]
+            home[arm][5] = min(opts, key=lambda v: abs(v - qs[arm][5]))
+            bad = [i for i in range(6) if not models[arm].lower[i] - 1e-8 <= home[arm][i] <= models[arm].upper[i] + 1e-8]
+            if bad:
+                raise SystemExit(f'{arm}: HOME joint(s) {bad} outside the joint limits ' +
+                                 ', '.join(f'j{i} {np.degrees(home[arm][i]):.0f} deg (limits {np.degrees(models[arm].lower[i]):.0f}'
+                                           f'..{np.degrees(models[arm].upper[i]):.0f})' for i in bad) + '. Nothing moved.')
         todo = [arm for arm in ARMS if np.max(np.abs(qs[arm] - home[arm])) > AT_HOME_RAD]
         print(f'HOME saved {saved}.', flush=True)
         for arm in ARMS:
