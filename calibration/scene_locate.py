@@ -186,9 +186,9 @@ def classify(blobs, area):
     return cover, engine
 
 
-def capture():
+def capture(name="overview"):
     out = subprocess.run([sys.executable, os.path.join(HERE, "capture_view.py"), "--camera", "overview_camera",
-                          "--name", "overview"], capture_output=True, text=True)
+                          "--name", name], capture_output=True, text=True)
     print(out.stdout, end="")
     m = re.search(r"saved (\S+)", out.stdout)
     if out.returncode != 0 or not m:
@@ -201,6 +201,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("folder", nargs="?", help="overview capture (default: newest overview_* capture)")
     parser.add_argument("--capture", action="store_true", help="take a fresh overview picture first")
+    parser.add_argument("--survey-output", help="isolated table scan while arm A may obscure the engine")
     parser.add_argument("--allow-no-cover", action="store_true",
                         help="tasks.handover: the cover is in a person's hand, so save the scene with the engine only")
     parser.add_argument("--table-z", type=float, default=0.082, help="table top in world (m); board samples say ~0.082")
@@ -210,7 +211,7 @@ def main():
                         help="only look for the cover and engine inside this world box (mm): the arms' work area")
     args = parser.parse_args()
     if args.capture:
-        folder = capture()
+        folder = capture("survey" if args.survey_output else "overview")
     elif args.folder:
         folder = args.folder
     else:
@@ -272,6 +273,11 @@ def main():
     with open(os.path.join(folder, "scene.yaml"), "w") as f:
         yaml.safe_dump(result, f, sort_keys=False)
     cv2.imwrite(os.path.join(folder, "scene.jpg"), view)
+    if args.survey_output:
+        # Never replace the scene used for the engine checks with an obstructed view.
+        with open(args.survey_output, "x") as f:
+            yaml.safe_dump(result, f, sort_keys=False)
+        return
     if cover is None and not (args.allow_no_cover and engine is not None):
         print(f"NOT saved as the latest scene (no cover). Check {folder}/scene.jpg")
         sys.exit(1)

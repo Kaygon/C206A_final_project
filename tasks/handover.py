@@ -35,6 +35,7 @@ Every arm part is also kept --frame-margin (3 cm) below the overhead frame beams
 NOT checked against the table, engine or a person. Hold the E-stop.
 
   python -u -m tasks.handover                     # read only: checks, search, plans; no motion
+  python -u -m tasks.handover --table-scan        # preview wrist survey from HOME, no hand fallback
   python -u -m tasks.handover --execute
   python -u -m tasks.handover --execute --hand                    # cover in your hand: ignore marks on the table
   python -u -m tasks.handover --execute --look-at 900 800 450     # skip the search: look there (world mm)
@@ -496,9 +497,11 @@ class Handover:
         if pr:
             raise RuntimeError(pr)
 
-    def move_traj(self, traj, scale=1.):
+    def move_traj(self, traj, scale=1., before_move=None):
         self.link.spin(.3)
         self.check_b_path(traj.q)  # slow: before the controller takes its fresh state
+        if before_move is not None:
+            before_move()
         q, g = self.here()
         curve, dur = stage_curve(traj, 0, scale)
         if np.max(np.abs(curve(0.) - q)) > .003:
@@ -697,11 +700,12 @@ class Handover:
         self.link.spin(.3)
         set_state(self.c, self.state())  # arm B's controller: arm A's new pose is the reference now
 
-    def start_seat_job(self, out_dir):
-        """Arm A has arrived above the engine: seat picture + match in the background (low priority)."""
+    def start_seat_job(self, out_dir, armed=False):
+        """Low-priority seat capture. In armed mode wait for the dual controller before exposing."""
         self.seat_job_file = out_dir / 'seat_job.yaml'
         self.seat_job = subprocess.Popen([sys.executable, '-m', 'tasks.seat_job', '--camera', 'arm_a_wrist_camera',
-                                          '--out', str(self.seat_job_file), '--max-match-mm', str(self.a.max_match_mm)],
+                                          '--out', str(self.seat_job_file), '--max-match-mm', str(self.a.max_match_mm)]
+                                         + (['--armed'] if armed else []), stdin=subprocess.PIPE if armed else None,
                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                          env={**os.environ, 'OMP_NUM_THREADS': '1', 'OPENBLAS_NUM_THREADS': '1',
                                               'MKL_NUM_THREADS': '1'},
@@ -752,7 +756,7 @@ class Handover:
             raise RuntimeError(f'Arm A return preflight: {pr}. Choose a different starting pose.')
 
     def pair_curves(self, curve_b, dur_b, curve_a, dur_a, what, wait='b', zone=True,
-                    table_views=False, plan_only=False):
+                    table_views=False, plan_only=False, on_a_done=None):
         """Run both arms' planned curves at once; the `wait` arm starts as late as pair_delay says.
         zone=False skips the engine zone. Keep frame and inter-arm checks in all modes."""
         if table_views:
@@ -798,7 +802,7 @@ class Handover:
                                    lambda q, v, g, t: 'done' if t >= d + dur_b and np.max(np.abs(curve_b(dur_b) - q)) < .0015
                                    and np.max(np.abs(v)) < .003 else None,
                                    curve_a, dur_a, self.boxes, self.state(), vmax=self.limits.execution_velocity,
-                                   amax=1., kp=6., max_time=d + dur_b + 20.)
+                                   amax=1., kp=6., max_time=d + dur_b + 20., on_a_done=on_a_done)
         set_state(self.c, self.state())
         if res != 'done':
             raise RuntimeError(f'{what} stopped: {res}')
@@ -1431,28 +1435,8 @@ def cam_check(ho, a, node, link, cover, py):
          '--table-z', str(a.table_z)], 'compare the two cameras')
 
 
-def table_pick(ho, a, node, link, cover, engine_xy_mm, out_dir, py):
-    """The cover is on the table: arm B picks it up and places it (tasks.pick_and_place, the tested table pick),
-    while arm A takes the seat picture. Together: arm B's camera goes above the cover while arm A's goes above the
-    seat. Arm A captures the seat and parks (the match runs in the background); when the match is done,
-    pick_and_place picks and places with arm B (its own Enter, its own check)."""
-    if node.count_publishers('/grasp/base_waypoints') == 0:
-        # Not running in its own terminal: start it here (stopped again when this run ends).
-        say('Grasp transformer not running: starting it.')
-        tf_proc = subprocess.Popen(
-            [py, 'perception/grasp_oop_documented/grasp_pose_transformer.py', '--ros-args',
-             '-p', 'depth_correction_mm:=3.0'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        import atexit
-        atexit.register(lambda: tf_proc.poll() is None and tf_proc.terminate())
-        t0 = time.time()
-        while node.count_publishers('/grasp/base_waypoints') == 0 and time.time() - t0 < 20:
-            if tf_proc.poll() is not None:
-                break
-            rclpy.spin_once(node, timeout_sec=.2)
-        if node.count_publishers('/grasp/base_waypoints') == 0:
-            raise SystemExit('Could not start the grasp transformer. Start it in its own terminal: python3 '
-                             'perception/grasp_oop_documented/grasp_pose_transformer.py --ros-args '
-                             '-p depth_correction_mm:=3.0')
+def direct_table_view(ho, a, node, link, cover, out_dir):
+    """Original direct camera move when the overview already sees the cover."""
     target = np.r_[np.array(cover['xy_mm']) / 1000, a.table_z + .01]
     traj_b = ho.b_look_down(target, a.cover_view_h)
     cb, db = stage_curve(traj_b, 0, 1.)
@@ -1482,20 +1466,57 @@ def table_pick(ho, a, node, link, cover, engine_xy_mm, out_dir, py):
         say('Seat match running (1-3 min); arm B waits for it before it places...')
         while ho.seat_job.poll() is None:
             link.spin(.5)
+    else:
+        ho.move_traj(traj_b)
+
+
+def table_pick(ho, a, node, link, cover, engine_xy_mm, out_dir, py):
+    """The cover is on the table: arm B picks it up and places it (tasks.pick_and_place, the tested table pick),
+    while arm A takes the seat picture. Together: arm B's camera goes above the cover while arm A's goes above the
+    seat. Arm A captures the seat and parks (the match runs in the background); when the match is done,
+    pick_and_place picks and places with arm B (its own Enter, its own check)."""
+    if node.count_publishers('/grasp/base_waypoints') == 0:
+        # Not running in its own terminal: start it here (stopped again when this run ends).
+        say('Grasp transformer not running: starting it.')
+        tf_proc = subprocess.Popen(
+            [py, 'perception/grasp_oop_documented/grasp_pose_transformer.py', '--ros-args',
+             '-p', 'depth_correction_mm:=3.0'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        import atexit
+        atexit.register(lambda: tf_proc.poll() is None and tf_proc.terminate())
+        t0 = time.time()
+        while node.count_publishers('/grasp/base_waypoints') == 0 and time.time() - t0 < 20:
+            if tf_proc.poll() is not None:
+                break
+            rclpy.spin_once(node, timeout_sec=.2)
+        if node.count_publishers('/grasp/base_waypoints') == 0:
+            raise SystemExit('Could not start the grasp transformer. Start it in its own terminal: python3 '
+                             'perception/grasp_oop_documented/grasp_pose_transformer.py --ros-args '
+                             '-p depth_correction_mm:=3.0')
+    lock = None
+    if a.table_scan:
+        from tasks.table_scan import scan
+        lock = scan(ho, cover, out_dir, run)
+        if not a.execute:
+            return
+    else:
+        direct_table_view(ho, a, node, link, cover, out_dir)
+        if not a.execute:
+            return
+    if not a.skip_seat:
         sj = ho.seat_job_state()
         say('  ' + str(sj.get('message')))
         seat = (yaml.safe_load(open(CAL)) or {}).get('place_fixture')
         if not sj.get('ok') or not seat:
             raise SystemExit('No good seat match. Check ' + str(sj.get('folder')))
         gap = float(np.hypot(*(np.array(engine_xy_mm) - np.array(seat['translation'][:2]) * 1000)))
-        if gap > 150:
+        if not gap <= 150:
             raise SystemExit(f'The matched seat is {gap:.0f} mm from the engine: not placing.')
-    else:
-        ho.move_traj(traj_b)
     link.spin(2.0)  # SAM3 + grasp transformer see the cover from above
     say('\n=== pick and place with arm B (tasks.pick_and_place, camera already above the cover)')
     cmd = [py, '-u', '-m', 'tasks.pick_and_place', '--no-look', '--velocity', str(a.table_velocity),
            '--acceleration', str(a.table_acceleration), '--execute']
+    if lock is not None:
+        cmd.extend(['--table-z', str(a.table_z), '--table-lock', *map(str, lock.xy), *map(str, lock.axis)])
     say('$ ' + ' '.join(cmd))
     r = subprocess.run(cmd)
     if r.returncode:
@@ -1515,6 +1536,7 @@ def main():
     p.add_argument('--engine-moved', action='store_true',
                    help='the engine really was moved: accept an overview engine far from the last matched seat')
     p.add_argument('--max-match-mm', type=float, default=1.5)
+    p.add_argument('--table-scan', action='store_true', help='from HOME: search three corners with B while A measures the seat; never seek a hand')
     p.add_argument('--hand', action='store_true', help='the cover is in your hand: ignore anything on the table that looks like it')
     p.add_argument('--look-at', type=float, nargs=3, metavar=('X', 'Y', 'Z'), help='skip the search: look here (world mm)')
     # search
@@ -1623,6 +1645,13 @@ def main():
     p.add_argument('--max-look-base-deg', type=float, default=45.,
                    help='arm B turning its camera to a hand/target: refuse a bigger turn of the base joint')
     a = p.parse_args()
+    if a.table_scan:
+        if (a.hand or a.cam_check or a.look_at or a.skip_seat or a.skip_overview or a.arm_a == 'off'
+                or a.streamlined or a.scout_session):
+            p.error('--table-scan requires both arms, fresh overview and seat, and no hand or other search mode')
+        if not all(np.isfinite(v) and v > 0 for v in (a.max_wrist_z, a.arm_gap, a.frame_margin, a.zone_r,
+                a.cover_view_h, a.max_look_base_deg, a.max_look_travel_deg, a.max_travel_deg, a.table_z)):
+            p.error('Positive finite camera and clearance limits required')
     if a.execute and not sys.stdin.isatty():
         p.error('Physical execution requires an interactive terminal')
     if not 0 <= a.close_target <= a.contact_window[0] <= a.contact_window[1] < .99 or not 0 < a.gripper_speed <= .2:
@@ -1656,6 +1685,8 @@ def main():
     try:
         # 0. checks
         problems = preflight(link)
+        if a.table_scan and node.count_publishers('/grasp/object_cloud') != 1:
+            problems.append('Table scan needs exactly one SAM3 /grasp/object_cloud publisher')
         for pr in problems:
             say('PROBLEM: ' + pr)
         if problems:
@@ -1663,6 +1694,8 @@ def main():
         if JAW_B not in link.joints:
             raise SystemExit('No arm_b jaw on /joint_states. Is the model terminal running?')
         if link.joints[JAW_B] < .99:
+            if a.table_scan:
+                raise SystemExit('Table scan requires an already open Arm B jaw at HOME.')
             if not a.execute:
                 raise SystemExit(f'arm_b jaw at {link.joints[JAW_B]:.3f}, not open. Run with --execute to open it.')
             open_jaw_now(node, cfg, link.joints, ask=True)
@@ -1670,7 +1703,8 @@ def main():
 
         # 1. overview: engine yes, cover on the table no
         if not a.skip_overview:  # camera only, no motion: also in read-only mode
-            run([py, 'calibration/scene_locate.py', '--capture', '--allow-no-cover'], 'overview: find the engine')
+            run([py, 'calibration/scene_locate.py', '--capture', '--allow-no-cover']
+                + (['--table-z', str(a.table_z)] if a.table_scan else []), 'overview: find the engine')
         scene = yaml.safe_load(open(SCENE)) if os.path.exists(SCENE) else {}
         if not scene.get('engine'):
             if not a.cam_check:
@@ -1682,6 +1716,10 @@ def main():
         if a.hand and cover:
             say(f'--hand: ignoring the cover-like thing on the table at x {cover["xy_mm"][0]:.0f} y {cover["xy_mm"][1]:.0f} mm.')
         e = scene['engine']['xy_mm']
+        if a.table_scan:
+            from tasks.table_lock import inside
+            if len(e) != 2 or not inside(np.asarray(e, float) / 1000):
+                raise SystemExit('Invalid engine location in overview')
         # Safety: the overview can take a person (arm + hand + plate seen from above) for the engine; arm A then
         # goes "above the engine", i.e. to your hand (12/11 00:52: engine x 1220 y 618, really ~x 895 y 1162).
         # The engine is bolted down: it must be near the last matched seat unless you say it moved.
@@ -1699,7 +1737,9 @@ def main():
         if on_table and a.arm_a == 'off':
             raise SystemExit(f'The overview sees the cover ON THE TABLE at x {cover["xy_mm"][0]:.0f} y {cover["xy_mm"][1]:.0f} '
                              'mm. That is a table pick: python -u -m tasks.pick_and_place.')
-        if on_table:
+        if a.table_scan:
+            say('Table survey from HOME. Arm A measures the seat while arm B searches. No hand fallback.')
+        elif on_table:
             say(f'Engine at x {e[0]:.0f} y {e[1]:.0f} mm; the cover is ON THE TABLE at x {cover["xy_mm"][0]:.0f} '
                 f'y {cover["xy_mm"][1]:.0f} mm -> table pick by arm B, seat picture by arm A at the same time.')
         else:
@@ -1707,7 +1747,7 @@ def main():
 
         # 2. seat
         parallel = a.arm_a != 'off'
-        if parallel:
+        if parallel and not a.table_scan:
             say('Arm A takes the seat picture first and waits above the engine; then arm B follows and grasps on '
                 'its own; then arm A measures the grip.')
         if a.execute and not a.skip_seat and not parallel:
@@ -1741,7 +1781,7 @@ def main():
         if a.cam_check:
             cam_check(ho, a, node, link, cover, py)
             return
-        if on_table:
+        if on_table or a.table_scan:
             table_pick(ho, a, node, link, cover, e, out_dir, py)
             return
         if a.execute:  # from here the place planner treats the cover as handed over (no table views, nothing learned)
@@ -2118,8 +2158,12 @@ def main():
             run([py, '-u', '-m', 'tasks.check_place', '--no-log'], 'how well it sits (not logged: handover)')
     except KeyboardInterrupt:
         say('Interrupted. No further moves; inspect the robot.')
+        if a.table_scan:
+            raise SystemExit(130)
     except RuntimeError as e:
         say(f'STOPPED: {e}')
+        if a.table_scan:
+            raise SystemExit(1) from e
     finally:
         if holding:
             say('The plate is still in the gripper. Hold it and run python -u -m tasks.open_gripper to let go.')

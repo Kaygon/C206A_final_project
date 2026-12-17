@@ -182,11 +182,21 @@ def main():
     p.add_argument('--descent-velocity', type=float, default=.2,
                    help='the descents onto the cover and onto the seat run no faster than this (rad/s)')
     p.add_argument('--table-z', type=float, default=.082, help='table top in world (m), for the grasp check')
+    p.add_argument('--table-lock', nargs=4, type=float, metavar=('X', 'Y', 'AX', 'AY'),
+                   help='handover table scan: locked world centre (m) and signed D axis')
     p.add_argument('--max-scene-offset-mm', type=float, default=80., help='grasp must be this close to the overview cover')
     p.add_argument('--max-scene-age-min', type=float, default=180.)
     p.add_argument('--no-scene-check', action='store_true', help='do not compare with the overview cover position')
     p.add_argument('--place-timeout', type=float, default=8., help='s to wait for the place decision after closing')
     a = p.parse_args()
+    lock = None
+    if a.table_lock is not None:
+        from tasks.table_lock import Fix, inside, verify_before_pick
+        xy, axis = np.asarray(a.table_lock).reshape(2, 2)
+        if (not a.no_look or a.no_scene_check or a.yes or not inside(xy)
+                or not np.isclose(np.linalg.norm(axis), 1., atol=.001)):
+            p.error('--table-lock requires a valid pose, --no-look, scene checks and manual confirmation')
+        lock = Fix(0., xy, axis)
     limits = MotionLimits(a.velocity, a.acceleration, a.speed_scale)
     if not 0 <= a.close_target <= a.contact_window[0] <= a.contact_window[1] < .99 or not 0 < a.gripper_speed <= .2:
         p.error('Invalid jaw parameters')
@@ -214,6 +224,9 @@ def main():
             check.destroy_node()
             raise SystemExit('No arm_b jaw state on /joint_states. Is the model terminal (model.launch.py) running?')
         if jaw[JAW_B] < .99:
+            if lock is not None:
+                check.destroy_node()
+                raise SystemExit('Jaw no longer open after the table scan')
             if not a.execute:
                 check.destroy_node()
                 raise SystemExit(f'arm_b jaw is at {jaw[JAW_B]:.3f}, not open. Run with --execute to open it.')
@@ -258,6 +271,9 @@ def main():
         # 1. freeze one grasp (same as tasks.full_grasp); bad grasps are thrown away and re-captured
         world_tcp = RobotKinematics(urdf, 'world', 'arm_b_tcp')
         scene = load_scene(a.max_scene_age_min) if not a.no_scene_check else None
+        if lock is not None and (scene is None or scene.shape != (2,) or
+                                 not np.linalg.norm(scene / 1000 - lock.xy) <= .060):
+            raise SystemExit('Missing overview or disagreement with table lock')
         if scene is not None:
             print(f'Overview cover at x {scene[0]:.0f} y {scene[1]:.0f} mm: grasps farther than '
                   f'{a.max_scene_offset_mm:.0f} mm from it are rejected', flush=True)
@@ -298,8 +314,10 @@ def main():
             node.destroy_node(); node = None
             plan = FullPlan(path, urdf, limits)
             why.clear()
-            problem = grasp_problem(world_tcp.fk(plan.curve(1, plan.duration(1))), a.table_z, scene,
-                                    a.max_scene_offset_mm)
+            tcp = world_tcp.fk(plan.curve(1, plan.duration(1)))
+            problem = grasp_problem(tcp, a.table_z, scene, a.max_scene_offset_mm)
+            if lock is not None and not np.linalg.norm(tcp[:2, 3] - lock.xy) <= .015:
+                problem = 'frozen grasp outside 15 mm of the wrist lock'
             if problem is None:
                 break
             rejected += 1
@@ -321,6 +339,8 @@ def main():
         print('Watch arm A, the engine and cables. Hold the E-stop.', flush=True)
         if not a.yes:
             gate(node, '')
+        if lock is not None:
+            verify_before_pick(node, a.table_z, lock, scene / 1000)
         plan.verify_file(fresh=True)
 
         c = PlaceController(node, cfg, plan.state)

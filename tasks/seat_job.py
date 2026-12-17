@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 
 import yaml
 
@@ -22,7 +23,13 @@ def main():
     p.add_argument('--camera', default='arm_a_wrist_camera')
     p.add_argument('--out', required=True)
     p.add_argument('--max-match-mm', type=float, default=1.5)
+    p.add_argument('--armed', action='store_true', help='wait on stdin for camera arrival and successful pair finish')
     a = p.parse_args()
+    if a.armed:
+        if sys.stdin.buffer.read(1) != b'C':
+            return
+        time.sleep(.5)  # settle after the arm A curve finishes
+
     res = {'ok': False}
     try:
         cap = subprocess.run([sys.executable, 'calibration/capture_view.py', '--camera', a.camera, '--name', 'engine'],
@@ -34,6 +41,8 @@ def main():
         res['captured'] = True
         with open(a.out, 'w') as f:  # the camera may move from here on
             yaml.safe_dump(res, f)
+        if a.armed and sys.stdin.buffer.read(1) != b'M':
+            return  # stopped dual move: don't change the calibration
         shutil.copy(CAL, CAL + '.before_handover')
         m = subprocess.run(['nice', '-n', '19', sys.executable, 'calibration/fixture_match.py', res['folder'],
                             '--step', '4', '--save'], capture_output=True, text=True, timeout=600)
