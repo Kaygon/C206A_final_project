@@ -1487,10 +1487,10 @@ def table_pick(ho, a, node, link, cover, engine_xy_mm, out_dir, py):
     pick_and_place picks and places with arm B (its own Enter, its own check)."""
     if node.count_publishers('/grasp/base_waypoints') == 0:
         # Not running in its own terminal: start it here (stopped again when this run ends).
-        say('Grasp transformer not running: starting it.')
+        say(f'Grasp transformer not running: starting it (grasp {a.grasp_depth_mm:+.1f} mm deeper than SAM3 plans).')
         tf_proc = subprocess.Popen(
             [py, 'perception/grasp_oop_documented/grasp_pose_transformer.py', '--ros-args',
-             '-p', 'depth_correction_mm:=3.0'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+             '-p', f'depth_correction_mm:={a.grasp_depth_mm}'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         import atexit
         atexit.register(lambda: tf_proc.poll() is None and tf_proc.terminate())
         t0 = time.time()
@@ -1501,7 +1501,10 @@ def table_pick(ho, a, node, link, cover, engine_xy_mm, out_dir, py):
         if node.count_publishers('/grasp/base_waypoints') == 0:
             raise SystemExit('Could not start the grasp transformer. Start it in its own terminal: python3 '
                              'perception/grasp_oop_documented/grasp_pose_transformer.py --ros-args '
-                             '-p depth_correction_mm:=3.0')
+                             f'-p depth_correction_mm:={a.grasp_depth_mm}')
+    else:
+        say('Grasp transformer already running (its own terminal): its own depth_correction_mm is used, '
+            f'not --grasp-depth-mm {a.grasp_depth_mm}.')
     lock = None
     seen = bool(cover and cover.get('height_mm', 99) < 30)
     if a.table_scan and seen:
@@ -1635,6 +1638,9 @@ def main():
     p.add_argument('--seat-view-dist', type=float, default=.30, help="arm A's camera above the seat (m)")
     p.add_argument('--cover-view-h', type=float, default=.25, help="table pick: arm B's camera above the cover (m)")
     p.add_argument('--table-velocity', type=float, default=1., help='table pick: pick_and_place --velocity')
+    p.add_argument('--grasp-depth-mm', type=float, default=5.,
+                   help='table pick: fingertips this much deeper than SAM3 plans (grasp transformer depth_correction_mm; '
+                        'was 3.0, 12/18 grasp too shallow: cover not lifted). Max 8')
     p.add_argument('--table-acceleration', type=float, default=1.6)
     p.add_argument('--engine-view-dist', type=float, default=.38,
                    help="parallel: arm A's camera to the plate shown next to the engine (m; closer brings the arms "
@@ -1670,6 +1676,8 @@ def main():
         if not all(np.isfinite(v) and v > 0 for v in (a.max_wrist_z, a.arm_gap, a.frame_margin, a.zone_r,
                 a.cover_view_h, a.max_look_base_deg, a.max_look_travel_deg, a.max_travel_deg, a.table_z)):
             p.error('Positive finite camera and clearance limits required')
+    if not 0 <= a.grasp_depth_mm <= 8:
+        p.error('--grasp-depth-mm must be 0-8 (deeper risks the fingertips hitting the table)')
     if a.execute and not sys.stdin.isatty():
         p.error('Physical execution requires an interactive terminal')
     if not 0 <= a.close_target <= a.contact_window[0] <= a.contact_window[1] < .99 or not 0 < a.gripper_speed <= .2:
