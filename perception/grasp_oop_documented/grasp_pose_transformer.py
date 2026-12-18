@@ -38,6 +38,13 @@ class GraspPoseTransformer(Node):
         # auto_center: shift the grasp along TCP x by the jaw-centre offset measured after each place
         # (calibration/place_errors.yaml from tasks.check_place), so both fingers touch together.
         self.declare_parameter('auto_center', True)
+        # tcp_above_table_mm > 0: put the grasp TCP this high above the calibrated table top (world z table_z),
+        # whatever height SAM3 gives the cover's top face (12/18 the same depth_correction gave 10..22 mm above the
+        # table from run to run; 10 mm hit the engine on the place, 22 mm caught only the rim). Replaces
+        # depth_correction_mm for that grasp.
+        self.declare_parameter('tcp_above_table_mm', 0.0)
+        self.declare_parameter('table_z', 0.082)
+        self.declare_parameter('world_frame', 'world')
         self.base = self.get_parameter('base_frame').value
         self.pre = self.get_parameter('pregrasp_mm').value / 1000.0
         self.lift = self.get_parameter('lift_mm').value / 1000.0
@@ -46,6 +53,11 @@ class GraspPoseTransformer(Node):
         if not -0.015 <= self.depth <= 0.015:
             raise ValueError('depth_correction_mm must be within +-15 mm')
         self.lateral = float(self.get_parameter('lateral_correction_mm').value) / 1000.0
+        self.tcp_h = float(self.get_parameter('tcp_above_table_mm').value) / 1000.0
+        if not (self.tcp_h == 0 or 0.008 <= self.tcp_h <= 0.035):
+            raise ValueError('tcp_above_table_mm must be 0 (off) or 8-35 mm')
+        self.table_z = float(self.get_parameter('table_z').value)
+        self.world = self.get_parameter('world_frame').value
         if not -0.015 <= self.lateral <= 0.015:
             raise ValueError('lateral_correction_mm must be within +-15 mm')
         if not self.base or not np.all(np.isfinite([self.pre,self.lift,self.max_age])) or min(self.pre,self.lift,self.max_age) <= 0:
@@ -67,7 +79,10 @@ class GraspPoseTransformer(Node):
         self.applied_file = os.path.join(os.path.dirname(self.center_file), 'grasp_shift_applied.yaml')
         self.center_mtime, self.learned = None, 0.0  # learned shift along TCP x (m)
         self.timer = self.create_timer(0.1, self.update)
-        self.get_logger().info(f'Visualization only: /grasp/base_waypoints in {self.base}; depth correction {self.depth*1000:+.1f} mm, lateral correction {self.lateral*1000:+.1f} mm (TCP x)')
+        self.get_logger().info(f'Visualization only: /grasp/base_waypoints in {self.base}; '
+                               + (f'grasp TCP {self.tcp_h*1000:.1f} mm above the table (z {self.table_z*1000:.0f} mm),'
+                                  if self.tcp_h else f'depth correction {self.depth*1000:+.1f} mm,')
+                               + f' lateral correction {self.lateral*1000:+.1f} mm (TCP x)')
 
     @staticmethod
     def key(header):
@@ -225,12 +240,26 @@ class GraspPoseTransformer(Node):
             R_cg = self.matrix(p.orientation)
             p_cg = self.vector(p.position)
             n_c = self.matrix(self.table.pose.orientation)[:,2]
-            positions, R_bg = self.waypoints(R_bc,t_bc,R_cg,p_cg,n_c,self.pre,self.lift,self.depth,self.lateral+self.learned)
+            depth = self.depth
+            if self.tcp_h:
+                tw = self.buffer.lookup_transform(self.world, self.base, Time())
+                R_wb, t_wb = self.matrix(tw.transform.rotation), self.vector(tw.transform.translation)
+                p0 = R_wb @ (R_bc @ p_cg + t_bc) + t_wb
+                a_z = (R_wb @ R_bc @ R_cg)[2, 2]
+                if a_z > -0.9:
+                    raise ValueError('gripper not pointing down: cannot set the TCP height above the table')
+                depth = (self.table_z + self.tcp_h - p0[2]) / a_z
+                if abs(depth) > 0.03:
+                    raise ValueError(f'SAM3 grasp is {depth*1000:+.0f} mm from {self.tcp_h*1000:.0f} mm above the table: '
+                                     'not the cover on the table?')
+            positions, R_bg = self.waypoints(R_bc,t_bc,R_cg,p_cg,n_c,self.pre,self.lift,depth,self.lateral+self.learned)
             out = PoseArray(header=Header(frame_id=self.base,stamp=header.stamp),poses=[self.pose(x,R_bg) for x in positions])
             self.pub.publish(out)
             self.published = key
             self.active = True
             self.get_logger().info('Base-frame TCP [pre, grasp, lift] (m): '+np.array2string(positions,precision=4)+f' | age={age:.2f} s')
+        except TransformException as exc:
+            self.get_logger().warn(f'Waiting for tf {self.world} <- {self.base}: {exc}', throttle_duration_sec=2.0)
         except ValueError as exc:
             self.invalidate(header.stamp)
             self.tcp = None

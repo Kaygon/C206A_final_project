@@ -1495,10 +1495,13 @@ def table_pick(ho, a, node, link, cover, engine_xy_mm, out_dir, py):
     pick_and_place picks and places with arm B (its own Enter, its own check)."""
     if node.count_publishers('/grasp/base_waypoints') == 0:
         # Not running in its own terminal: start it here (stopped again when this run ends).
-        say(f'Grasp transformer not running: starting it (grasp {a.grasp_depth_mm:+.1f} mm deeper than SAM3 plans).')
+        how = (f'grasp TCP {a.grasp_tcp_mm:.0f} mm above the table' if a.grasp_tcp_mm
+               else f'grasp {a.grasp_depth_mm:+.1f} mm deeper than SAM3 plans')
+        say(f'Grasp transformer not running: starting it ({how}).')
         tf_proc = subprocess.Popen(
             [py, 'perception/grasp_oop_documented/grasp_pose_transformer.py', '--ros-args',
-             '-p', f'depth_correction_mm:={a.grasp_depth_mm}'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+             '-p', f'depth_correction_mm:={a.grasp_depth_mm}', '-p', f'tcp_above_table_mm:={a.grasp_tcp_mm}',
+             '-p', f'table_z:={a.table_z}'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             preexec_fn=lambda: os.nice(10))  # low priority: the arm streaming loops must not miss their 50 ms
         import atexit
         atexit.register(lambda: tf_proc.poll() is None and tf_proc.terminate())
@@ -1651,6 +1654,10 @@ def main():
                    help='table pick: fingertips this much deeper than SAM3 plans (grasp transformer depth_correction_mm; '
                         'was 3.0; 12/18: even 8 left the TCP 22 mm above the table on a 14 mm cover, only the rim was gripped). '
                         'Max 15. pick_and_place prints the planned TCP height and still refuses a grasp below the table')
+    p.add_argument('--grasp-tcp-mm', type=float, default=19.,
+                   help='table pick: grasp TCP this high above the table top, whatever SAM3 says about the cover top '
+                        '(12/18: 16-21 mm gripped well and placed cleanly, 10 mm hit the engine with the gripper, 22 mm '
+                        'caught only the rim). 0 = use --grasp-depth-mm instead. 8-35')
     p.add_argument('--table-acceleration', type=float, default=1.6)
     p.add_argument('--engine-view-dist', type=float, default=.38,
                    help="parallel: arm A's camera to the plate shown next to the engine (m; closer brings the arms "
