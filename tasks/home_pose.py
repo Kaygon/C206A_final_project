@@ -67,10 +67,10 @@ def main():
                    help='store HOME from 12 joint angles in degrees (arm A j0..j5, then arm B j0..j5); no motion')
     p.add_argument('--execute', action='store_true')
     p.add_argument('--yes', action='store_true', help='no HOME prompt (used by tasks.run_home, which counts down 5 s)')
-    p.add_argument('--velocity', type=float, default=.5)
-    p.add_argument('--acceleration', type=float, default=1.)
+    p.add_argument('--velocity', type=float, default=.375)
+    p.add_argument('--acceleration', type=float, default=.75)
     p.add_argument('--max-travel-deg', type=float, default=220., help='refuse bigger moves of joints 0-4 (wrist 3 = joint 5 may turn up to its limits: it only spins the gripper)')
-    p.add_argument('--plan-budget-s', type=float, default=60., help='seconds to search for a clear way home')
+    p.add_argument('--plan-budget-s', type=float, default=180., help='seconds to search for a clear way home')
     p.add_argument('--arm-gap', type=float, default=.03, help='margin between the two arms\' boxes (m)')
     p.add_argument('--frame-margin', type=float, default=.03, help='margin to the overhead frame (m)')
     p.add_argument('--urdf', default='urdf/cell_robotiq.urdf')
@@ -194,9 +194,12 @@ def main():
             # candidate middle poses: whole joints first (VIAS), then a grid of fractions of the way per joint
             # (0, 1/2, 1 for joints 0-4; wrist 3 half way), simplest first; every step is checked the same way
             grid = [np.r_[f, .5] for f in itertools.product((0., .5, 1.), repeat=5)]
-            grid.sort(key=lambda f: np.sum(np.abs(f[:5] - np.round(f[:5]))))
+            # elbow (joint 2) ahead of the shoulder (joint 1) first: an arm stretched over the engine that lifts its
+            # shoulder before folding the elbow swings the forearm into the overhead beam (12/17, after check_place)
+            grid.sort(key=lambda f: (round(f[1] - f[2], 2), np.sum(np.abs(f[:5] - np.round(f[:5])))))
             cands = [None] + [('first', f) for f in VIAS if f] + [('frac', f) for f in grid]
             t_end = time.monotonic() + a.plan_budget_s
+            print(f'{arm}: looking for a clear way home (up to {a.plan_budget_s:.0f} s)...', flush=True)
             for cand in cands:
                 if time.monotonic() > t_end:
                     break
