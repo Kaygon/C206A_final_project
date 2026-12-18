@@ -1554,7 +1554,7 @@ def main():
     p.add_argument('--engine-max-move', type=float, default=.30,
                    help='the overview\'s engine must be within this (m) of the last matched seat, else stop')
     p.add_argument('--engine-moved', action='store_true',
-                   help='the engine really was moved: accept an overview engine far from the last matched seat')
+                   help='the engine really was moved: no Enter question when the overview engine is far from the last matched seat')
     p.add_argument('--max-match-mm', type=float, default=1.5)
     p.add_argument('--table-scan', action='store_true', help='from HOME: search three corners with B while A measures the seat; never seek a hand')
     p.add_argument('--no-sweep', dest='sweep', action='store_false',
@@ -1757,12 +1757,18 @@ def main():
             lx, ly = np.array(last['translation'][:2]) * 1000
             off = float(np.hypot(e[0] - lx, e[1] - ly))
             if off > a.engine_max_move * 1000 and not a.engine_moved:
-                raise SystemExit(
-                    f'The overview put the engine at x {e[0]:.0f} y {e[1]:.0f} mm, {off:.0f} mm from the last matched '
-                    f'seat (x {lx:.0f} y {ly:.0f}). That is probably a person or arm, not the engine: NOT moving. '
-                    f'Check {os.path.join(scene.get("folder", "calibration/captures"), "scene.jpg")} (orange = '
-                    'engine). Stand back from the table during the overview (it runs before START), then run '
-                    'again. Only if the engine really was moved: add --engine-moved.')
+                # Arm A goes wherever the overview puts the engine. If that is a person or an arm reaching in (12/11:
+                # 'engine' at x 1220 y 618, really ~x 895 y 1162), arm A would go there: so a big move is confirmed
+                # by you (look at the picture), not silently accepted. --engine-moved skips the question.
+                say(f'\nCHECK: the overview puts the engine at x {e[0]:.0f} y {e[1]:.0f} mm, {off:.0f} mm from where the '
+                    f'seat was last matched (x {lx:.0f} y {ly:.0f}). Look at '
+                    f'{os.path.join(scene.get("folder", "calibration/captures"), "scene.jpg")}: is the ORANGE part '
+                    'the engine (not a person or arm)? Arm A will take the new seat picture there.')
+                if not a.execute:
+                    say('READ ONLY: with --execute you confirm this with Enter.')
+                else:
+                    say('Enter = yes, the engine was moved there; anything else = stop.')
+                    gate(node, '')
         if a.table_scan:
             say('Table mode. Cover seen by the overview: straight to it. Not seen: arm B searches with its wrist '
             'camera while arm A measures the seat. No hand fallback.')
