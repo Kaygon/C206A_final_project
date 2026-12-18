@@ -18,6 +18,7 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import JointState
 
 from control import one_arm
+from control.trajectory_controller import quiet_gc
 from tasks.full_place import PlaceController
 
 
@@ -71,6 +72,7 @@ class FollowController(PlaceController):
         except Exception:
             pass
         result, settled, t_brake = None, 0, None
+        quiet_gc()
         try:
             self.active = True
             self.request('external-control/start', {'controlledBy': 'rosJazzy', 'streamType': 'joints'})
@@ -161,6 +163,7 @@ class FollowController(PlaceController):
         self.pub = self.node.create_publisher(JointState, jt, QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE))
         gp = self.node.create_publisher(Float64MultiArray, gt, QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE))
         sent, result = False, None
+        quiet_gc()
         try:
             if self.node.count_publishers(jt) > 1 or self.node.count_publishers(gt) > 1:
                 raise RuntimeError('Another command publisher exists')

@@ -9,7 +9,7 @@ import rclpy
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import JointState
 from std_msgs.msg import Float64MultiArray
-from .trajectory_controller import TrajectoryController, drain
+from .trajectory_controller import TrajectoryController, drain, quiet_gc
 
 class RemainingController(TrajectoryController):
     def set_start(self,q,g):
@@ -38,6 +38,7 @@ class RemainingController(TrajectoryController):
         self.pub=self.node.create_publisher(JointState,jt,QoSProfile(depth=1,reliability=ReliabilityPolicy.RELIABLE))
         gp=self.node.create_publisher(Float64MultiArray,gt,QoSProfile(depth=10,reliability=ReliabilityPolicy.RELIABLE))
         sent=False; result=None
+        quiet_gc()
         try:
             if self.node.count_publishers(jt)>1 or self.node.count_publishers(gt)>1: raise RuntimeError('Another command publisher exists')
             self.active=True; self.request('external-control/start',{'controlledBy':'rosJazzy','streamType':'joints'})

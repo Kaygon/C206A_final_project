@@ -197,7 +197,7 @@ import rclpy  # noqa: E402
 from rclpy.qos import QoSProfile, ReliabilityPolicy  # noqa: E402
 from sensor_msgs.msg import JointState  # noqa: E402
 
-from control.follow_controller import drain, servo_step  # noqa: E402
+from control.follow_controller import drain, quiet_gc, servo_step  # noqa: E402
 
 
 class DualController(FollowController):
@@ -264,6 +264,7 @@ class DualController(FollowController):
             m.name = [f'joint{i}' for i in range(6)]
             m.position = list(map(float, q))
             pubs[arm].publish(m)
+        quiet_gc()
         try:
             for arm in ('arm_b', 'arm_a'):
                 self.request_arm(arm, 'external-control/start', {'controlledBy': 'rosJazzy', 'streamType': 'joints'})

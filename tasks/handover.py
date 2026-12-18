@@ -504,7 +504,7 @@ class Handover:
         return q2
 
     # ------------------------------------------------------------------ arm A: the camera arm
-    def a_view_plan(self, target, dirs, dist, b_states=(), why='', b_q=None):
+    def a_view_plan(self, target, dirs, dist, b_states=(), why='', b_q=None, check_return=False):
         """Joint move for arm A that puts its wrist camera `dist` from `target` along one of `dirs` (unit vectors
         target -> camera, tried in order), looking at it. Path and end must stay clear of arm B now and of arm B
         at each joint vector in b_states (e.g. B's coming grasp). Returns (traj, end q, info) or raises."""
@@ -561,6 +561,14 @@ class Handover:
                 if pr:
                     reject('path too close to arm B')
                     continue
+                if check_return and self.qa_park is not None:
+                    # arm A must also be able to go back (HOME) from there while arm B stands at each b_state
+                    back = self.planner_a.plan_joint_trajectory(q1, self.qa_park).q
+                    if any(self.boxes.path_problem(back, 'arm_a', {**st0, **{f'{PREFIX}arm_b_joint{i}': float(v)
+                                                                             for i, v in enumerate(qb)}})
+                           for qb in b_states):
+                        reject('way back too close to arm B')
+                        continue
                 if top > a.max_wrist_z:
                     reject('wrist above the overhead beam')
                     continue
@@ -663,11 +671,14 @@ class Handover:
                 dirs.append(np.r_[h * np.sin(np.radians(tilt)), np.cos(np.radians(tilt))])
         return dirs
 
-    def plan_a_to_seat(self):
-        """Arm A's camera --seat-view-dist straight above the seat. Returns (curve, duration) or raises."""
+    def plan_a_to_seat(self, b_also=()):
+        """Arm A's camera --seat-view-dist straight above the seat. Returns (curve, duration) or raises.
+        b_also: arm B joint vectors it will also be at (e.g. its camera above the cover): arm A's view and its way
+        back must be clear of those too."""
         seat = np.r_[self.seat_xy, self.seat_z]
         traj, q1, info = self.a_view_plan(seat, self.a_dirs(self.seat_xy), self.a.seat_view_dist,
-                                          [self.c.snapshot('arm_b')[0]], 'above the seat')
+                                          [self.c.snapshot('arm_b')[0]] + list(b_also), 'above the seat',
+                                          check_return=bool(b_also))
         say(f'  arm A: {info}')
         return stage_curve(traj, 0, 1.)
 
@@ -1437,7 +1448,7 @@ def direct_table_view(ho, a, node, link, cover, out_dir):
     traj_b = ho.b_look_down(target, a.cover_view_h)
     cb, db = stage_curve(traj_b, 0, 1.)
     ho.link.spin(.3)  # refresh after B inverse kinematics
-    ca, da = ho.plan_a_to_seat() if not a.skip_seat else (None, None)
+    ca, da = ho.plan_a_to_seat(b_also=[cb(db)]) if not a.skip_seat else (None, None)
     if ca is not None:
         # Run the same preflight before approval and again after the operator wait.
         ho.pair_curves(cb, db, ca, da, 'Cover + seat cameras', zone=False,

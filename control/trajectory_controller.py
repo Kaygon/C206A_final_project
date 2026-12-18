@@ -5,6 +5,7 @@ safety-rated; hardware E-stop, supervised workspace review and approved robot
 safety settings are prerequisites. Never run alongside another motion client.
 """
 import collections
+import gc
 import json
 import time
 import urllib.request
@@ -16,6 +17,13 @@ from .arm_controller import ArmController
 from . import one_arm
 
 NAMES=tuple(f'joint{i}' for i in range(6))
+
+def quiet_gc():
+    """Before a 5 ms streaming loop: collect once now and move every existing object out of the collector's
+    view (gc.freeze), so a garbage collection during the loop only scans the few new objects and cannot stall a
+    tick (the loop stops the arm on any tick > 50 ms)."""
+    gc.collect()
+    gc.freeze()
 
 def drain(node, budget_s=.002, max_n=48):
     """Handle the waiting callbacks, not just one, bounded by budget_s so the 5 ms tick holds. rclpy.spin_once
@@ -85,6 +93,7 @@ class TrajectoryController:
         one_arm.require_alone(self); guard=one_arm.GapGuard(self,self.max_rate)  # one arm at a time
         self.pub=self.node.create_publisher(JointState,self.arms['arm_b'].prefix+'/external/joints',QoSProfile(depth=1,reliability=ReliabilityPolicy.RELIABLE))
         if self.node.count_publishers(self.arms['arm_b'].prefix+'/external/joints')>1: raise RuntimeError('Another command publisher exists')
+        quiet_gc()
         try:
             self.active=True  # stop attempted even if HTTP start result is uncertain
             self.request('external-control/start',{'controlledBy':'rosJazzy','streamType':'joints'})
