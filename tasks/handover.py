@@ -1647,7 +1647,7 @@ def main():
     p.add_argument('--seat-view-dist', type=float, default=.30, help="arm A's camera above the seat (m)")
     p.add_argument('--cover-view-h', type=float, default=.25, help="table pick: arm B's camera above the cover (m)")
     p.add_argument('--table-velocity', type=float, default=1., help='table pick: pick_and_place --velocity')
-    p.add_argument('--grasp-depth-mm', type=float, default=5.,
+    p.add_argument('--grasp-depth-mm', type=float, default=14.,
                    help='table pick: fingertips this much deeper than SAM3 plans (grasp transformer depth_correction_mm; '
                         'was 3.0; 12/18: even 8 left the TCP 22 mm above the table on a 14 mm cover, only the rim was gripped). '
                         'Max 15. pick_and_place prints the planned TCP height and still refuses a grasp below the table')

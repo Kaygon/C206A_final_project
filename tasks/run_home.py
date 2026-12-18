@@ -111,6 +111,9 @@ def main():
             except subprocess.TimeoutExpired:
                 proc.terminate()
     text = tail.decode(errors='replace')
+    # reminders printed before every move ('Hold the E-stop', 'Hand on the E-stop') are not stops (12/18: every
+    # finished table pick was treated as a possible E-stop and waited for Enter)
+    text = re.sub(r'(Hold|Hand on) the E-stop', '', text, flags=re.I)
     stopped = interrupted or rc != 0 or bool(STOP_WORDS.search(text))
     danger = bool(DANGER_WORDS.search(text))
     print(f'\nTask ended (exit {rc}){" with a STOP" if stopped else ""}.', flush=True)
