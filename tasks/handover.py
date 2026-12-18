@@ -1646,6 +1646,8 @@ def main():
                    help='arm B turning its camera to a hand/target: refuse a bigger turn of the base joint')
     a = p.parse_args()
     if a.table_scan:
+        if a.max_wrist_z > .920:
+            p.error('--table-scan wrist ceiling cannot exceed 0.920 m')
         if (a.hand or a.cam_check or a.look_at or a.skip_seat or a.skip_overview or a.arm_a == 'off'
                 or a.streamlined or a.scout_session):
             p.error('--table-scan requires both arms, fresh overview and seat, and no hand or other search mode')

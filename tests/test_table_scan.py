@@ -129,6 +129,7 @@ class Motion(unittest.TestCase):
 
     def test_overview_focus_then_three_views_and_only_first_is_paired(self):
         ho = Mock(T_wb=np.eye(4), T_c_tcp=np.eye(4))
+        ho.tcp_world.return_value = np.eye(4)
         ho.state.return_value = {}
         ho.a = Obj(max_look_travel_deg=70., max_travel_deg=120., table_z=.082, velocity=.25)
         ho.planner.plan_joint_trajectory.return_value = Obj(time=[0., 2.])
@@ -136,7 +137,7 @@ class Motion(unittest.TestCase):
             return Mock(), traj.time[-1] / scale
         modules = {'tasks.full_place': Obj(PREFIX='', stage_curve=stage)}
         hint = np.array([.85, .70])
-        with patch.dict(sys.modules, modules), patch.object(scan, 'check_view'), \
+        with patch.dict(sys.modules, modules), patch.object(scan, 'check_view', return_value=.81), \
                 patch.object(scan, 'aim', return_value=np.zeros(6)) as aim:
             views = scan.plan_sweep(ho, hint, np.zeros(6), lambda t: np.zeros(6), 6.)
         self.assertEqual(len(views), 4)
@@ -145,6 +146,19 @@ class Motion(unittest.TestCase):
         ho.pair_curves.assert_called_once()
         self.assertTrue(ho.pair_curves.call_args.kwargs['plan_only'])
         self.assertEqual(ho.check_camera_return.call_count, 3)
+
+    def test_wrist_retries_planning_only(self):
+        ho = Mock()
+        args = (ho, lambda q: np.eye(4), np.array([1., 1., 0.]), np.zeros(6), np.zeros(6), 1., {})
+        with patch.object(scan, 'aim', return_value=np.zeros(6)) as aim, \
+                patch.object(scan, 'check_view', side_effect=[ValueError('frame'), ValueError('gap'), .91]):
+            self.assertEqual(scan.wrist_view(*args)[-1], 3)
+            self.assertEqual([c.kwargs['roll_deg'] for c in aim.call_args_list], [0., 25., -25.])
+        with patch.object(scan, 'aim', return_value=np.zeros(6)), \
+                patch.object(scan, 'check_view', side_effect=RuntimeError('stale feedback')) as check:
+            with self.assertRaisesRegex(RuntimeError, 'stale feedback'):
+                scan.wrist_view(*args)
+            check.assert_called_once()
 
     def test_path_guards(self):
         ho = Mock(T_wb=np.eye(4), T_c_tcp=np.eye(4))
@@ -158,6 +172,13 @@ class Motion(unittest.TestCase):
         trajectory = Obj(q=np.zeros((3, 6)), tcp=poses)
         with patch.dict(sys.modules, {'tasks.full_place': Obj(PREFIX='')}):
             scan.check_view(ho, trajectory, {})
+            # The interior peak matters even if both endpoints are low.
+            for ceiling, peak in ((.95, .921), (.92, .920), (.85, .851), (.92, np.nan)):
+                ho.a.max_wrist_z = ceiling
+                ho.wrist_top.side_effect = [.72, peak, .73]
+                with self.assertRaisesRegex(ValueError, 'height limit'):
+                    scan.check_view(ho, trajectory, {})
+            ho.wrist_top.side_effect = None
             with self.assertRaisesRegex(ValueError, 'loss'):
                 scan.check_view(ho, trajectory, {}, np.array([0., 0., .096]))
             for fn, bad in ((ho.boxes.path_problem, 'gap'), (ho.boxes.ceiling_problem, 'frame'),

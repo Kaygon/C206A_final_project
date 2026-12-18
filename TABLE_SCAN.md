@@ -30,7 +30,9 @@ From the saved HOME position with B's jaw open, preview the search without any r
 
     python -u -m tasks.handover --table-scan --max-wrist-z 0.92
 
-Use only the wrist ceiling validated for this cell. The example uses the supplied run setting. The preview reads calibration/home_pose.yaml on the Jetson, allows the same equivalent joint 5 turns as home_pose and rejects deviations over 1 degree. It captures a fresh overview, checks the survey, paired timing and predicted A return. The later approach and pick depend on live detections and cannot be verified by this preview.
+Use only the wrist ceiling validated for this cell. Table scan rejects settings above 0.920 m and respects lower limits. The preview reads calibration/home_pose.yaml on the Jetson, allows the same equivalent joint 5 turns as home_pose and rejects deviations over 1 degree. It captures a fresh overview, checks the survey, paired timing and predicted A return. The later approach and pick depend on live detections and cannot be verified by this preview.
+
+The planner tries up to five wrist seeds for each direction and prefers 5 mm of spare height. It checks the sampled trajectory against the hard ceiling and prints the predicted peak and camera pointing error. If two views are too far apart, the preview can include a separate return to the starting wrist angles with joints 0–2 fixed. Both legs must pass their checks. A skipped corner remains unverified. The offline replay uses the repository URDF and rounded HOME angles with simulated timing and no live arm or frame checks.
 
 ## Supervised operation
 

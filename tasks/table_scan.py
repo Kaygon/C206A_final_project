@@ -28,19 +28,31 @@ def direction(cam, target):
     return delta / max(1e-8, np.linalg.norm(delta))
 
 
-def aim(camera, target, q, home, model, limit):
-    """Minimize optical pointing error without turning the shoulder or elbow."""
-    def residual(wrist):
-        cam = camera(np.r_[q[:3], wrist])
-        return np.r_[cam[:3, 2] - direction(cam, target), .06 * (wrist - q[3:])]
+def aim(camera, target, q, home, model, limit, *, clearance=None, roll_deg=0.):
+    """Aim from a bounded wrist seed. Clearance is a search preference only.
 
+    Joint moves interpolate a straight segment in joint space. Sample it here
+    to steer away from high solutions. check_view still tests the dense path.
+    """
     lo = np.maximum(model.lower[3:], np.maximum(home[3:], q[3:]) - limit)
     hi = np.minimum(model.upper[3:], np.minimum(home[3:], q[3:]) + limit)
-    result = least_squares(residual, np.clip(q[3:], lo, hi), bounds=(lo, hi), max_nfev=80)
+    seed = np.clip(q[3:] + [0., 0., np.radians(roll_deg)], lo, hi)
+
+    def residual(wrist):
+        goal = np.r_[q[:3], wrist]
+        cam = camera(goal)
+        errors = np.r_[cam[:3, 2] - direction(cam, target), .06 * (wrist - seed)]
+        if clearance is None:
+            return errors
+        # Prefer 5 mm of spare height. The hard limit is never relaxed.
+        shortfall = [max(0., .005 - clearance(q + u * (goal - q))) for u in (.25, .5, .75, 1.)]
+        return np.r_[errors, 100. * np.array(shortfall)]
+
+    result = least_squares(residual, seed, bounds=(lo, hi), max_nfev=80)
     goal = np.r_[q[:3], result.x]
     cam = camera(goal)
     miss = np.degrees(np.arccos(np.clip(cam[:3, 2] @ direction(cam, target), -1, 1)))
-    if not result.success or miss > 18. or cam[2, 2] >= 0.:
+    if not result.success or not (miss <= 18. and cam[2, 2] < 0.):
         raise ValueError(f'unreachable direction ({miss:.1f} deg off)')
     return goal
 
@@ -71,8 +83,9 @@ def check_view(ho, traj, state, target=None):
     z = poses[:, 2, 3]
     if z.min() < a.table_z + .10 or min(z[0], z[-1]) - z.min() > .05:
         raise ValueError('camera path dips too low')
-    if max(ho.wrist_top(p) for p in poses) > a.max_wrist_z:
-        raise ValueError('wrist height limit')
+    peak = float(np.max([ho.wrist_top(p) for p in poses]))
+    if not peak < min(.920, a.max_wrist_z):
+        raise ValueError(f'wrist height limit (peak {1000 * peak:.1f} mm)')
     st = state.copy()
     for q in traj.q:
         st.update({f'{PREFIX}arm_b_joint{i}': float(v) for i, v in enumerate(q)})
@@ -86,6 +99,27 @@ def check_view(ho, traj, state, target=None):
                ho.boxes.ceiling_problem(traj.q, 'arm_b', state, a.frame_margin, every=1))
     if problem:
         raise ValueError(problem)
+    return peak
+
+
+def wrist_view(ho, camera, target, q, home, limit, state):
+    """Try other wrist rolls only for planning rejections, never controller failures."""
+    def clearance(joints):
+        return min(.920, ho.a.max_wrist_z) - ho.wrist_top(ho.tcp_world(joints))
+
+    reason = 'no wrist solution'
+    for attempt, roll in enumerate((0., 25., -25., 50., -50.), 1):
+        try:
+            goal = aim(camera, target, q, home, ho.model, limit, clearance=clearance, roll_deg=roll)
+            traj = ho.planner.plan_joint_trajectory(q, goal)
+            peak = check_view(ho, traj, state)
+        except ValueError as exc:
+            reason = str(exc)
+            continue
+        cam = camera(goal)
+        miss = np.degrees(np.arccos(np.clip(cam[:3, 2] @ direction(cam, target), -1, 1)))
+        return goal, traj, peak, miss, attempt
+    raise ValueError(f'5 wrist attempts rejected, last reason: {reason}')
 
 
 def plan_sweep(ho, hint, home, ca, da, focus_only=False):
@@ -101,13 +135,29 @@ def plan_sweep(ho, hint, home, ca, da, focus_only=False):
     if hint is not None:
         targets.insert(0, hint)
     for xy in targets:
+        target = np.r_[xy, ho.a.table_z + .014]
         try:
-            goal = aim(camera, np.r_[xy, ho.a.table_z + .014], q, home, ho.model, limit)
-            traj = ho.planner.plan_joint_trajectory(q, goal)
-            check_view(ho, traj, st)
+            goal, traj, peak, miss, attempt = wrist_view(ho, camera, target, q, home, limit, st)
         except ValueError as exc:
-            print(f'Skipping view toward {xy} m: {exc}', flush=True)
-            continue
+            if not views or np.max(np.abs(q - home)) < .01:
+                print(f'Skipping view toward {xy} m: {exc}', flush=True)
+                continue
+            # Two extreme viewing directions can be too far apart for one turn.
+            # Keep joints 0-2 fixed. Add neither leg unless both pass preflight.
+            neutral = np.r_[q[:3], home[3:]]
+            try:
+                goal, traj, peak, miss, attempt = wrist_view(ho, camera, target, neutral, home, limit, st)
+                back = ho.planner.plan_joint_trajectory(q, neutral)
+                back_peak = check_view(ho, back, st)
+            except ValueError as retry:
+                print(f'Skipping view toward {xy} m: {exc}; from starting wrist: {retry}', flush=True)
+                continue
+            reset = stage_curve(back, 0, min(1., .12 / ho.a.velocity))
+            ho.check_camera_return(*reset, ca, da)
+            print(f'Return wrist only to starting angles, {reset[1]:.1f} s, '
+                  f'peak wrist {back_peak * 1000:.1f} mm', flush=True)
+            views.append(reset)
+            q = neutral
         speed = min(1., .12 / ho.a.velocity)
         if not views and not focus_only:
             # Leave time for the seat camera to start as B completes its first turn.
@@ -118,7 +168,8 @@ def plan_sweep(ho, hint, home, ca, da, focus_only=False):
         else:
             ho.check_camera_return(cb, db, ca, da)
         print(f'Look toward {xy} m, wrist change {np.round(np.degrees(goal[3:] - q[3:]), 1)} deg, '
-              f'{db:.1f} s', flush=True)
+              f'{db:.1f} s, peak wrist {peak * 1000:.1f} mm, aim error {miss:.1f} deg, '
+              f'attempt {attempt}', flush=True)
         views.append((cb, db))
         q = goal
     if not views:
