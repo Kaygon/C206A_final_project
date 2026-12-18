@@ -35,7 +35,11 @@ def main():
         cap = subprocess.run([sys.executable, 'calibration/capture_view.py', '--camera', a.camera, '--name', 'engine'],
                              capture_output=True, text=True, timeout=60)
         folder = re.search(r'saved (\S+)', cap.stdout or '')
-        if cap.returncode or folder is None:
+        # 'saved <folder>' is printed after rgb.png, depth.npy and meta.yaml are written. The ROS/ZED teardown
+        # afterwards sometimes aborts ('terminate called without an active exception', 12/18) with a non-zero
+        # exit: the capture itself is complete then, so only a missing file counts as a failure.
+        if folder is None or not all(os.path.isfile(os.path.join(folder.group(1), n))
+                                     for n in ('rgb.png', 'depth.npy', 'meta.yaml')):
             raise RuntimeError('capture failed: ' + (cap.stdout + cap.stderr)[-300:])
         res['folder'] = folder.group(1)
         res['captured'] = True

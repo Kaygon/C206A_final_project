@@ -116,6 +116,11 @@ def run(cmd, title):
         out.append(line)
     p.wait()
     text = ''.join(out)
+    if (p.returncode != 0 and 'Traceback' not in text and any('capture_view.py' in c for c in cmd)
+            and re.search(r'^saved \S+', text, re.M)):
+        # the capture is complete once 'saved' is printed; the ZED/ROS teardown after it sometimes aborts
+        say(f'  (capture saved; the program then exited with {p.returncode} while shutting down: ignored)')
+        return text
     if p.returncode != 0 or 'Traceback' in text:
         raise RuntimeError(f'{title} failed (exit {p.returncode}). Nothing else was done.')
     return text
