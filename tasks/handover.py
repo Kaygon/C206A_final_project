@@ -84,6 +84,9 @@ CAM = 'arm_b_wrist_camera_left_camera_frame'          # frame of /grasp/object_c
 CAM_A_OPT = 'arm_a_wrist_camera_left_camera_frame_optical'
 RAW_A = '/arm_a_wrist_camera/zed_node/point_cloud/cloud_registered'
 CAL = 'calibration/camera_calibration.yaml'
+# the overview's cover top this high above the table or less = lying on the table (seen 16-31 mm on 12/18;
+# a hand-held cover is held >= 10 cm up; pick_and_place itself refuses a grasp > 50 mm above the table)
+ON_TABLE_MM = 50
 NEEDED = (
     ('cameras', '/arm_b_wrist_camera/zed_node/rgb/color/rect/camera_info', CameraInfo, 'restart the cameras terminal'),
     ('SAM3', '/sam3/arm_b/overlay', Image, 'SAM3 terminal: restart sam3_live_grasp.py'),
@@ -1371,7 +1374,7 @@ def cam_check(ho, a, node, link, cover, py):
     puts it compared with arm B's. One arm moves at a time."""
     if a.look_at:
         target = np.array(a.look_at, float) / 1000
-    elif cover and cover.get('height_mm', 99) < 30:
+    elif cover and cover.get('height_mm', 99) < ON_TABLE_MM:
         target = np.r_[np.array(cover['xy_mm'][:2]) / 1000, a.table_z + .013]
     else:
         raise SystemExit('Camera check: put the cover flat on the table (where the overview camera sees it), '
@@ -1506,7 +1509,7 @@ def table_pick(ho, a, node, link, cover, engine_xy_mm, out_dir, py):
         say('Grasp transformer already running (its own terminal): its own depth_correction_mm is used, '
             f'not --grasp-depth-mm {a.grasp_depth_mm}.')
     lock = None
-    seen = bool(cover and cover.get('height_mm', 99) < 30)
+    seen = bool(cover and cover.get('height_mm', 99) < ON_TABLE_MM)
     if a.table_scan and seen:
         say(f'Overview sees the cover at x {cover["xy_mm"][0]:.0f} y {cover["xy_mm"][1]:.0f} mm: straight to it '
             '(arm B camera above the cover, arm A at the seat), no wrist search.')
@@ -1738,7 +1741,7 @@ def main():
             say('  (no engine found: not needed for the camera check)')
             scene['engine'] = {'xy_mm': [-10000., -10000.]}  # far away: no engine zone
         cover = scene.get('cover')
-        on_table = bool(cover and cover.get('height_mm', 99) < 30) and not a.hand
+        on_table = bool(cover and cover.get('height_mm', 99) < ON_TABLE_MM) and not a.hand
         if a.hand and cover:
             say(f'--hand: ignoring the cover-like thing on the table at x {cover["xy_mm"][0]:.0f} y {cover["xy_mm"][1]:.0f} mm.')
         e = scene['engine']['xy_mm']
