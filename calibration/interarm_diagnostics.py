@@ -26,8 +26,8 @@ def main():
     root = Path(args.session)
     data = ib.load(root/'observations.yaml')
     report = ib.load(root/'correction.yaml')
-    if report['mode'] != 'arm_a':
-        p.error('Run interarm_board.py solve --refine-a first')
+    if report['mode'] not in ('arm_a', 'joint'):
+        p.error('Run interarm_board.py solve --refine or --refine-a first')
     S = ib.measurements(data)
     obj = np.asarray(data['board']['object_points_m'], dtype=float)
     X0 = {a:ib.M(data['arms'][a]['X_live']) for a in ib.ARMS}
@@ -60,7 +60,7 @@ def main():
                 reduced={k:list(v) for k,v in train.items()}
                 omitted=reduced[a].pop(i)
                 try:
-                    yy,zz,xx,cond=ib.fit(reduced,X0,obj,'arm_a')
+                    yy,zz,xx,cond=ib.fit(reduced,X0,obj,report['mode'])
                     _,ang,rms=row(a,omitted,xx,yy,zz,obj)
                     st=ib.stats(reduced,xx,yy,zz,obj)['arm_a']
                     change=ib.pose_diff(X['arm_a'],xx['arm_a'])

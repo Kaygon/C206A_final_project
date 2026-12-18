@@ -152,7 +152,7 @@
   <joint name="mount_end_a_joint" type="fixed">
     <parent link="mount_base_link"/>
     <child link="mount_end_a_link"/>
-    <origin xyz="0.217326543 1.139400265 0.199127684" rpy="0.793050220 0.011245787 3.102631325"/>
+    <origin xyz="0.206831554 1.127910237 0.198871741" rpy="0.804001025 0.008824797 3.115151054"/>
   </joint>
   <link name="mount_end_b_link"/>
   <joint name="mount_end_b_joint" type="fixed">
@@ -711,7 +711,7 @@
   <joint name="arm_a_wrist_camera_mount_joint" type="fixed">
     <parent link="arm_a_wrist_camera_mount_end_link"/>
     <child link="arm_a_wrist_camera_base_link"/>
-    <origin xyz="-0.000951319 -0.000413872 0.000145133" rpy="0.002446925 0.013267941 0.008594438"/>
+    <origin xyz="0.015396082 -0.000600882 0.003052267" rpy="0.007199319 -0.018735917 0.006675840"/>
   </joint>
   <link name="arm_b_arm_base_link"/>
   <joint name="arm_b_arm_base_joint" type="fixed">
@@ -1224,6 +1224,6 @@
   <joint name="arm_b_wrist_camera_mount_joint" type="fixed">
     <parent link="arm_b_wrist_camera_mount_end_link"/>
     <child link="arm_b_wrist_camera_base_link"/>
-    <origin xyz="0.00144 -0.00946 0.00048" rpy="0.00674 -0.00604 -0.01696"/>
+    <origin xyz="-0.003686350 -0.006634768 -0.000407774" rpy="-0.003693251 -0.000798980 -0.013867216"/>
   </joint>
 </robot>
