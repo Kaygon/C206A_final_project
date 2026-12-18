@@ -86,7 +86,7 @@ class WristReplay(unittest.TestCase):
         ho.boxes.path_problem.return_value = ho.boxes.ceiling_problem.return_value = None
         ho.wrist_top = lambda T: max(T[2, 3], T[2, 3] - .35 * T[2, 2])
         with patch.dict(sys.modules, {'tasks.full_place': Obj(PREFIX='', stage_curve=stage_curve)}):
-            views = scan.plan_sweep(ho, COVER[:2], HOME.copy(), lambda _: np.zeros(6), 4.9)
+            views = scan.plan_sweep(ho, COVER[:2], HOME.copy(), lambda _: np.zeros(6), 4.9, sweep_when_seen=True)
 
         # The old planner skipped the cover and pointed 37 degrees away at the first corner.
         first, duration = views[0]

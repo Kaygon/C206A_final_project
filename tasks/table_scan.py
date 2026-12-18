@@ -122,7 +122,9 @@ def wrist_view(ho, camera, target, q, home, limit, state):
     raise ValueError(f'5 wrist attempts rejected, last reason: {reason}')
 
 
-def plan_sweep(ho, hint, home, ca, da, focus_only=False):
+def plan_sweep(ho, hint, home, ca, da, focus_only=False, sweep_when_seen=False):
+    """Overview saw the cover (hint): one direct wrist view, no corner sweep, unless that view
+    cannot be planned or sweep_when_seen. No hint: sweep the corners."""
     from tasks.full_place import PREFIX, stage_curve
     ho.link.spin(.3)
     st = ho.state().copy()
@@ -172,6 +174,9 @@ def plan_sweep(ho, hint, home, ca, da, focus_only=False):
               f'attempt {attempt}', flush=True)
         views.append((cb, db))
         q = goal
+        if hint is not None and not focus_only and not sweep_when_seen and xy is targets[0]:
+            print('Overview already sees the cover: one direct wrist view, no corner sweep.', flush=True)
+            break
     if not views:
         raise RuntimeError('No clear wrist views from HOME')
     return views

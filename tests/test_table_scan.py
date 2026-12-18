@@ -143,13 +143,28 @@ class Motion(unittest.TestCase):
         hint = np.array([.85, .70])
         with patch.dict(sys.modules, modules), patch.object(scan, 'check_view', return_value=.81), \
                 patch.object(scan, 'aim', return_value=np.zeros(6)) as aim:
-            views = scan.plan_sweep(ho, hint, np.zeros(6), lambda t: np.zeros(6), 6.)
+            views = scan.plan_sweep(ho, hint, np.zeros(6), lambda t: np.zeros(6), 6., sweep_when_seen=True)
         self.assertEqual(len(views), 4)
         np.testing.assert_allclose(aim.call_args_list[0].args[1][:2], hint)
         self.assertGreaterEqual(views[0][1], 10.)
         ho.pair_curves.assert_called_once()
         self.assertTrue(ho.pair_curves.call_args.kwargs['plan_only'])
         self.assertEqual(ho.check_camera_return.call_count, 3)
+
+    def test_overview_cover_gives_one_direct_view(self):
+        ho = Mock(T_wb=np.eye(4), T_c_tcp=np.eye(4))
+        ho.tcp_world.return_value = np.eye(4)
+        ho.state.return_value = {}
+        ho.a = Obj(max_look_travel_deg=70., max_travel_deg=120., table_z=.082, velocity=.25)
+        ho.planner.plan_joint_trajectory.return_value = Obj(time=[0., 2.])
+        modules = {'tasks.full_place': Obj(PREFIX='', stage_curve=lambda traj, i, sc: (Mock(), traj.time[-1] / sc))}
+        hint = np.array([.85, .70])
+        with patch.dict(sys.modules, modules), patch.object(scan, 'check_view', return_value=.81), \
+                patch.object(scan, 'aim', return_value=np.zeros(6)) as aim:
+            views = scan.plan_sweep(ho, hint, np.zeros(6), lambda t: np.zeros(6), 6.)
+        self.assertEqual(len(views), 1)
+        self.assertEqual(aim.call_count, 1)
+        np.testing.assert_allclose(aim.call_args.args[1][:2], hint)
 
     def test_wrist_retries_planning_only(self):
         ho = Mock()
