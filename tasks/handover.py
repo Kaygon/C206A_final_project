@@ -563,11 +563,14 @@ class Handover:
                     continue
                 if check_return and self.qa_park is not None:
                     # arm A must also be able to go back (HOME) from there while arm B stands at each b_state
+                    # (same planner and every-sample checks as check_camera_return, so what passes here passes there)
                     back = self.planner_a.plan_joint_trajectory(q1, self.qa_park).q
-                    if any(self.boxes.path_problem(back, 'arm_a', {**st0, **{f'{PREFIX}arm_b_joint{i}': float(v)
-                                                                             for i, v in enumerate(qb)}})
-                           for qb in b_states):
+                    sts = [{**st0, **{f'{PREFIX}arm_b_joint{i}': float(v) for i, v in enumerate(qb)}} for qb in b_states]
+                    if any(self.boxes.path_problem(back, 'arm_a', sb, every=1) for sb in sts):
                         reject('way back too close to arm B')
+                        continue
+                    if self.boxes.ceiling_problem(back, 'arm_a', st0, a.frame_margin, every=1):
+                        reject('way back rises to the overhead frame')
                         continue
                 if top > a.max_wrist_z:
                     reject('wrist above the overhead beam')
