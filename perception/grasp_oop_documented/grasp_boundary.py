@@ -32,6 +32,32 @@ class BoundaryResult:
     plane_center_mm: float
     plane_threshold_mm: float
 
+    @property
+    def area_centroid_mm(self):
+        """Centroid of the filled convex polygon in the original PCA plane (mm).
+
+        Independent of sample density inside an unchanged hull; neither an
+        average of hull vertices nor a 3D center of mass. Holes are filled.
+        Keep the PCA origin unchanged for all coordinate transformations.
+        """
+        hull = np.asarray(self.hull_mm, dtype=np.float64)
+        if (hull.ndim != 2 or hull.shape[1] != 2 or len(hull) < 3
+                or not np.isfinite(hull).all()):
+            raise ValueError('Invalid hull for area centroid')
+        # Polygon area moments (shoelace formula); use a nearby reference
+        # to improve numerical precision for translated polygons.
+        origin = hull[0]
+        p = hull - origin
+        q = np.roll(p, -1, axis=0)
+        cross = p[:, 0] * q[:, 1] - p[:, 1] * q[:, 0]
+        area2 = float(cross.sum())
+        if not np.isfinite(area2) or abs(area2) <= 1e-9:
+            raise ValueError('Degenerate hull for area centroid')
+        center = origin + ((p + q) * cross[:, None]).sum(axis=0) / (3 * area2)
+        if not np.isfinite(center).all():
+            raise ValueError('Invalid hull area centroid')
+        return center
+
     def save(self, path):
         """Write boundary arrays and PCA geometry to an NPZ file.
         
@@ -42,7 +68,8 @@ class BoundaryResult:
         p = self.pca
         np.savez(path, centroid=p.centroid, axes=p.axes, eigenvalues=p.eigenvalues,
                  local_points_mm=p.local_points_mm, surface_points_mm=p.local_points_mm[self.surface_mask],
-                 hull_mm=self.hull_mm, edge_midpoints_mm=self.edge_midpoints_mm,
+                 hull_mm=self.hull_mm, area_centroid_mm=self.area_centroid_mm,
+                 edge_midpoints_mm=self.edge_midpoints_mm,
                  edge_normals=self.edge_normals, edge_lengths_mm=self.edge_lengths_mm,
                  plane_center_mm=self.plane_center_mm, plane_threshold_mm=self.plane_threshold_mm,
                  frame_id=p.frame_id, surface_mask=self.surface_mask)
@@ -114,7 +141,9 @@ class BoundaryExtractor:
         fig,axs=plt.subplots(1,2,figsize=(12,6))
         for ax,sel,title in zip(axs,[np.ones(len(local),bool),mask],['Projected cloud and convex hull','Boundary outward normals']):
             ax.scatter(local[sel,0],local[sel,1],c=p.colors[sel] if p.colors is not None else 'lightgray',s=3,alpha=.6)
-            ax.plot(*closed.T,c='red'); ax.scatter(0,0,c='red',marker='+',s=100)
+            ax.plot(*closed.T,c='red'); ax.scatter(0,0,c='red',marker='+',s=100,label='Point-cloud mean (PCA origin)')
+            ax.scatter(*result.area_centroid_mm,c='green',marker='x',s=100,label='Hull area centroid')
+            ax.legend()
             ax.set(xlabel='v1 (mm)',ylabel='v2 (mm)',title=title,aspect='equal'); ax.grid(alpha=.2)
         axs[0].scatter(*hull.T,c='red',s=12)
         axs[1].quiver(*result.edge_midpoints_mm.T,*(result.edge_normals*5).T,angles='xy',scale_units='xy',scale=1,color='blue',width=.003)
