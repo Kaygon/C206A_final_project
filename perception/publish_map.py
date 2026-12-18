@@ -125,13 +125,12 @@ def selected_masks(scene, depth, K, T, bgr, blobs, labels, table_z, area, near):
 
 
 def overview_maps(folder, table_z=.082, area=(300, 1500, 150, 1550), near=None, table_area=None):
-    """Return named RGB point clouds in world and a BGR detection overlay.
+    """Return named RGB point clouds in world and BGR diagnostic overlays.
 
     Raw and table_inliers retain the original measured depths. Foreground,
     clusters and objects use the detector's calibrated ray-intersection
-    locations. Table ROI diagnostics are separate from that operational fit.
-    reference_plane is a synthetic patch over the selected table work area,
-    not a reconstruction of the physical table's edges.
+    locations. Table ROI is only a display crop of the original inliers.
+    No additional plane fits, synthetic plane points or detection changes.
     """
     scene = scene_module()
     meta, depth, bgr = scene.load_capture(str(folder))
@@ -154,10 +153,21 @@ def overview_maps(folder, table_z=.082, area=(300, 1500, 150, 1550), near=None, 
     valid = np.isfinite(depth) & (depth > .1) & (depth < 2.5)
     if np.count_nonzero(valid) < 3:
         raise ValueError('Not enough valid depth samples')
-    # Reuse both original functions: the plane fit is deterministic on a
-    # frozen capture. find_blobs supplies the exact post-opening labels.
-    n, d, tilt, fallback = scene.table_plane(P[valid], T, table_z)
-    blobs, labels, _ = scene.find_blobs(depth, K, T, table_z)
+    # find_blobs returns labels and tilt but not the fitted plane. Observe
+    # the actual plane result from its existing call without changing any
+    # input/output or running RANSAC a second time for visualization.
+    from unittest.mock import patch
+    fits = []
+    original_fit = scene.table_plane
+    def observe_fit(*args, **kwargs):
+        result = original_fit(*args, **kwargs)
+        fits.append(result)
+        return result
+    with patch.object(scene, 'table_plane', side_effect=observe_fit):
+        blobs, labels, _ = scene.find_blobs(depth, K, T, table_z)
+    if len(fits) != 1:
+        raise RuntimeError('Expected one original plane fit in find_blobs; check scene_locate API')
+    n, d, tilt, fallback = fits[0]
     height = np.full(depth.shape, np.nan)
     height[valid] = P[valid] @ n + d
     world = P @ T[:3, :3].T + T[:3, 3]
@@ -176,39 +186,23 @@ def overview_maps(folder, table_z=.082, area=(300, 1500, 150, 1550), near=None, 
     corrected = np.dstack([xy, table_z + np.clip(height, 0, .5)])
     corrected_valid = valid & ahead & np.isfinite(corrected).all(axis=2)
 
-    # Plane estimation in the detector's original full-image region can
-    # capture the floor or other coplanar patches outside the workcell.
-    # Preserve that result and fit a separate, diagnostic ROI selected by
-    # camera rays at the calibrated table height (not biased raw XY).
+    # Suppress visually distracting points outside the display region.
+    # Keep the original inlier classification; do NOT refit the plane.
+    # The full, unmodified inlier cloud is always available separately.
     table_xy, table_ahead = scene.table_xy(depth, K, T, table_z, np.zeros(depth.shape))
     x0, x1, y0, y1 = np.asarray(table_area) / 1000
     roi = (valid & table_ahead & (table_xy[..., 0] >= x0) & (table_xy[..., 0] <= x1)
            & (table_xy[..., 1] >= y0) & (table_xy[..., 1] <= y1))
     global_inliers = np.abs(height) <= .006
-    roi_inliers = np.zeros(depth.shape, bool)
-    if np.count_nonzero(roi) >= 3000:
-        rn, rd, rtilt, rfallback = scene.table_plane(P[roi], T, table_z)
-        roi_inliers[roi] = np.abs(P[roi] @ rn + rd) <= .006
-        nw = T[:3, :3] @ rn
-        dw = rd - nw @ T[:3, 3]
-        ref = -(nw[0] * (x0 + x1) / 2 + nw[1] * (y0 + y1) / 2 + dw) / nw[2]
-        print(f'  diagnostic table ROI: {roi.sum():,} samples, {roi_inliers.sum():,} inliers, '
-              f'tilt {rtilt:.1f} deg, fitted z at ROI centre {ref*1000:.1f} mm '
-              f'({"horizontal fallback" if rfallback else "RANSAC fit"})')
-    else:
-        print(f'  diagnostic table ROI: only {roi.sum():,} samples, no ROI fit')
+    roi_inliers = global_inliers & roi
+    print(f'  original plane inliers: {global_inliers.sum():,}; '
+          f'{roi_inliers.sum():,} inside display work area (no refit)')
     table_points = np.dstack([table_xy, np.full(depth.shape, table_z)])
-    # This plane geometry is explicitly a model, not a depth observation.
-    # Draw only the user-selected work rectangle on the calibrated plane.
-    gx, gy = np.meshgrid(np.linspace(x0, x1, min(201, max(2, int(np.ceil((x1-x0)/.01))+1))),
-                         np.linspace(y0, y1, min(201, max(2, int(np.ceil((y1-y0)/.01))+1))))
-    reference = np.column_stack([gx.ravel(), gy.ravel(), np.full(gx.size, table_z)])
     maps = {
         'raw': cloud(valid),
         'table_inliers': cloud(global_inliers, [60, 145, 255]),
         'table_roi_inliers': cloud(roi_inliers, [60, 145, 255]),
         'table': cloud(roi_inliers, [60, 145, 255], table_points),
-        'reference_plane': (reference, np.tile([125, 135, 145], (len(reference), 1)), 'world'),
         'foreground': cloud((labels > 0) & corrected_valid, points=corrected),
     }
     rng = np.random.default_rng(42)
@@ -222,7 +216,19 @@ def overview_maps(folder, table_z=.082, area=(300, 1500, 150, 1550), near=None, 
     maps['clusters'] = (corrected[sel], cluster_rgb[sel], 'world')
 
     masks = selected_masks(scene, depth, K, T, bgr, blobs, labels, table_z, area, near)
-    overlay = bgr.copy() if bgr is not None else np.zeros(P.shape, np.uint8)
+    base_image = bgr if bgr is not None else np.zeros(P.shape, np.uint8)
+    overlay = base_image.copy()
+    # Image overlays use the original masks directly; they remain meaningful
+    # even at oblique viewing angles with distorted depth geometry.
+    table_overlay = base_image.copy()
+    table_overlay[roi_inliers] = (.5 * table_overlay[roi_inliers] + .5 * np.array([255, 145, 60])).astype(np.uint8)
+    foreground_overlay = (base_image * .35).astype(np.uint8)
+    foreground_overlay[labels > 0] = base_image[labels > 0]
+    cluster_overlay = (base_image * .35).astype(np.uint8)
+    cluster_overlay[cluster_mask] = (.35 * base_image[cluster_mask] +
+                                     .65 * cluster_rgb[cluster_mask, ::-1]).astype(np.uint8)
+    overlays = {'overlay': overlay, 'table_overlay': table_overlay,
+                'foreground_overlay': foreground_overlay, 'clusters_overlay': cluster_overlay}
     object_rgb = np.zeros(P.shape, np.uint8)
     object_mask = np.zeros(depth.shape, bool)
     # Match scene_locate's colors and drawing order.
@@ -243,7 +249,7 @@ def overview_maps(folder, table_z=.082, area=(300, 1500, 150, 1550), near=None, 
     print(f'Overview {folder}: table tilt {tilt:.1f} deg, '
           f'{"horizontal fallback" if fallback else "RANSAC fit"}, {len(blobs)} blobs, '
           f'detections: {", ".join(masks) or "none"}')
-    return maps, overlay, str(meta.get('optical_frame', ''))
+    return maps, overlays, str(meta.get('optical_frame', ''))
 
 
 def main():
@@ -259,20 +265,20 @@ def main():
     p.add_argument('--table-z', type=float, default=.082)
     p.add_argument('--area', type=float, nargs=4, default=[300, 1500, 150, 1550])
     p.add_argument('--table-area', type=float, nargs=4, metavar=('XMIN', 'XMAX', 'YMIN', 'YMAX'),
-                   help='Table fit visualization ROI in world mm (default: --area); does not change detection')
+                   help='Display-only crop of original table inliers in world mm (default: --area); no refit')
     p.add_argument('--cover-near', type=float, nargs=2)
     p.add_argument('--rate', type=float, default=1., help='Replay Hz (does not change camera capture rate)')
     a = p.parse_args()
     if not np.isfinite(a.rate) or a.rate <= 0:
         p.error('--rate must be positive and finite')
     overview = a.overview_capture is not None or a.capture_overview
-    overlay = None
+    overlays = {}
     if overview:
         if a.frame is not None or a.topic != '/scouting/map':
             p.error('Overview mode uses fixed /ransac topics and the saved world transform')
         folder = (scene_module().capture('overview_viz') if a.capture_overview else
                   latest_overview() if a.overview_capture == 'latest' else Path(a.overview_capture))
-        maps, overlay, optical_frame = overview_maps(folder, a.table_z, a.area, a.cover_near, a.table_area)
+        maps, overlays, optical_frame = overview_maps(folder, a.table_z, a.area, a.cover_near, a.table_area)
         maps = {'/ransac/' + k: v for k, v in maps.items()}
     else:
         maps = {a.topic: load_map(a.input or 'scouting/scene_map.npz', a.frame)}
@@ -299,7 +305,7 @@ def main():
             msg.data = pack_cloud(xyz, colors)
             publications.append((pub, msg))
             node.get_logger().info(f'Publishing {len(xyz):,} points in {frame} on {topic}')
-        if overlay is not None:
+        for name, overlay in overlays.items():
             msg = Image()
             msg.header.frame_id = optical_frame
             msg.height, msg.width = overlay.shape[:2]
@@ -307,7 +313,7 @@ def main():
             msg.is_bigendian = False
             msg.step = msg.width * 3
             msg.data = np.ascontiguousarray(overlay).tobytes()
-            publications.append((node.create_publisher(Image, '/ransac/overlay', qos), msg))
+            publications.append((node.create_publisher(Image, '/ransac/' + name, qos), msg))
         def publish():
             stamp = node.get_clock().now().to_msg()
             for pub, msg in publications:

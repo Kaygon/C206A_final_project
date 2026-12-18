@@ -50,10 +50,18 @@ class PublishMapTests(unittest.TestCase):
             before = {p.name: p.read_bytes() for p in folder.iterdir()}
             scene = scene_module()
             # A historical scene must not be needed or written for replay.
-            with patch.object(scene, 'LATEST', str(folder / 'absent_scene_latest.yaml')):
-                maps, overlay, optical = overview_maps(folder)
+            with patch.object(scene, 'LATEST', str(folder / 'absent_scene_latest.yaml')), \
+                    patch.object(scene, 'table_plane', wraps=scene.table_plane) as fit:
+                maps, overlays, optical = overview_maps(folder)
+            # Only the original find_blobs and bright_cover calls fit a
+            # plane; the visualizer does not add another fit.
+            self.assertEqual(fit.call_count, 2)
             self.assertEqual(set(maps), {'raw', 'table', 'table_inliers', 'table_roi_inliers',
-                                         'reference_plane', 'foreground', 'clusters', 'objects'})
+                                         'foreground', 'clusters', 'objects'})
+            self.assertEqual(set(overlays), {'overlay', 'table_overlay',
+                                            'foreground_overlay', 'clusters_overlay'})
+            for image in overlays.values():
+                self.assertEqual(image.shape, bgr.shape)
             self.assertEqual(optical, 'overview_optical')
             for xyz, rgb, frame in maps.values():
                 self.assertEqual(frame, 'world')
@@ -63,7 +71,6 @@ class PublishMapTests(unittest.TestCase):
             self.assertTrue(np.allclose(maps['table'][0][:, 2], .082, atol=.006))
             self.assertTrue(np.allclose(maps['table_inliers'][0][:, 2], .002, atol=.006))
             self.assertTrue(np.allclose(maps['table_roi_inliers'][0][:, 2], .002, atol=.006))
-            self.assertTrue(np.allclose(maps['reference_plane'][0][:, 2], .082))
             self.assertGreater(len(maps['foreground'][0]), 5000)
             colors = maps['objects'][1]
             self.assertTrue(np.any(np.all(colors == [0, 200, 0], axis=1)))
@@ -71,10 +78,10 @@ class PublishMapTests(unittest.TestCase):
             engine = maps['objects'][0][np.all(colors == [255, 120, 0], axis=1)]
             self.assertTrue(np.allclose(engine[:, 2], .202, atol=.006))
             # A cover pixel with absent depth is colored in RGB, not fabricated in 3D.
-            self.assertGreater(int(overlay[80, 80, 1]), int(overlay[80, 80, 0]))
+            self.assertGreater(int(overlays['overlay'][80, 80, 1]), int(overlays['overlay'][80, 80, 0]))
             self.assertEqual(before, {p.name: p.read_bytes() for p in folder.iterdir()})
 
-    def test_roi_excludes_dominant_floor_outside_table(self):
+    def test_display_crop_does_not_refit_original_plane(self):
         with tempfile.TemporaryDirectory() as temp:
             folder = Path(temp)
             depth = np.full((200, 300), .995, np.float32)  # floor z=5 mm
@@ -88,14 +95,18 @@ class PublishMapTests(unittest.TestCase):
             np.save(folder / 'depth.npy', depth)
             cv2.imwrite(str(folder / 'rgb.png'), bgr)
             scene = scene_module()
-            with patch.object(scene, 'LATEST', str(folder / 'absent.yaml')):
+            with patch.object(scene, 'LATEST', str(folder / 'absent.yaml')), \
+                    patch.object(scene, 'table_plane', wraps=scene.table_plane) as fit:
                 maps, _, _ = overview_maps(folder, table_area=(750, 950, 790, 910))
+            # Original detector fits the plane for blobs, the engine
+            # fallback and RGB cover selection, and nothing extra.
+            self.assertEqual(fit.call_count, 3)
             self.assertGreater(len(maps['table_inliers'][0]), 30000)
             self.assertTrue(np.allclose(maps['table_inliers'][0][:, 2], .005, atol=.006))
-            xyz = maps['table_roi_inliers'][0]
-            self.assertGreater(len(xyz), 3000)
-            self.assertTrue(np.allclose(xyz[:, 2], .082, atol=.006))
-            np.testing.assert_allclose(maps['table'][0][:, 2], .082)
+            # The ROI contains the physical tabletop but not the original
+            # floor fit. A faithful display must NOT invent new inliers.
+            self.assertEqual(len(maps['table_roi_inliers'][0]), 0)
+            self.assertEqual(len(maps['table'][0]), 0)
 
 
 if __name__ == '__main__':
