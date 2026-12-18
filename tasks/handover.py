@@ -696,7 +696,11 @@ class Handover:
             self.link.spin(.3)
         if self.seat_job.poll() not in (None, 0) and not self.seat_job_state().get('captured'):
             raise RuntimeError('seat picture failed: ' + str(self.seat_job_state().get('message')))
-        say('  seat picture taken; the match runs in the background. Arm A waits above the engine for the grip check.')
+        say('  seat picture taken; the match runs in the background. Arm A goes back to its start pose (HOME) now '
+            'and comes back for the grip check.')
+        # out of arm B's way while it follows your hand (12/17: arm B kept refusing goals 'within 5 cm of arm A')
+        self.a_park()
+        self.a_zone = False
         self.link.spin(.3)
         set_state(self.c, self.state())  # arm B's controller: arm A's new pose is the reference now
 
@@ -1249,7 +1253,7 @@ class Handover:
         return a_t, c_t, dz, tilt, margin, info
 
     def grip_with_arm_a_at_engine(self, T_est):
-        """Arm A is still over the engine (seat picture done). Arm B brings the plate to the edge of
+        """Arm A took the seat picture and went back to its start pose; it comes back next to the engine to look. Arm B brings the plate to the edge of
         the engine zone, bottom face towards arm A's camera, and arm A only turns its camera to it (a short move,
         it stays where it is). Returns the measure_overview tuple, or raises."""
         a = self.a
@@ -1257,8 +1261,8 @@ class Handover:
             say('  waiting until arm A has taken the seat picture...')
             while self.seat_job.poll() is None and not self.seat_job_state().get('captured'):
                 self.link.spin(.3)
-        qa0 = self.qa()
-        cam_a = (self.T_wa @ self.model_a.fk(qa0) @ np.linalg.inv(self.T_c_tcp_a))[:3, 3]  # arm A's camera now
+        # where arm A's camera was for the seat picture (arm A now waits at its start pose and comes back from there)
+        cam_a = np.r_[self.seat_xy, self.seat_z + a.seat_view_dist]
         qb0, _ = self.c.snapshot('arm_b')
         toward_b = self.tcp_world(qb0)[:3, 3][:2] - self.seat_xy
         toward_b /= max(np.linalg.norm(toward_b), 1e-6)
@@ -1755,8 +1759,8 @@ def main():
         # 2. seat
         parallel = a.arm_a != 'off'
         if parallel and not a.table_scan:
-            say('Arm A takes the seat picture first and waits above the engine; then arm B follows and grasps on '
-                'its own; then arm A measures the grip.')
+            say('Arm A takes the seat picture first and goes back to its start pose; then arm B follows and grasps on '
+                'its own; then arm A comes back and measures the grip.')
         if a.execute and not a.skip_seat and not parallel:
             run([py, '-u', '-m', 'tasks.look_at_cover', '--target', 'engine', '--execute', '--velocity', '.15'],
                 'camera above the engine')
@@ -1794,7 +1798,7 @@ def main():
         if a.execute:  # from here the place planner treats the cover as handed over (no table views, nothing learned)
             ho.alive()
         if a.streamlined:
-            say('\nSTREAMLINED: START lets arm A take the seat picture (it then waits above the engine), and arm B '
+            say('\nSTREAMLINED: START lets arm A take the seat picture (it then goes back to its start pose), and arm B '
                 'search for you, follow the plate, come in and close WITHOUT more '
                 'Enter prompts (Enter during follow/approach still stops it). After the close you still confirm '
                 'that you let go. Hold the plate up now, top face to the robot, by one END. Hand on the E-stop.')
