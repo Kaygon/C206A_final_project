@@ -48,8 +48,9 @@ def acquire(observer, node, spin, overview, previous=None, timeout=6., strict=Fa
             first, reason = None, observer.reason
             continue
         stamp, xy = sample
-        if not (stamp > after and 0 <= now(node) - stamp <= 2.):
-            first, reason = None, (f'old or invalid image timestamp (newest wrist cloud {now(node) - stamp:.1f} s old, '
+        age = now(node) - stamp
+        if not (stamp > after and 0 <= age <= 2.):
+            first, reason = None, (f'old or invalid image timestamp (newest wrist cloud {age:.1f} s old, '
                                    f'taken {stamp - after:+.1f} s from the check start; limit 2.0 s)')
             continue
         if first is not None and stamp == first.stamp:
