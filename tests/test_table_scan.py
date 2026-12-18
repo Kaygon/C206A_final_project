@@ -19,19 +19,23 @@ class Acquisition(unittest.TestCase):
         self.previous = Fix(1., self.xy, self.axis)
         self.obs = Obj(axis=self.axis, reason='invalid')
 
-    def replay(self, frames, previous=None, strict=False):
+    def replay(self, frames, previous=None, strict=False, now=13.):
         self.obs.read = Mock(side_effect=frames)
-        with patch('tasks.table_lock.now', side_effect=[10.] + [13.]*len(frames)), \
-                patch('tasks.table_lock.time.monotonic', side_effect=[0.]*(len(frames)+1) + [8.]):
+        with patch('tasks.table_lock.now', side_effect=[10.] + [now]*len(frames)), \
+                patch('tasks.table_lock.time.monotonic', side_effect=[0.]*(len(frames)+1) + [100.]):
             return acquire(self.obs, None, lambda _: None, self.xy, previous, strict=strict)
 
     def test_only_distinct_fresh_stable_views_count(self):
         sample = (12., self.xy)
-        for seq in [[sample, sample], [(9., self.xy), sample], [(10.5, self.xy), sample],
+        for seq in [[sample, sample], [(9., self.xy), sample],
                     [sample, (15., self.xy)], [sample, None, (12.9, self.xy)],
                     [sample, (12.8, self.xy + .03)], [(12., self.xy + .1), (12.9, self.xy + .1)]]:
             with self.subTest(seq=seq):
                 self.assertIsNone(self.replay(seq))
+        # 10.5 is after the check start but 4.5 s old when read: too old
+        self.assertIsNone(self.replay([(10.5, self.xy), (11.5, self.xy)], now=15.))
+        # 2.3 s pipeline delay (measured on the Jetson) still locks
+        self.assertIsNotNone(self.replay([(10.5, self.xy), (11.5, self.xy)], now=12.8))
         lock = self.replay([sample, sample, (12.8, self.xy + [.004, 0])])
         np.testing.assert_allclose(lock.xy, self.xy + [.002, 0])
 

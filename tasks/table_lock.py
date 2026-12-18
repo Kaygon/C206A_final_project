@@ -4,6 +4,10 @@ import time
 
 import numpy as np
 
+# SAM3 on the Jetson delivers wrist clouds ~2.3 s after capture (12/17). Every image must still be
+# taken after the check started (arm settled), so age only guards against a stalled pipeline.
+MAX_AGE_S = 4.
+
 
 @dataclass
 class Fix:
@@ -35,7 +39,7 @@ def now(node):
     return node.get_clock().now().nanoseconds * 1e-9
 
 
-def acquire(observer, node, spin, overview, previous=None, timeout=6., strict=False):
+def acquire(observer, node, spin, overview, previous=None, timeout=10., strict=False):
     """Wait for two distinct, recent B images taken AFTER the arm settled. Never use delivery time."""
     after = now(node)
     end = time.monotonic() + timeout
@@ -49,9 +53,9 @@ def acquire(observer, node, spin, overview, previous=None, timeout=6., strict=Fa
             continue
         stamp, xy = sample
         age = now(node) - stamp
-        if not (stamp > after and 0 <= age <= 2.):
+        if not (stamp > after and 0 <= age <= MAX_AGE_S):
             first, reason = None, (f'old or invalid image timestamp (newest wrist cloud {age:.1f} s old, '
-                                   f'taken {stamp - after:+.1f} s from the check start; limit 2.0 s)')
+                                   f'taken {stamp - after:+.1f} s from the check start; limit {MAX_AGE_S:.1f} s)')
             continue
         if first is not None and stamp == first.stamp:
             continue
