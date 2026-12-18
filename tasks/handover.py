@@ -73,6 +73,7 @@ from motion_planning.motion_limits import MotionLimits
 from motion_planning.robot_kinematics import RobotKinematics
 from motion_planning.trajectory_planner import TrajectoryPlanner
 from perception import plate_geometry as pg
+from tasks import hand_retry
 from tasks.full_place import PREFIX, gate, pose_to_T, stage_curve
 from tasks.pick_and_place import JAW_B, SCENE, chain, open_jaw_now, slowed
 
@@ -333,6 +334,7 @@ class Handover:
         self.ca, self.qa_park = None, None
         # arm A works over the engine (seat picture, grip check, check picture) while arm B works on your side
         self.seat_xy, self.a_zone, self.pending_a, self.seat_job = None, False, None, None
+        self.retry_ref = None
 
     def alive(self, seconds=120.):
         """Tell place_planner a handover is running (expires by itself if this program dies)."""
@@ -916,6 +918,32 @@ class Handover:
             f'still {d["still_s"]:.1f} s, hand {d["hand"]}, fit {d["fit"]:.2f}, camera {d["cam_dist_m"] * 100:.0f} cm{extra}')
 
     def follow(self):
+        self.retry_ref = None
+        if not self.a.hand_ik_retry:
+            return self._follow(None, self.a.follow_time)
+        deadline = time.monotonic() + self.a.follow_time
+        blocked = None
+        while time.monotonic() < deadline:
+            result, q = self._follow(blocked, deadline - time.monotonic())
+            if result != 'retry IK':
+                return result, q
+            # The controller has braked and ended streaming before the search.
+            self.link.spin(.2)
+            d = self.link.plate()
+            if not hand_retry.stable(self.a, d, hand_retry.now(self)):
+                continue
+            try:
+                data = hand_retry.plan(self, d)
+            except ValueError as exc:
+                say(f'{exc}. Watching until the cover changes position or orientation.')
+                blocked = d
+                continue
+            hand_retry.align_once(self, d, data, deadline)
+            self.retry_ref = d
+            return 'still', data[0].q[-1]
+        return 'timeout', None
+
+    def _follow(self, blocked, timeout):
         """Lock on to the plate and chase it until it has been still for --still-s, held by one end.
 
         Two goals, chosen per tracker message:
@@ -971,6 +999,11 @@ class Handover:
             if not hint and d['still_s'] >= a.still_s and d['fit'] < a.grasp_fit:
                 hint = f'outline fit {d["fit"]:.2f} < {a.grasp_fit}: turn the top face to the camera'
             self.status(d, 'follow', f' | {hint}' if hint else '')
+            if (a.hand_ik_retry and self.pending_a is None and st['mode'] == 'watch'
+                    and st['why'].startswith(('no IK (', 'needs a ')) and d['stamp'] == st['stamp']
+                    and hand_retry.stable(a, d, hand_retry.now(self))
+                    and (blocked is None or not hand_retry.same_pose(d, blocked, .03, 12.))):
+                return 'retry IK'
             arrived = st['q'] is not None and np.max(np.abs(st['q'] - q)) < .01 and np.max(np.abs(v)) < .02
             if (arrived and st['mode'] == 'grasp' and d.get('source') != 'coarse' and not st['capped']
                     and d['still_s'] >= a.still_s and d['hand'] in ('+x', '-x')
@@ -986,7 +1019,7 @@ class Handover:
             self.cd.acquire()
             self.cd.max_rate = max(a.follow_vmax, a.velocity_a)
             res, qb, qa = self.cd.pair(goal_fn, done_fn, curve_a, dur_a, self.boxes, self.state(), vmax=a.follow_vmax,
-                                       amax=a.follow_amax, vlin=a.follow_mps, fk=self.model.fk, max_time=a.follow_time,
+                                       amax=a.follow_amax, vlin=a.follow_mps, fk=self.model.fk, max_time=timeout,
                                        lower=self.model.lower, upper=self.model.upper,
                                        on_a_done=lambda: self.start_seat_job(self.out_dir))
             self.pending_a = None if self.seat_job is not None else self.pending_a
@@ -999,7 +1032,7 @@ class Handover:
                     self.pending_a = None
             return res, qb
         return self.c.servo(goal_fn, done_fn, vmax=a.follow_vmax, amax=a.follow_amax, vlin=a.follow_mps,
-                            fk=self.model.fk, max_time=a.follow_time, lower=self.model.lower, upper=self.model.upper)
+                            fk=self.model.fk, max_time=timeout, lower=self.model.lower, upper=self.model.upper)
 
     def approach(self):
         """From the standoff to --pre-gap (6 cm) in front of the plate, following small moves.
@@ -1008,6 +1041,8 @@ class Handover:
         d0 = link.plate()
         if d0 is None:
             return 'lost', None
+        if self.retry_ref is not None and not hand_retry.confirmed(self, d0, self.retry_ref):
+            raise RuntimeError('Plate changed before approach')
         side, T0 = d0['hand'], d0['T']
         st = {'stamp': None, 'q': None, 'd': d0}
         say(f'Plate still {d0["still_s"]:.1f} s, held at its {side} end: coming in to {a.pre_gap * 100:.0f} cm. '
@@ -1025,6 +1060,8 @@ class Handover:
 
         def done_fn(q, v, goal, t):
             d = link.plate()
+            if self.retry_ref is not None and not hand_retry.confirmed(self, d, self.retry_ref):
+                return 'hand lock changed'
             if d is None:
                 return 'lost' if time.monotonic() - link.seen_t > .5 else None
             dist, ang = pg.pose_delta(d['T'], T0)
@@ -1061,7 +1098,15 @@ class Handover:
         scale = min(1., float(traj.time[-1]) / (dist / a.insert_mps))
         curve, dur = stage_curve(traj, 0, scale)
         self.check_b_path(traj.q)
-        self.here()  # fresh feedback after the check
+        if self.retry_ref is not None:
+            link.spin(.2)
+            problem = hand_retry.screen(self, traj, self.state(), PREFIX, T_p0, -a.insertion - .002)
+            if problem:
+                raise RuntimeError(problem)
+        start, _ = self.here()  # fresh feedback after the check
+        if self.retry_ref is not None and (np.max(np.abs(start - q0)) > .003
+                or not hand_retry.confirmed(self, link.plate(), self.retry_ref)):
+            raise RuntimeError('Hand alignment changed before insertion')
         say(f'Going in: {dist * 1000:.0f} mm in {dur:.1f} s, jaws across {width * 1000:.0f} mm of plate.')
 
         def goal_fn(q, t):
@@ -1069,6 +1114,8 @@ class Handover:
 
         def done_fn(q, v, goal, t):
             d2 = link.plate(max_age=1.0)
+            if self.retry_ref is not None and not hand_retry.confirmed(self, d2, self.retry_ref):
+                return 'hand lock changed during insertion'
             if d2 is not None and d2['stamp'] != d['stamp']:  # B's camera may lose it close up; if it sees it, watch it
                 dist2, ang = pg.pose_delta(d2['T'], T_p0)
                 if dist2 > a.abort_insert_m or np.degrees(ang) > 8:
@@ -1093,6 +1140,8 @@ class Handover:
         """Close on the plate. A jaw that stops outside the window (a finger?) opens again at once."""
         a = self.a
         q, g = self.here()
+        if self.retry_ref is not None and not hand_retry.confirmed(self, self.link.plate(), self.retry_ref):
+            raise RuntimeError('Hand lock changed before closing; jaw stays open')
         try:
             return self.c.close_watch(a.close_target, a.gripper_speed, a.contact_window)
         except RuntimeError as e:
@@ -1591,6 +1640,8 @@ def main():
     p.add_argument('--look-distance', type=float, default=.40, help='camera to your hand (m)')
     p.add_argument('--look-elevation', type=float, default=40., help='deg above horizontal')
     # follow
+    p.add_argument('--hand-ik-retry', action='store_true',
+                   help='--hand only: stop on stable IK failure, check alternate wrist poses and ask before aligning')
     p.add_argument('--standoff', type=float, default=.18, help='fingertips to the plate face while following (m)')
     p.add_argument('--still-s', type=float, default=2.0)
     p.add_argument('--watch-dist', type=float, default=.30,
@@ -1684,6 +1735,8 @@ def main():
     p.add_argument('--max-look-base-deg', type=float, default=45.,
                    help='arm B turning its camera to a hand/target: refuse a bigger turn of the base joint')
     a = p.parse_args()
+    if a.hand_ik_retry and (not a.hand or a.cam_check or a.streamlined or a.skip_seat):
+        p.error('--hand-ik-retry requires --hand, seat capture and manual confirmation')
     if a.table_scan:
         if a.max_wrist_z > .920:
             p.error('--table-scan wrist ceiling cannot exceed 0.920 m')
@@ -2000,6 +2053,14 @@ def main():
             say('Follow target: ' + ('joint (deg) ' + str(np.round(np.degrees(r[0]), 1).tolist()) if r[0] is not None
                                      else 'not reachable: ' + r[1])
                 + (f' (following from below, no grasp: {ho.capped})' if r[0] is not None and ho.capped else ''))
+            if a.hand_ik_retry:
+                if hand_retry.stable(a, d, hand_retry.now(ho)):
+                    try:
+                        hand_retry.plan(ho, d)
+                    except ValueError as exc:
+                        say(str(exc))
+                else:
+                    say('No stable hand track for alternate IK preview.')
             say('READ ONLY (no --execute): not moving.')
             return
 
@@ -2025,6 +2086,8 @@ def main():
                 continue
             res, d_ready = ho.approach()
             say(f'Approach: {res}.')
+            if ho.retry_ref is not None and res != 'ready':
+                raise SystemExit(f'Alternate approach stopped ({res}). Inspect before any further movement.')
             if res == 'abort':
                 ho.back_out(.05)
                 raise SystemExit('Stopped. Nothing was taken.')
@@ -2032,6 +2095,8 @@ def main():
                 continue  # it moved: back to following (the follow target is further out)
             res, G = ho.insert(d_ready)
             say(f'Insert: {res}.')
+            if ho.retry_ref is not None and res != 'in':
+                raise SystemExit(f'Alternate insertion stopped ({res}). Inspect before any further movement.')
             if res != 'in':
                 ho.back_out(.06)
                 if res == 'abort':
@@ -2233,7 +2298,7 @@ def main():
             raise SystemExit(130)
     except RuntimeError as e:
         say(f'STOPPED: {e}')
-        if a.table_scan:
+        if a.table_scan or a.hand_ik_retry:
             raise SystemExit(1) from e
     finally:
         if holding:
