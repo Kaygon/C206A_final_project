@@ -292,12 +292,13 @@ class AutoFlip:
         applied, new, n = learn_slide(slide)
         print(f"  slide: the cover moved {slide:+.1f} mm along the jaw axis while closing (grasp shift was "
               f"{applied:+.1f} mm) -> next grasp shift {new:+.1f} mm ({n} grasps)", flush=True)
-        if self.hand is not None and self.R_close is not None and "c_seen" in self.hand:
-            # where the cover really is in the hand: where it was seen before closing + how far it moved (both axes);
-            # replaces the "jaws centre it" assumption for this place
-            self.hand["c"] = self.hand["c_seen"] + self.R_close.T @ np.array([move[0] / 1000, move[1] / 1000, 0.0])
+        if self.hand is not None:
+            # The place keeps "the jaws centre it" along the jaw axis. 12/18: the cover barely moved while closing
+            # (-0.6 mm), so it was already between the fingers, yet the camera had seen it -7.1 mm off the TCP;
+            # using seen + moved put that camera error (~7 mm along the jaw) into the place. The slide only teaches
+            # the next grasp shift.
             self.hand["info"] += (f"; SLIDE measured: cover moved {slide:+.1f} mm along the jaw, "
-                                  f"{across:.1f} mm across; next grasp shift {new:+.1f} mm")
+                                  f"{across:.1f} mm across (place keeps it centred); next grasp shift {new:+.1f} mm")
 
     def camera_bias(self, T_now):
         """Learn the wrist-camera bias from the look-pose views vs the grasp-orientation views of this pick.

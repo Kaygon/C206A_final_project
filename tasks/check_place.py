@@ -72,7 +72,14 @@ def main():
             T = T_of(buf.lookup_transform('world', msg.header.frame_id, Time.from_msg(msg.header.stamp),
                                           timeout=Duration(seconds=.2)))
         except Exception:
-            return
+            # 12/18: SAM3's clouds are ~1 s old and this node's tf buffer starts empty, so every lookup at the
+            # cloud's time failed silently and check_place said "SAM3 did not see the cover". The arm holds
+            # still above the seat here, so the newest transform is the same one.
+            try:
+                T = T_of(buf.lookup_transform('world', msg.header.frame_id, Time(), timeout=Duration(seconds=.2)))
+            except Exception as e:
+                print(f'  view skipped: no tf world <- {msg.header.frame_id} ({str(e)[:80]})', flush=True)
+                return
         P = cloud_xyz(msg) @ T[:3, :3].T + T[:3, 3]
         near = (np.abs(P[:, 2] - o[2]) < .03) & (np.linalg.norm(P[:, :2] - o[:2], axis=1) < .09)
         if near.sum() < 200:
