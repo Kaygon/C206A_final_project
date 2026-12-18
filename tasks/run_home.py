@@ -5,7 +5,7 @@
 1. If the arms are not at HOME: 5 s countdown, then both arms go HOME (the same start pose every run).
 2. Your task runs (all prompts work as usual).
 3. When it ends for any reason (finished, error, safety stop, Ctrl-C): countdown, then both arms go HOME again
-   (5 s after a normal end, 10 s after a stop). The trip home is planned and checked first; if it is not clear,
+   (5 s, also after a stop). The trip home is planned and checked first; if it is not clear,
    nothing moves. EXCEPTION: after an E-stop or a sign of contact (tracking error, an arm moved that should not
    have, robot refusing control) nothing moves until you press Enter.
 
@@ -117,7 +117,7 @@ def main():
 
     if not a.no_end_home:
         if not danger:
-            go_home(a.delay if not stopped else max(a.delay, 10), 'Both arms go back to the HOME pose')
+            go_home(a.delay, 'Both arms go back to the HOME pose')
         elif ask_home():
             subprocess.call(HOME_CMD[:-1])  # without --yes: it shows the plan and asks HOME once more
     return rc

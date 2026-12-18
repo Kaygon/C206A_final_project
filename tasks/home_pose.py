@@ -3,11 +3,13 @@
   python -u -m tasks.home_pose --save      # arms are standing in the pose you want (press Enter)
   python -u -m tasks.home_pose --set-deg A0 .. A5 B0 .. B5   # write HOME from typed joint angles (no motion)
   python -u -m tasks.home_pose             # plan + print only (no motion)
-  python -u -m tasks.home_pose --execute   # both arms to HOME, one at a time (press Enter)
+  python -u -m tasks.home_pose --execute   # both arms to HOME together (press Enter)
 
 The pose is stored in calibration/home_pose.yaml (joint angles of arm A and arm B).
-The move is a joint interpolation, one arm at a time. Before any motion, both orders (B then A, A then B) are
-checked against the arm-arm boxes, the overhead frame and a dip limit; if neither order is clear nothing moves.
+The move is a joint interpolation. Each arm's path is checked against the overhead frame, a dip limit and the
+other arm (standing at its start and at HOME). Then both arms move TOGETHER in one stream: the timing is checked
+every 0.1 s so the two arms' boxes stay apart (one arm may start a little later). If no timing keeps them apart,
+they go one at a time (B then A, or A then B). If nothing is clear, nothing moves.
 It is NOT checked against the engine, the table, cables or a person: watch it and hold the E-stop.
 The gripper is not touched (a cover that is still held stays held).
 Wrist 3 (joint 5) goes to the nearest equivalent angle (+-360 deg is the same pose), not the stored number.
@@ -26,11 +28,12 @@ from rclpy.signals import SignalHandlerOptions
 from rclpy.time import Time
 from tf2_ros import Buffer, TransformListener
 
-from control.two_arms import ArmBoxes, arm_a_controller, set_state
+from control.two_arms import ArmBoxes, DualController, arm_a_controller, set_state
 from motion_planning.motion_limits import MotionLimits
 from motion_planning.robot_kinematics import RobotKinematics
 from motion_planning.trajectory_planner import TrajectoryPlanner
 from tasks.full_place import PREFIX, PlaceController, gate, stage_curve
+from tasks.pick_and_place import chain
 from tasks.look_at_cover import T_of
 
 HOME_FILE = 'calibration/home_pose.yaml'
@@ -66,6 +69,7 @@ def main():
     p.add_argument('--set-deg', type=float, nargs=12, metavar='DEG',
                    help='store HOME from 12 joint angles in degrees (arm A j0..j5, then arm B j0..j5); no motion')
     p.add_argument('--execute', action='store_true')
+    p.add_argument('--one-at-a-time', action='store_true', help='never move both arms together')
     p.add_argument('--yes', action='store_true', help='no HOME prompt (used by tasks.run_home, which counts down 5 s)')
     p.add_argument('--velocity', type=float, default=.375)
     p.add_argument('--acceleration', type=float, default=.75)
@@ -253,6 +257,37 @@ def main():
                   f'{sum(t.time[-1] for t in trajs):.1f} s, largest travel of joints 0-4 {travel:.0f} deg, '
                   f'wrist 3 turns {spin:+.0f} deg. '
                   f'NOT checked against the engine, table, cables or people.', flush=True)
+        # both arms together: whole trip of each arm as one curve; find a start delay that keeps the boxes apart
+        together = None
+        if len(plans) == 2 and not a.one_at_a_time:
+            curves = {arm: chain(*[stage_curve(t, 0, 1.) for t in trajs]) for arm, trajs, _ in plans}
+
+            def apart(da, db):
+                (ca_, ta), (cb_, tb) = curves['arm_a'], curves['arm_b']
+                for t in np.arange(0., max(da + ta, db + tb) + .1, .1):
+                    st = dict(state)
+                    st.update({f'{PREFIX}arm_a_joint{i}': float(v) for i, v in enumerate(ca_(min(max(t - da, 0.), ta)))})
+                    st.update({f'{PREFIX}arm_b_joint{i}': float(v) for i, v in enumerate(cb_(min(max(t - db, 0.), tb)))})
+                    if boxes.gap_pairs(st):
+                        return False
+                return True
+            for d in np.arange(0., max(curves['arm_a'][1], curves['arm_b'][1]), .5):
+                for wait in ('arm_a', 'arm_b'):
+                    if d >= curves[wait][1] + curves['arm_b' if wait == 'arm_a' else 'arm_a'][1]:
+                        continue
+                    da, db = (d, 0.) if wait == 'arm_a' else (0., d)
+                    if apart(da, db):
+                        together = (da, db)
+                        break
+                if together:
+                    break
+            if together:
+                da, db = together
+                print("Both arms TOGETHER: " + ('same start' if da == db == 0 else
+                      f'{"arm A" if da else "arm B"} starts {max(da, db):.1f} s later') +
+                      f', {max(da + curves["arm_a"][1], db + curves["arm_b"][1]):.1f} s in all.', flush=True)
+            else:
+                print('No timing keeps the arms apart when moving together: one at a time.', flush=True)
         if not a.execute:
             print('READ ONLY (no --execute). No robot commands.', flush=True)
             return
@@ -263,6 +298,30 @@ def main():
         except Exception:
             pass
 
+        if together:
+            da, db = together
+            (ca0, ta), (cb0, tb) = curves['arm_a'], curves['arm_b']
+            curve_a = lambda t: ca0(min(max(t - da, 0.), ta))
+            for _ in range(10):
+                rclpy.spin_once(node, timeout_sec=.02)
+            state, qs, _ = read_state(c)
+            if np.max(np.abs(ca0(0.) - qs['arm_a'])) > .003 or np.max(np.abs(cb0(0.) - qs['arm_b'])) > .003:
+                raise RuntimeError('An arm moved since planning; nothing moved. Run again.')
+            cd = DualController(node, cfg, {})
+            cd.hold_before, cd.hold_after, cd.acquire_s = .3, 1., .3
+            set_state(cd, state)
+            cd.acquire()
+            cd.max_rate = limits.execution_velocity
+            print('Both arms -> HOME together ...', flush=True)
+            res, _, _ = cd.pair(lambda q, t: cb0(min(max(t - db, 0.), tb)),
+                                lambda q, v, g, t: 'done' if t >= db + tb and np.max(np.abs(cb0(tb) - q)) < .0015
+                                and np.max(np.abs(v)) < .003 else None,
+                                curve_a, da + ta, boxes, state, vmax=limits.execution_velocity, amax=1., kp=6.,
+                                max_time=max(da + ta, db + tb) + 20.)
+            if res != 'done':
+                raise RuntimeError(f'Home trip stopped: {res}')
+            print('Both arms at HOME.', flush=True)
+            return
         ca = None
         for arm, trajs, _ in plans:
           print(f'{arm} -> HOME ...', flush=True)
