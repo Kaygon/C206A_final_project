@@ -17,6 +17,16 @@ from . import one_arm
 
 NAMES=tuple(f'joint{i}' for i in range(6))
 
+def drain(node, budget_s=.002, max_n=48):
+    """Handle the waiting callbacks, not just one, bounded by budget_s so the 5 ms tick holds. rclpy.spin_once
+    runs ONE callback; with ~18 feedback subscriptions at 200 Hz one per tick falls behind, so the external and
+    hardware joint streams were read at different ages ('External/hardware disagreement', stale feedback)."""
+    end = time.monotonic() + budget_s
+    for _ in range(max_n):
+        rclpy.spin_once(node, timeout_sec=0)
+        if time.monotonic() >= end:
+            break
+
 class TrajectoryController:
     """Execute a reviewed, bounded pre-grasp curve with fresh feedback.
 
@@ -85,7 +95,7 @@ class TrajectoryController:
                 now=time.monotonic(); elapsed=now-start; dt=now-previous
                 if dt>.05: raise RuntimeError('Streaming loop missed 50 ms deadline')
                 previous=now
-                rclpy.spin_once(self.node,timeout_sec=0)
+                drain(self.node)
                 while len(recent)>1 and now-recent[0][0]>self.track_lag_s: recent.popleft()
                 self.verify(np.array([r[1] for r in recent]),initial=elapsed<min(hb,1.))
                 guard.tick()
