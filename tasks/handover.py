@@ -28,7 +28,7 @@ while arm A takes the seat picture.
 How to hold it: TOP face towards the robot, roughly flat (< 50 deg tilt), by one END (fingers on the last 2-3 cm),
 at least 10 cm above the table, away from the engine. Keep still when it comes in.
 Needs running: cameras, model, publish_calib, SAM3, perception.plate_tracker, place_planner run --check
-(+ grasp transformer for a table pick). --arm-a off: arm B alone does everything, one step at a time.
+(+ grasp transformer for a table pick). Arm A always works too (seat picture, grip check).
 Two arms at once: one controller streams both (control/two_arms.py DualController); every joint move is timed so
 the arms' collision boxes stay --arm-gap (5 cm) apart, checked again live every ~40 ms (both stop if not).
 Every arm part is also kept --frame-margin (3 cm) below the overhead frame beams (URDF boxes).
@@ -49,7 +49,6 @@ import glob
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import time
@@ -317,17 +316,14 @@ class Handover:
         self.last_print = 0.0
         # arm A: camera arm. Same kind of kinematics/planner as arm B; both arms kept apart by ArmBoxes.
         self.boxes = ArmBoxes(a.urdf, a.arm_gap)
-        self.use_a = a.arm_a != 'off'
-        if self.use_a:
-            self.model_a = RobotKinematics(a.urdf, 'arm_a_base', 'arm_a_tcp')
-            self.planner_a = TrajectoryPlanner(self.model_a, a.velocity_a, a.acceleration)
-            self.T_aw = link.lookup('arm_a_base', 'world')
-            self.T_wa = np.linalg.inv(self.T_aw)
-            T_tool0a_tcp = urdf_chain(a.urdf, 'arm_a_tool0', 'arm_a_tcp')
-            self.T_c_tcp_a = np.linalg.inv(link.lookup('arm_a_tool0', CAM_A_OPT)) @ T_tool0a_tcp
+        self.model_a = RobotKinematics(a.urdf, 'arm_a_base', 'arm_a_tcp')
+        self.planner_a = TrajectoryPlanner(self.model_a, a.velocity_a, a.acceleration)
+        self.T_aw = link.lookup('arm_a_base', 'world')
+        self.T_wa = np.linalg.inv(self.T_aw)
+        T_tool0a_tcp = urdf_chain(a.urdf, 'arm_a_tool0', 'arm_a_tcp')
+        self.T_c_tcp_a = np.linalg.inv(link.lookup('arm_a_tool0', CAM_A_OPT)) @ T_tool0a_tcp
         self.ca, self.qa_park = None, None
         # arm A works over the engine (seat picture, grip check, check picture) while arm B works on your side
-        self.parallel = self.use_a
         self.seat_xy, self.a_zone, self.pending_a, self.seat_job = None, False, None, None
 
     def alive(self, seconds=120.):
@@ -385,7 +381,7 @@ class Handover:
             return None, f'no IK ({e})'
         if np.max(np.abs(q - q_seed)) > a.max_jump:
             return None, f'needs a {np.degrees(np.max(np.abs(q - q_seed))):.0f} deg joint turn: move the plate back a bit'
-        if check_a and self.use_a:
+        if check_a:
             st = self.state()
             st.update({f'{PREFIX}arm_b_joint{i}': float(v) for i, v in enumerate(q)})
             if not self.boxes.clear(st):
@@ -425,33 +421,29 @@ class Handover:
             return None, f'no IK to watch ({e})'
         if np.max(np.abs(q - q_seed)) > a.max_jump:
             return None, f'watching there needs a {np.degrees(np.max(np.abs(q - q_seed))):.0f} deg joint turn'
-        if self.use_a:
-            st = self.state()
-            st.update({f'{PREFIX}arm_b_joint{i}': float(v) for i, v in enumerate(q)})
-            if not self.boxes.clear(st):
-                return None, f'arm B would come within {a.arm_gap * 100:.0f} cm of arm A there'
-            if self.a_zone and self.b_in_zone(st):
-                return None, 'over the engine, where arm A is: move the plate away from the engine'
+        st = self.state()
+        st.update({f'{PREFIX}arm_b_joint{i}': float(v) for i, v in enumerate(q)})
+        if not self.boxes.clear(st):
+            return None, f'arm B would come within {a.arm_gap * 100:.0f} cm of arm A there'
+        if self.a_zone and self.b_in_zone(st):
+            return None, 'over the engine, where arm A is: move the plate away from the engine'
         return q, ''
 
     # ------------------------------------------------------------------ controller
     def controller(self, cfg):
         c = FollowController(self.link.node, cfg, {})
-        if self.use_a:
-            self.ca = arm_a_controller(self.link.node, cfg)  # its 'arm_b' is the real arm A
-            self.ca.hold_before, self.ca.hold_after, self.ca.acquire_s = .3, 1., .3
-            self.ca.max_rate = self.a.velocity_a
-        if self.parallel:
-            self.cd = DualController(self.link.node, cfg, {})
-            self.cd.hold_before, self.cd.hold_after, self.cd.acquire_s = .3, 1., .3
+        self.ca = arm_a_controller(self.link.node, cfg)  # its 'arm_b' is the real arm A
+        self.ca.hold_before, self.ca.hold_after, self.ca.acquire_s = .3, 1., .3
+        self.ca.max_rate = self.a.velocity_a
+        self.cd = DualController(self.link.node, cfg, {})
+        self.cd.hold_before, self.cd.hold_after, self.cd.acquire_s = .3, 1., .3
         self.link.spin(1.0)
         c.hold_before, c.hold_after, c.acquire_s = .3, 1., .3
         c.max_rate = self.a.follow_vmax
         self.c = c
         st = self.state()
         set_state(c, st)
-        if self.use_a:
-            self.qa_park = self.qa()
+        self.qa_park = self.qa()
         return c
 
     def state(self):
@@ -477,7 +469,7 @@ class Handover:
         """Arm B joint path vs arm A and the overhead frame (every link, every sample on the way, not only the
         wrist at the goal). Text, or None if clear. strict=False (planning): the arms are not moving, so when the
         controller's feedback has gone stale during long IK work, /joint_states is good enough for this check."""
-        if not self.use_a or self.c is None:
+        if self.c is None:
             return None
         try:
             st = self.state()
@@ -612,7 +604,7 @@ class Handover:
 
     def a_park(self):
         """Arm A back to where it was at the start (out of arm B's way)."""
-        if not self.use_a or self.qa_park is None or np.max(np.abs(self.qa() - self.qa_park)) < .01:
+        if self.qa_park is None or np.max(np.abs(self.qa() - self.qa_park)) < .01:
             return
         traj = self.planner_a.plan_joint_trajectory(self.qa(), self.qa_park)
         say(f'Arm A back to its start pose ({traj.time[-1]:.1f} s).')
@@ -1205,7 +1197,7 @@ class Handover:
                         cost = np.max(np.abs(q - q0))
                         if best is not None and cost >= best[0]:
                             continue
-                        if self.use_a and not self.boxes.clear(
+                        if not self.boxes.clear(
                                 {**st_now, **{f'{PREFIX}arm_b_joint{i}': float(v) for i, v in enumerate(q)}}):
                             continue
                         best = (cost, q, F, tilt)
@@ -1363,8 +1355,6 @@ def cam_check(ho, a, node, link, cover, py):
     captures, then arm B moves off to its own side (towards its base), arm A's camera looks at it and captures,
     and arm A goes back. tasks.compare_cameras fits the cover in both captures and prints where arm A's camera
     puts it compared with arm B's. One arm moves at a time."""
-    if not ho.use_a:
-        raise SystemExit('The camera check needs arm A (--arm-a on).')
     if a.look_at:
         target = np.array(a.look_at, float) / 1000
     elif cover and cover.get('height_mm', 99) < 30:
@@ -1627,9 +1617,6 @@ def main():
                         "or arm B's wrist camera only")
     p.add_argument('--require-overview', action='store_true', help='stop if the second camera cannot measure the grip')
     # arm A
-    p.add_argument('--arm-a', choices=['on', 'off'], default='on',
-                   help='on: arm A works over the engine (seat picture, grip check, check picture) WHILE arm B works '
-                        'on your side. off: arm B alone does everything')
     p.add_argument('--zone-r', type=float, default=.30, help='engine zone radius (m): arm A\'s while it works there')
     p.add_argument('--seat-view-dist', type=float, default=.30, help="arm A's camera above the seat (m)")
     p.add_argument('--cover-view-h', type=float, default=.25, help="table pick: arm B's camera above the cover (m)")
@@ -1663,7 +1650,7 @@ def main():
     if a.table_scan:
         if a.max_wrist_z > .920:
             p.error('--table-scan wrist ceiling cannot exceed 0.920 m')
-        if (a.hand or a.cam_check or a.look_at or a.skip_seat or a.skip_overview or a.arm_a == 'off'
+        if (a.hand or a.cam_check or a.look_at or a.skip_seat or a.skip_overview
                 or a.streamlined or a.scout_session):
             p.error('--table-scan requires both arms, fresh overview and seat, and no hand or other search mode')
         if not all(np.isfinite(v) and v > 0 for v in (a.max_wrist_z, a.arm_gap, a.frame_margin, a.zone_r,
@@ -1751,9 +1738,6 @@ def main():
                     f'Check {os.path.join(scene.get("folder", "calibration/captures"), "scene.jpg")} (orange = '
                     'engine). Stand back from the table during the overview (it runs before START), then run '
                     'again. Only if the engine really was moved: add --engine-moved.')
-        if on_table and a.arm_a == 'off':
-            raise SystemExit(f'The overview sees the cover ON THE TABLE at x {cover["xy_mm"][0]:.0f} y {cover["xy_mm"][1]:.0f} '
-                             'mm. That is a table pick: python -u -m tasks.pick_and_place.')
         if a.table_scan:
             say('Table mode. Cover seen by the overview: straight to it. Not seen: arm B searches with its wrist '
             'camera while arm A measures the seat. No hand fallback.')
@@ -1764,37 +1748,18 @@ def main():
             say(f'Engine at x {e[0]:.0f} y {e[1]:.0f} mm; no cover on the table -> it must be in someone\'s hand.')
 
         # 2. seat
-        parallel = a.arm_a != 'off'
-        if parallel and not a.table_scan:
+        if not a.table_scan:
             say('Arm A takes the seat picture first and goes back to its start pose; then arm B follows and grasps on '
                 'its own; then arm A comes back and measures the grip.')
-        if a.execute and not a.skip_seat and not parallel:
-            run([py, '-u', '-m', 'tasks.look_at_cover', '--target', 'engine', '--execute', '--velocity', '.15'],
-                'camera above the engine')
-            text = run([py, 'calibration/capture_view.py', '--name', 'engine'], 'capture the seat')
-            folder = re.search(r'saved (\S+)', text).group(1)
-            shutil.copy(CAL, CAL + '.before_handover')
-            text = run([py, 'calibration/fixture_match.py', folder, '--step', '4', '--save'], 'match the seat (1-3 min)')
-            score = float(re.search(r'mean edge distance ([\d.]+) mm', text).group(1))
-            if score > a.max_match_mm:
-                shutil.copy(CAL + '.before_handover', CAL)
-                raise SystemExit(f'Seat match {score:.2f} mm > {a.max_match_mm}: kept the previous seat. '
-                                 f'Check {os.path.join(folder, "match.jpg")}')
-            say(f'Seat matched ({score:.2f} mm).')
         seat = (yaml.safe_load(open(CAL)) or {}).get('place_fixture')
         if not seat:
-            if not parallel:
-                raise SystemExit('No matched seat (place_fixture). Run without --skip-seat.')
             seat = {'translation': [e[0] / 1000, e[1] / 1000, a.table_z + .10]}  # rough, until arm A matches it
-        gap = float(np.hypot(*(np.array(e) - np.array(seat['translation'][:2]) * 1000)))
-        if gap > 150 and not parallel:
-            raise SystemExit(f'The matched seat is {gap:.0f} mm from the engine: match it again (no --skip-seat).')
 
         ho = Handover(a, link, model, planner, limits)
         c = ho.controller(cfg)
         q_now, _ = c.snapshot('arm_b')
         ho.out_dir = out_dir
-        ho.seat_xy = np.array(e, float) / 1000 if parallel else np.array(seat['translation'][:2])
+        ho.seat_xy = np.array(e, float) / 1000
         ho.seat_z = float(seat['translation'][2])
         if a.cam_check:
             cam_check(ho, a, node, link, cover, py)
@@ -1812,7 +1777,7 @@ def main():
             gate(node, 'START')
         # Arm A first, alone: seat picture, then it waits above the engine for the grip check. Arm B never
         # follows while arm A moves (the paired stream is where the stale-feedback stops happened).
-        if parallel and a.execute and not a.skip_seat:
+        if a.execute and not a.skip_seat:
             say('\n=== arm A: camera above the engine for the seat picture (arm B holds still)')
             if not a.streamlined:
                 gate(node, '')
@@ -1821,7 +1786,7 @@ def main():
             except RuntimeError as e:
                 if 'stopped' in str(e).lower() or 'stale' in str(e).lower() or 'deadline' in str(e).lower():
                     raise
-                raise SystemExit(f'Arm A cannot take the seat picture: {e}. Run with --arm-a off.')
+                raise SystemExit(f'Arm A cannot take the seat picture: {e}.')
 
         # 3. search
         def sweep_points():
@@ -1898,9 +1863,9 @@ def main():
                 # a plate seen at the tip of a cluster wins, even a big one (a person's arm reaching in with the
                 # plate is 1500-2000 cm^3), unless that cluster is at arm A (its parked arm looked like that)
                 try:
-                    tip_a = (ho.T_wa @ ho.model_a.fk(ho.qa()))[:3, 3] if ho.use_a else None
+                    tip_a = (ho.T_wa @ ho.model_a.fk(ho.qa()))[:3, 3]
                 except Exception:
-                    tip_a = np.array([np.inf, np.inf, 0.]) if ho.use_a else None  # unknown: treat no cluster as arm A
+                    tip_a = np.array([np.inf, np.inf, 0.])  # unknown: treat no cluster as arm A
                 cands.sort(key=lambda cd: not (cd['plate'] is not None and
                                                (tip_a is None or np.linalg.norm(cd['target'][:2] - tip_a[:2]) > .35)))
                 if not sweep:
@@ -2100,7 +2065,7 @@ def main():
                          'time': time.time(),
                          'info': info + ('' if margin >= .08 else '; round end from the wrist camera')})
         ho.check_hand(hand)
-        if parallel and ho.seat_job is not None:
+        if ho.seat_job is not None:
             say('Waiting for arm A\'s seat match...')
             while ho.seat_job.poll() is None:
                 link.spin(.5)
@@ -2114,7 +2079,7 @@ def main():
             if gap > 150:
                 raise SystemExit(f'The matched seat is {gap:.0f} mm from the engine: the plate stays in the gripper.')
             ho.seat_xy = np.array(seat['translation'][:2])
-        elif parallel and a.execute and not a.skip_seat:
+        elif a.execute and not a.skip_seat:
             raise SystemExit('Arm A never got above the engine for the seat picture: the plate stays in the gripper.')
         with open(IN_HAND_PATH, 'w') as f:
             yaml.safe_dump(hand, f)
@@ -2166,7 +2131,7 @@ def main():
         c.max_rate = limits.execution_velocity
         carry = chain(*via, pc[0], slowed(pc[1], k))
         done_parallel = False
-        if parallel and np.max(np.abs(ho.qa() - ho.qa_park)) > .01:
+        if np.max(np.abs(ho.qa() - ho.qa_park)) > .01:
             # arm A leaves the engine while arm B brings the plate; arm B waits as long as needed to stay clear
             try:
                 tr_a = ho.planner_a.plan_joint_trajectory(ho.qa(), ho.qa_park)
@@ -2191,7 +2156,7 @@ def main():
         holding = False
         set_state(c, ho.state())
         c.acquire()
-        if parallel and not a.no_check:
+        if not a.no_check:
             # arm B backs away while arm A comes back above the seat for the check picture
             try:
                 ca_, da_ = ho.plan_a_to_seat()
