@@ -1538,7 +1538,7 @@ def table_pick(ho, a, node, link, cover, engine_xy_mm, out_dir, py):
         if not sj.get('ok') or not seat:
             raise SystemExit('No good seat match. Check ' + str(sj.get('folder')))
         gap = float(np.hypot(*(np.array(engine_xy_mm) - np.array(seat['translation'][:2]) * 1000)))
-        if not gap <= 150:
+        if not gap <= 200:  # seat is ~110 mm from the engine blob centre; the blob centre moves with the engine pose (cylinder side). A wrong match is ~800 mm off
             raise SystemExit(f'The matched seat is {gap:.0f} mm from the engine: not placing.')
     link.spin(2.0)  # SAM3 + grasp transformer see the cover from above
     say('\n=== pick and place with arm B (tasks.pick_and_place, camera already above the cover)')
