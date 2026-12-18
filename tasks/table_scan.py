@@ -154,13 +154,13 @@ def plan_sweep(ho, hint, home, ca, da, focus_only=False, sweep_when_seen=False):
             except ValueError as retry:
                 print(f'Skipping view toward {xy} m: {exc}; from starting wrist: {retry}', flush=True)
                 continue
-            reset = stage_curve(back, 0, min(1., .12 / ho.a.velocity))
+            reset = stage_curve(back, 0, min(1., .24 / ho.a.velocity))
             ho.check_camera_return(*reset, ca, da)
             print(f'Return wrist only to starting angles, {reset[1]:.1f} s, '
                   f'peak wrist {back_peak * 1000:.1f} mm', flush=True)
             views.append(reset)
             q = neutral
-        speed = min(1., .12 / ho.a.velocity)
+        speed = min(1., .24 / ho.a.velocity)
         if not views and not focus_only:
             # Leave time for the seat camera to start as B completes its first turn.
             speed = min(speed, traj.time[-1] / (da + 4.))
@@ -287,7 +287,7 @@ def scan(ho, cover, out_dir, run):
                 goal[:3] = q[:3]
                 traj = ho.planner.plan_joint_trajectory(q, goal)
                 check_view(ho, traj, ho.state())
-                ho.move_traj(traj, scale=min(1., .12 / a.velocity))
+                ho.move_traj(traj, scale=min(1., .24 / a.velocity))
             fix = acquire(observer, link.node, link.spin, reference)
             if fix is not None:
                 break
@@ -332,7 +332,7 @@ def scan(ho, cover, out_dir, run):
             def confirm():
                 acquire(observer, link.node, link.spin, ref, fix, strict=True)
                 check_seat(ho)
-            ho.move_traj(traj, scale=min(1., .15 / a.velocity), before_move=confirm)
+            ho.move_traj(traj, scale=min(1., .30 / a.velocity), before_move=confirm)
         else:
             raise RuntimeError('Table camera approach did not converge')
         print('Camera centred. Watching the cover while the seat match finishes.', flush=True)

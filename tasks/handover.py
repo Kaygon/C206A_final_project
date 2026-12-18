@@ -1622,13 +1622,13 @@ def main():
     p.add_argument('--zone-r', type=float, default=.30, help='engine zone radius (m): arm A\'s while it works there')
     p.add_argument('--seat-view-dist', type=float, default=.30, help="arm A's camera above the seat (m)")
     p.add_argument('--cover-view-h', type=float, default=.25, help="table pick: arm B's camera above the cover (m)")
-    p.add_argument('--table-velocity', type=float, default=.5, help='table pick: pick_and_place --velocity')
-    p.add_argument('--table-acceleration', type=float, default=.8)
+    p.add_argument('--table-velocity', type=float, default=1., help='table pick: pick_and_place --velocity')
+    p.add_argument('--table-acceleration', type=float, default=1.6)
     p.add_argument('--engine-view-dist', type=float, default=.38,
                    help="parallel: arm A's camera to the plate shown next to the engine (m; closer brings the arms "
                         "too near each other)")
     p.add_argument('--arm-gap', type=float, default=.05, help='closest the two arms (collision boxes) may come (m)')
-    p.add_argument('--velocity-a', type=float, default=.2, help='arm A joint speed (rad/s)')
+    p.add_argument('--velocity-a', type=float, default=.4, help='arm A joint speed (rad/s)')
     p.add_argument('--present-h', type=float, default=.30, help='plate height above the table for the grip check (m)')
     p.add_argument('--overview-views', type=int, default=5, help='overview clouds averaged at the show pose')
     p.add_argument('--show-dist', type=float, default=.8, help='plate at most this far from the overview camera (m)')
@@ -1636,8 +1636,8 @@ def main():
     p.add_argument('--min-overview-fit', type=float, default=.5)
     p.add_argument('--max-disagree', type=float, default=.015, help='overview vs wrist grip estimate (m)')
     # place
-    p.add_argument('--velocity', type=float, default=.25)
-    p.add_argument('--acceleration', type=float, default=.40)
+    p.add_argument('--velocity', type=float, default=.5)
+    p.add_argument('--acceleration', type=float, default=.80)
     p.add_argument('--descent-velocity', type=float, default=.1)
     p.add_argument('--table-z', type=float, default=.082)
     p.add_argument('--no-check', action='store_true')

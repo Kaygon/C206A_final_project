@@ -169,8 +169,8 @@ def main():
     p.add_argument('--slide-views', type=float, default=3.5,
                    help='seconds to hold after closing so place_planner can measure the slide (0 = off)')
     p.add_argument('--open-target', type=float, default=1.)
-    p.add_argument('--velocity', type=float, default=.25, help='joint velocity cap (rad/s); was 0.15')
-    p.add_argument('--acceleration', type=float, default=.40)
+    p.add_argument('--velocity', type=float, default=.5, help='joint velocity cap (rad/s); was 0.15')
+    p.add_argument('--acceleration', type=float, default=.80)
     p.add_argument('--speed-scale', type=float, default=1.)
     p.add_argument('--hold', type=float, default=.3, help='pause (s) at each gripper action / segment start')
     p.add_argument('--urdf', default='urdf/cell_robotiq.urdf')
