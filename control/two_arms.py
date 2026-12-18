@@ -112,9 +112,16 @@ class ArmBoxes:
         Ra, ca, ha, na = self.boxes(state, 'arm_a')
         Rb, cb, hb, nb = self.boxes(state, 'arm_b')
         ha, hb = ha + m / 2, hb + m / 2
+        # quick pre-filter (same result): two boxes can only touch if their bounding spheres do. Most part pairs
+        # are far apart, so the exact separating-axis test runs on a few pairs only (keeps the 50 ms
+        # streaming loop's live gap check short on a busy Jetson).
+        near = (np.linalg.norm(ca[:, None, :] - cb[None, :, :], axis=2)
+                <= np.linalg.norm(ha, axis=1)[:, None] + np.linalg.norm(hb, axis=1)[None, :])
         out = []
-        for i in range(len(na)):
-            out += [(na[i], nb[j]) for j in np.flatnonzero(self._hits(Ra[i], ca[i], ha[i], Rb, cb, hb))]
+        for i in np.flatnonzero(near.any(axis=1)):
+            js = np.flatnonzero(near[i])
+            hit = self._hits(Ra[i], ca[i], ha[i], Rb[js], cb[js], hb[js])
+            out += [(na[i], nb[j]) for j in js[hit]]
         return out
 
     def clear(self, state, margin=None):
