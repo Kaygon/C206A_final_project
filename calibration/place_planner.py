@@ -259,6 +259,10 @@ class AutoFlip:
             self.hand = {"a": np.array(saved["a_tool"]), "c": np.array(saved["c_tool_m"]),
                          "info": "saved grasp: " + saved["info"]}
             return
+        if h is not None:  # seen, but the views disagree which way the round end of the D points
+            self.info = (f"UNDECIDED: cover held; {h[3]} views before the grasp, but only {h[2]:.0%} agree which way "
+                         f"its round end points (need {MIN_AGREE:.0%}): not placing a possibly 180 deg turned cover")
+            return
         self.info = ("UNDECIDED: cover held, but it was not seen before the grasp "
                      f"({len(self.votes)} views, {self.rejected} rejected). Keep place_planner running during the pick")
 
