@@ -1493,7 +1493,11 @@ def table_pick(ho, a, node, link, cover, engine_xy_mm, out_dir, py):
                              'perception/grasp_oop_documented/grasp_pose_transformer.py --ros-args '
                              '-p depth_correction_mm:=3.0')
     lock = None
-    if a.table_scan:
+    seen = bool(cover and cover.get('height_mm', 99) < 30)
+    if a.table_scan and seen:
+        say(f'Overview sees the cover at x {cover["xy_mm"][0]:.0f} y {cover["xy_mm"][1]:.0f} mm: straight to it '
+            '(arm B camera above the cover, arm A at the seat), no wrist search.')
+    if a.table_scan and not seen:
         from tasks.table_scan import scan
         lock = scan(ho, cover, out_dir, run)
         if not a.execute:
@@ -1740,7 +1744,8 @@ def main():
             raise SystemExit(f'The overview sees the cover ON THE TABLE at x {cover["xy_mm"][0]:.0f} y {cover["xy_mm"][1]:.0f} '
                              'mm. That is a table pick: python -u -m tasks.pick_and_place.')
         if a.table_scan:
-            say('Table survey from HOME. Arm A measures the seat while arm B searches. No hand fallback.')
+            say('Table mode. Cover seen by the overview: straight to it. Not seen: arm B searches with its wrist '
+            'camera while arm A measures the seat. No hand fallback.')
         elif on_table:
             say(f'Engine at x {e[0]:.0f} y {e[1]:.0f} mm; the cover is ON THE TABLE at x {cover["xy_mm"][0]:.0f} '
                 f'y {cover["xy_mm"][1]:.0f} mm -> table pick by arm B, seat picture by arm A at the same time.')
