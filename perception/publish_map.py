@@ -124,12 +124,14 @@ def selected_masks(scene, depth, K, T, bgr, blobs, labels, table_z, area, near):
             for name, b in (('cover', cover), ('engine', engine)) if b is not None}
 
 
-def overview_maps(folder, table_z=.082, area=(300, 1500, 150, 1550), near=None):
+def overview_maps(folder, table_z=.082, area=(300, 1500, 150, 1550), near=None, table_area=None):
     """Return named RGB point clouds in world and a BGR detection overlay.
 
-    Point locations are the original measured depths transformed to world;
-    they are not the detector's calibrated ray-intersection XY estimates.
-    The table may therefore appear lower than its true world height.
+    Raw and table_inliers retain the original measured depths. Foreground,
+    clusters and objects use the detector's calibrated ray-intersection
+    locations. Table ROI diagnostics are separate from that operational fit.
+    reference_plane is a synthetic patch over the selected table work area,
+    not a reconstruction of the physical table's edges.
     """
     scene = scene_module()
     meta, depth, bgr = scene.load_capture(str(folder))
@@ -144,6 +146,10 @@ def overview_maps(folder, table_z=.082, area=(300, 1500, 150, 1550), near=None):
         raise ValueError('Invalid table height or work area')
     if near is not None and not np.isfinite(near).all():
         raise ValueError('Invalid cover-near position')
+    table_area = area if table_area is None else table_area
+    if (not np.isfinite(table_area).all() or table_area[0] >= table_area[1]
+            or table_area[2] >= table_area[3]):
+        raise ValueError('Invalid table ROI')
     P = scene.back_project(depth, K)
     valid = np.isfinite(depth) & (depth > .1) & (depth < 2.5)
     if np.count_nonzero(valid) < 3:
@@ -156,16 +162,54 @@ def overview_maps(folder, table_z=.082, area=(300, 1500, 150, 1550), near=None):
     height[valid] = P[valid] @ n + d
     world = P @ T[:3, :3].T + T[:3, 3]
     rgb = bgr[..., ::-1].copy() if bgr is not None else np.full(P.shape, 210, np.uint8)
-    def cloud(mask, color=None):
-        sel = valid & mask
-        xyz = world[sel]
+    def cloud(mask, color=None, points=None):
+        points = world if points is None else points
+        sel = valid & mask & np.isfinite(points).all(axis=2)
+        xyz = points[sel]
         colors = rgb[sel] if color is None else np.broadcast_to(color, xyz.shape).astype(np.uint8)
         return xyz, colors, 'world'
 
+    # The overview camera's oblique depth is biased. The detector uses
+    # depth for relative height, but XY from calibrated image rays. Reuse
+    # that exact mapping instead of displaying misleading raw XYZ.
+    xy, ahead = scene.table_xy(depth, K, T, table_z, height * 1000)
+    corrected = np.dstack([xy, table_z + np.clip(height, 0, .5)])
+    corrected_valid = valid & ahead & np.isfinite(corrected).all(axis=2)
+
+    # Plane estimation in the detector's original full-image region can
+    # capture the floor or other coplanar patches outside the workcell.
+    # Preserve that result and fit a separate, diagnostic ROI selected by
+    # camera rays at the calibrated table height (not biased raw XY).
+    table_xy, table_ahead = scene.table_xy(depth, K, T, table_z, np.zeros(depth.shape))
+    x0, x1, y0, y1 = np.asarray(table_area) / 1000
+    roi = (valid & table_ahead & (table_xy[..., 0] >= x0) & (table_xy[..., 0] <= x1)
+           & (table_xy[..., 1] >= y0) & (table_xy[..., 1] <= y1))
+    global_inliers = np.abs(height) <= .006
+    roi_inliers = np.zeros(depth.shape, bool)
+    if np.count_nonzero(roi) >= 3000:
+        rn, rd, rtilt, rfallback = scene.table_plane(P[roi], T, table_z)
+        roi_inliers[roi] = np.abs(P[roi] @ rn + rd) <= .006
+        nw = T[:3, :3] @ rn
+        dw = rd - nw @ T[:3, 3]
+        ref = -(nw[0] * (x0 + x1) / 2 + nw[1] * (y0 + y1) / 2 + dw) / nw[2]
+        print(f'  diagnostic table ROI: {roi.sum():,} samples, {roi_inliers.sum():,} inliers, '
+              f'tilt {rtilt:.1f} deg, fitted z at ROI centre {ref*1000:.1f} mm '
+              f'({"horizontal fallback" if rfallback else "RANSAC fit"})')
+    else:
+        print(f'  diagnostic table ROI: only {roi.sum():,} samples, no ROI fit')
+    table_points = np.dstack([table_xy, np.full(depth.shape, table_z)])
+    # This plane geometry is explicitly a model, not a depth observation.
+    # Draw only the user-selected work rectangle on the calibrated plane.
+    gx, gy = np.meshgrid(np.linspace(x0, x1, min(201, max(2, int(np.ceil((x1-x0)/.01))+1))),
+                         np.linspace(y0, y1, min(201, max(2, int(np.ceil((y1-y0)/.01))+1))))
+    reference = np.column_stack([gx.ravel(), gy.ravel(), np.full(gx.size, table_z)])
     maps = {
         'raw': cloud(valid),
-        'table': cloud(np.abs(height) <= .006, [60, 145, 255]),
-        'foreground': cloud(labels > 0),
+        'table_inliers': cloud(global_inliers, [60, 145, 255]),
+        'table_roi_inliers': cloud(roi_inliers, [60, 145, 255]),
+        'table': cloud(roi_inliers, [60, 145, 255], table_points),
+        'reference_plane': (reference, np.tile([125, 135, 145], (len(reference), 1)), 'world'),
+        'foreground': cloud((labels > 0) & corrected_valid, points=corrected),
     }
     rng = np.random.default_rng(42)
     cluster_rgb = np.zeros(P.shape, np.uint8)
@@ -174,8 +218,8 @@ def overview_maps(folder, table_z=.082, area=(300, 1500, 150, 1550), near=None):
         sel = labels == blob['label']
         cluster_mask |= sel
         cluster_rgb[sel] = rng.integers(65, 256, 3)
-    sel = cluster_mask & valid
-    maps['clusters'] = (world[sel], cluster_rgb[sel], 'world')
+    sel = cluster_mask & corrected_valid
+    maps['clusters'] = (corrected[sel], cluster_rgb[sel], 'world')
 
     masks = selected_masks(scene, depth, K, T, bgr, blobs, labels, table_z, area, near)
     overlay = bgr.copy() if bgr is not None else np.zeros(P.shape, np.uint8)
@@ -189,8 +233,13 @@ def overview_maps(folder, table_z=.082, area=(300, 1500, 150, 1550), near=None):
         object_mask |= mask
         object_rgb[mask] = color
         overlay[mask] = (.5 * overlay[mask] + .5 * np.asarray(color[::-1])).astype(np.uint8)
-    sel = object_mask & valid
-    maps['objects'] = (world[sel], object_rgb[sel], 'world')
+    sel = object_mask & corrected_valid
+    maps['objects'] = (corrected[sel], object_rgb[sel], 'world')
+    nw = T[:3, :3] @ n
+    dw = d - nw @ T[:3, 3]
+    centre_z = -(nw[0] * (x0 + x1) / 2 + nw[1] * (y0 + y1) / 2 + dw) / nw[2]
+    print(f'  original depth-plane z at ROI centre {centre_z*1000:.1f} mm; '
+          f'calibrated table z {table_z*1000:.1f} mm; signed offset {(centre_z-table_z)*1000:.1f} mm')
     print(f'Overview {folder}: table tilt {tilt:.1f} deg, '
           f'{"horizontal fallback" if fallback else "RANSAC fit"}, {len(blobs)} blobs, '
           f'detections: {", ".join(masks) or "none"}')
@@ -209,6 +258,8 @@ def main():
     p.add_argument('--frame', help='PLY coordinate frame (defaults to world); NPZ uses saved frame')
     p.add_argument('--table-z', type=float, default=.082)
     p.add_argument('--area', type=float, nargs=4, default=[300, 1500, 150, 1550])
+    p.add_argument('--table-area', type=float, nargs=4, metavar=('XMIN', 'XMAX', 'YMIN', 'YMAX'),
+                   help='Table fit visualization ROI in world mm (default: --area); does not change detection')
     p.add_argument('--cover-near', type=float, nargs=2)
     p.add_argument('--rate', type=float, default=1., help='Replay Hz (does not change camera capture rate)')
     a = p.parse_args()
@@ -221,7 +272,7 @@ def main():
             p.error('Overview mode uses fixed /ransac topics and the saved world transform')
         folder = (scene_module().capture('overview_viz') if a.capture_overview else
                   latest_overview() if a.overview_capture == 'latest' else Path(a.overview_capture))
-        maps, overlay, optical_frame = overview_maps(folder, a.table_z, a.area, a.cover_near)
+        maps, overlay, optical_frame = overview_maps(folder, a.table_z, a.area, a.cover_near, a.table_area)
         maps = {'/ransac/' + k: v for k, v in maps.items()}
     else:
         maps = {a.topic: load_map(a.input or 'scouting/scene_map.npz', a.frame)}
