@@ -65,7 +65,7 @@ class GraspResult:
                  widths_mm=np.array([x.width_mm for x in c]),openings_mm=np.array([x.opening_mm for x in c]),
                  scores=np.array([x.score for x in c]),best_center_camera=T[:3,3],best_closing_camera=T[:3,0],
                  best_approach_camera=T[:3,2],T_camera_grasp=T,transforms=np.array([x.T_camera_grasp for x in c]),
-                 frame_id=self.boundary.pca.frame_id)
+                 frame_id=self.boundary.pca.frame_id,area_centroid_mm=self.boundary.area_centroid_mm)
 
 class GraspPlanner:
     """Search sampled boundary pairs under opening and friction-cone constraints.
@@ -138,8 +138,11 @@ class GraspPlanner:
         Notes:
             Checks contact separation, assumed antipodal friction cones and full-hull
             symmetric opening. Scores weight alignment (0.55), centrality (0.30)
-            and opening reserve (0.15). No actual finger or scene collision checks."""
-        hull=boundary.hull_mm; samples,normals=self.sample_boundary(hull)
+            and opening reserve (0.15). Centrality is measured from the area
+            centroid of the filled convex hull, not from the PCA origin.
+            No actual finger or scene collision checks."""
+        hull=boundary.hull_mm; area_center=boundary.area_centroid_mm
+        samples,normals=self.sample_boundary(hull)
         limit=1/np.sqrt(1+self.mu**2); candidates=[]
         counts=dict(samples=len(samples),pairs=0,width=0,antipodal=0,opening=0)
         for i in range(len(samples)):
@@ -154,7 +157,8 @@ class GraspPlanner:
                 opening=2*(np.max(np.abs((hull-center)@g))+self.clearance_mm)
                 if opening>self.max_width_mm: continue
                 counts['opening']+=1
-                score=.55*(a1+a2)/2+.30*np.exp(-(center@center)/(2*self.center_sigma_mm**2))+.15*(1-opening/self.max_width_mm)
+                center_error=center-area_center
+                score=.55*(a1+a2)/2+.30*np.exp(-(center_error@center_error)/(2*self.center_sigma_mm**2))+.15*(1-opening/self.max_width_mm)
                 candidates.append((float(score),i,j,center,g,w,opening))
         candidates.sort(key=lambda x:x[0],reverse=True); selected=[]
         for score,i,j,center,g,w,opening in candidates:
@@ -178,7 +182,10 @@ class GraspPlanner:
         local=result.boundary.pca.local_points_mm; hull=result.boundary.hull_mm; closed=np.vstack([hull,hull[0]])
         fig,axs=plt.subplots(1,2,figsize=(14,7))
         for ax in axs:
-            ax.scatter(*local[:,:2].T,c='lightgray',s=2,alpha=.6); ax.plot(*closed.T,c='black'); ax.scatter(0,0,marker='+',c='red',s=100)
+            ax.scatter(*local[:,:2].T,c='lightgray',s=2,alpha=.6); ax.plot(*closed.T,c='black')
+            ax.scatter(0,0,marker='+',c='red',s=100,label='Point-cloud mean (PCA origin)')
+            ax.scatter(*result.boundary.area_centroid_mm,marker='x',c='green',s=100,label='Hull area centroid')
+            ax.legend()
             ax.set(xlabel='v1 (mm)',ylabel='v2 (mm)',aspect='equal'); ax.grid(alpha=.2)
         for rank,c in enumerate(result.candidates,1):
             color=plt.cm.viridis((rank-1)/max(len(result.candidates)-1,1)); axs[0].plot(*c.contacts_mm.T,c=color); axs[0].scatter(*c.contacts_mm.T,c=[color],s=18); axs[0].text(*c.center_mm,str(rank),color=color)
