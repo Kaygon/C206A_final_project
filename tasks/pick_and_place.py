@@ -125,7 +125,8 @@ def jaw_retry(c, q_hold, action, tries=3):
         try:
             return action()
         except RuntimeError as e:
-            if not any(m in str(e) for m in ('Streaming deadline missed', 'did not settle')) or k == tries - 1:
+            if (not any(m in str(e) for m in ('Streaming deadline missed', 'missed 50 ms deadline', 'did not settle'))
+                    or k == tries - 1):
                 raise
             end = time.monotonic() + 1.0  # let the feedback streams catch up (they are read by spinning, not sleeping)
             while rclpy.ok() and time.monotonic() < end:
@@ -324,6 +325,8 @@ def main():
             print(f'Grasp rejected ({problem}); waiting for the next one...', flush=True)
             time.sleep(1.)
         heard.destroy_node()
+        print(f'Grasp: arm_b_tcp {(tcp[2, 3] - a.table_z) * 1000:+.1f} mm above the table top '
+              f'(world z {tcp[2, 3] * 1000:.1f} mm; cover is ~14 mm thick)', flush=True)
         for i, name in enumerate(('pre-grasp', 'descent', 'lift')):
             print(f'{name:>10}: {plan.duration(i):5.1f} s', flush=True)
         print('Then: place planned from the measured grasp right after the jaw closes. NOT collision checked.', flush=True)
@@ -362,6 +365,10 @@ def main():
             _, g_now = c.snapshot('arm_b')
             if g_now < .99 and a.contact_window[0] <= g_now <= a.contact_window[1]:
                 return g_now  # a retry after a hiccup: the jaw already closed on the cover
+            if g_now < a.contact_window[0]:  # closed past the cover's width: nothing (or only an edge) between the fingers
+                raise RuntimeError(f'Jaw closed to {g_now:.3f}, past the cover (expected {a.contact_window[0]:.2f}-'
+                                   f'{a.contact_window[1]:.2f}): the fingers missed it or only caught its edge. '
+                                   'Nothing lifted. Open the jaw: python -u -m tasks.open_gripper')
             return c.close(a.close_target, a.gripper_speed, a.contact_window)
         g = jaw_retry(c, plan.curve(2, 0.), close_once)
         t_closed = time.time()
