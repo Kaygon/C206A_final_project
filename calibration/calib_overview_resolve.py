@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import argparse, os
+import argparse
 import yaml
 import calib_common as cc
 from calib_overview_board import OVERVIEW, SAMPLES_PATH, solve

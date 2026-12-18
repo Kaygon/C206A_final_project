@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 import subprocess
 import numpy as np
-from perception.scout_map import transform_points, voxelize, voxelize_rgb
+from perception.scout_map import transform_points, voxelize_rgb
 from perception.fit_floor import write_ply
 
 WRISTS = ('arm_a_wrist_camera', 'arm_b_wrist_camera')

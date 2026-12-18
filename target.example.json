@@ -1,8 +1,0 @@
-{
-  "frame": "arm_b_base",
-  "mode": "original_part_delta",
-  "transform": [[1,0,0,0.15],[0,1,0,0.10],[0,0,1,0.0],[0,0,0,1]],
-  "approach_direction": [0,0,1],
-  "approach_distance_m": 0.05,
-  "via_tcp_poses": []
-}

@@ -1,7 +1,0 @@
-start joints (deg): [-40.9, -33.6, -88.9, -28.9, 68.4, -161.5], jaw 1.00
-obstacles: table_top, engine_fixture, overview_camera_body, overview_camera_mount, arm_b_camera_body, arm_b_camera_bracket, arm_a_camera_body, arm_a_camera_bracket
-moving items: 12, spheres: 1067, fixed boxes: 22, fixed sphere sets: 12, point clouds: 0
-closest pair: arm_b_upper_arm_link / mount_base_link, -13 mm (slack -33 mm)
-TOO CLOSE: arm_b_upper_arm_link / mount_base_link: -13 mm
-TOO CLOSE: arm_b_upper_arm_link / arm_b_base_link: -10 mm
-TOO CLOSE: arm_b_forearm_link / cell_padding: 7 mm

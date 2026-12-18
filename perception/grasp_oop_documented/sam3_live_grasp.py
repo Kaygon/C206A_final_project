@@ -191,7 +191,6 @@ class Sam3LiveCloud(Node):
 
 
 # The existing offline modules are siblings within this directory.
-import sys
 from geometry_msgs.msg import PoseArray
 from visualization_msgs.msg import Marker, MarkerArray
 from builtin_interfaces.msg import Duration

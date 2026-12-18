@@ -99,7 +99,6 @@ def capture(args):
     from rclpy.time import Time
     from rclpy.qos import qos_profile_sensor_data
     from sensor_msgs.msg import PointCloud2, JointState
-    from sensor_msgs_py import point_cloud2
     from tf2_ros import Buffer, TransformListener, TransformException
     from scipy.spatial.transform import Rotation
     from collections import deque

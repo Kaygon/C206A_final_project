@@ -1,3 +1,0 @@
-NO PLAN (StartInCollision): start is too close to: arm_b_upper_arm_link / cell_padding[0]: -37 mm; arm_b_wrist_3_link / cell_base: -7 mm; arm_b_upper_arm_link / mount_fence_link[0]: 7 mm; arm_b_wrist_3_link / table_top: 9 mm
-start joints (deg): [-120.0, -23.3, -96.3, -1.1, 54.2, -194.7], jaw 1.00
-obstacles: table_top, engine_fixture, overview_camera_body, overview_camera_mount, arm_b_camera_body, arm_b_camera_bracket, arm_a_camera_body, arm_a_camera_bracket

@@ -59,7 +59,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--execute', action='store_true')
     p.add_argument('--target', choices=['cover', 'engine'], default='cover')
-    p.add_argument('--yes', action='store_true', help='skip the START prompt (already authorized by tasks.auto_demo)')
+    p.add_argument('--yes', action='store_true', help='skip the START prompt (the caller already asked)')
     p.add_argument('--height', type=float, default=None, help='camera height above the target (m); cover 0.17, engine 0.35')
     p.add_argument('--xy', type=float, nargs=2, help='object centre in world (mm)')
     p.add_argument('--max-wrist-z', type=float, default=0.85,

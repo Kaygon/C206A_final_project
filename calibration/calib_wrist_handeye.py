@@ -3,7 +3,7 @@
 
 The cell URDF already places each wrist camera on its arm from CAD. This script measures where
 the camera really is, compares it with the CAD pose, and if CAD is off by more than ~3 mm prints
-the corrected <origin> for the camera joint in urdf/cell.urdf. It does not publish any tf.
+the corrected <origin> for the camera joint in urdf/cell_robotiq.urdf. It does not publish any tf.
 
 Lay the calibration board (see 'board' in calib_config.yaml) flat on the table so it cannot move. Jog the arm to 12-20
 poses where the wrist camera sees the board, TILTING the camera differently each time
@@ -227,7 +227,7 @@ def print_urdf_fix(node, camera, tcp_frame, optical_frame, X):
     T = T_parent_tcp @ X @ T_optical_child
     roll, pitch, yaw = cc.matrix_to_rpy(T[:3, :3])
     xyz = " ".join(f"{v:.5f}" for v in T[:3, 3])
-    print(f"  -> to use the calibration, in urdf/cell.urdf set the origin of the joint "
+    print(f"  -> to use the calibration, in urdf/cell_robotiq.urdf set the origin of the joint "
           f"{parent} -> {child} to:")
     print(f'     <origin xyz="{xyz}" rpy="{roll:.5f} {pitch:.5f} {yaw:.5f}"/>')
 

@@ -5,8 +5,6 @@ Subscribe to the existing corrected TCP PoseArray and estimated table marker.
 Match their capture headers exactly. Publish a PoseArray in arm_b_base in
 order [pre-grasp, grasp, lift]. No controller clients or motion commands.
 """
-import copy
-import time
 import os
 import numpy as np
 import yaml

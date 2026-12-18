@@ -2,7 +2,7 @@
 """Place targets for the cover: where the arm must go to seat the cover on the engine.
 
 Poses are taught and stored for arm_b_tool0 (the flange), so they do not depend on which gripper
-URDF defines arm_b_tcp (cell_updated.urdf = 2FG7, TCP 151 mm; cell_robotiq.urdf = 2F-85, TCP 142.2 mm).
+URDF defines arm_b_tcp (cell_robotiq.urdf = 2F-85, TCP 142.2 mm).
 They are converted to the TCP of the URDF the IK uses (--ik-urdf) only when published.
 
   T_world_tool0 = T_world_fixture @ T_fixture_obj @ inv(T_tool0_obj)

@@ -11,7 +11,6 @@ Do as many holes as you like (2-4). 'q' prints the summary and quits.
 Error is split into xy (what the camera measures) and z (taken from the touch-off).
 """
 import argparse
-import os
 
 import numpy as np
 import yaml
