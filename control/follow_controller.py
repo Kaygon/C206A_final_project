@@ -18,7 +18,7 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import JointState
 
 from control import one_arm
-from control.trajectory_controller import quiet_gc
+from control.trajectory_controller import late, quiet_gc
 from tasks.full_place import PlaceController
 
 
@@ -84,7 +84,7 @@ class FollowController(PlaceController):
                 now = time.monotonic()
                 t, dt = now - start, now - previous
                 if dt > .05:
-                    raise RuntimeError('Streaming loop missed 50 ms deadline')
+                    raise RuntimeError(late(dt, t))
                 previous = now
                 drain(self.node)
                 while len(recent) > 1 and now - recent[0][0] > self.track_lag_s:
@@ -175,7 +175,7 @@ class FollowController(PlaceController):
                 now = time.monotonic()
                 elapsed = now - start
                 if now - previous > .05:
-                    raise RuntimeError('Streaming deadline missed')
+                    raise RuntimeError(late(now - previous, elapsed))
                 previous = now
                 drain(self.node)
                 qa, ga = self.snapshot('arm_a')

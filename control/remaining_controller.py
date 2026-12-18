@@ -9,7 +9,7 @@ import rclpy
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import JointState
 from std_msgs.msg import Float64MultiArray
-from .trajectory_controller import TrajectoryController, drain, quiet_gc
+from .trajectory_controller import TrajectoryController, drain, late, quiet_gc
 
 class RemainingController(TrajectoryController):
     def set_start(self,q,g):
@@ -45,7 +45,7 @@ class RemainingController(TrajectoryController):
             start=previous=time.monotonic(); stable_since=None; anchor=g0
             while rclpy.ok():
                 now=time.monotonic(); elapsed=now-start
-                if now-previous>.05: raise RuntimeError('Streaming deadline missed')
+                if now-previous>.05: raise RuntimeError(late(now-previous,elapsed))
                 previous=now; drain(self.node)
                 qa,ga=self.snapshot('arm_a'); ra,rg=self.reference('arm_a'); qb,g=self.snapshot('arm_b')
                 if np.max(np.abs(qa-ra))>.003 or abs(ga-rg)>.01 or np.max(np.abs(qb-q0))>.03: raise RuntimeError('Arm/standby gripper moved unexpectedly')

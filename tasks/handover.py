@@ -1493,7 +1493,8 @@ def table_pick(ho, a, node, link, cover, engine_xy_mm, out_dir, py):
         say(f'Grasp transformer not running: starting it (grasp {a.grasp_depth_mm:+.1f} mm deeper than SAM3 plans).')
         tf_proc = subprocess.Popen(
             [py, 'perception/grasp_oop_documented/grasp_pose_transformer.py', '--ros-args',
-             '-p', f'depth_correction_mm:={a.grasp_depth_mm}'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+             '-p', f'depth_correction_mm:={a.grasp_depth_mm}'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            preexec_fn=lambda: os.nice(10))  # low priority: the arm streaming loops must not miss their 50 ms
         import atexit
         atexit.register(lambda: tf_proc.poll() is None and tf_proc.terminate())
         t0 = time.time()

@@ -6,6 +6,7 @@ safety settings are prerequisites. Never run alongside another motion client.
 """
 import collections
 import gc
+import os
 import json
 import time
 import urllib.request
@@ -17,6 +18,15 @@ from .arm_controller import ArmController
 from . import one_arm
 
 NAMES=tuple(f'joint{i}' for i in range(6))
+
+def late(dt, t=None):
+    """Text for a missed 5 ms-loop deadline: how long the tick took and how busy the computer was."""
+    try:
+        load = f', CPU load {os.getloadavg()[0]:.1f} on {os.cpu_count()} cores'
+    except OSError:
+        load = ''
+    return (f'Streaming loop missed 50 ms deadline (one tick took {dt * 1000:.0f} ms'
+            + (f', {t:.1f} s into the move' if t is not None else '') + load + ')')
 
 def quiet_gc():
     """Before a 5 ms streaming loop: collect once now and move every existing object out of the collector's
@@ -102,7 +112,7 @@ class TrajectoryController:
             recent=collections.deque([(start,q0.copy())])
             while rclpy.ok():
                 now=time.monotonic(); elapsed=now-start; dt=now-previous
-                if dt>.05: raise RuntimeError('Streaming loop missed 50 ms deadline')
+                if dt>.05: raise RuntimeError(late(dt,elapsed))
                 previous=now
                 drain(self.node)
                 while len(recent)>1 and now-recent[0][0]>self.track_lag_s: recent.popleft()
