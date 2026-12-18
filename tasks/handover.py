@@ -1545,6 +1545,7 @@ def main():
                    help='the engine really was moved: accept an overview engine far from the last matched seat')
     p.add_argument('--max-match-mm', type=float, default=1.5)
     p.add_argument('--table-scan', action='store_true', help='from HOME: search three corners with B while A measures the seat; never seek a hand')
+    p.add_argument('--search-tries', type=int, default=6, help='hand search: overview/wrist snapshots before giving up')
     p.add_argument('--hand', action='store_true', help='the cover is in your hand: ignore anything on the table that looks like it')
     p.add_argument('--look-at', type=float, nargs=3, metavar=('X', 'Y', 'Z'), help='skip the search: look here (world mm)')
     # search
@@ -1817,7 +1818,7 @@ def main():
                 raise SystemExit(f'Arm A cannot take the seat picture: {e}. Run with --arm-a off.')
 
         # 3. search
-        for attempt in range(3):
+        for attempt in range(a.search_tries):
             # SAM3 runs at ~1 Hz: give the tracker a few seconds before searching with the point clouds
             if link.plate() is not None or (attempt == 0 and not a.look_at and ho.wait_lock(4.) is not None):
                 say('The wrist camera already sees the plate.')
@@ -1834,7 +1835,7 @@ def main():
                     f'({where}, top face to the camera).')
                 # arm B's look-at moves are often refused (overhead beam, travel limits), so give the person
                 # time to bring the plate to where the camera already looks before searching with the clouds
-                wait_s = 15. if attempt == 0 else 8.
+                wait_s = 5. if attempt == 0 else 2.  # short: the overview + wrist search below is the main way
                 say(f'  waiting {wait_s:.0f} s for the plate there (arm B does not move)...')
                 if ho.wait_lock(wait_s) is not None or link.plate() is not None:
                     say('The wrist camera sees the plate.')
@@ -1882,12 +1883,13 @@ def main():
                 link.spin(.3)
                 q_now, _ = c.snapshot('arm_b')
                 dist_used, elev_used = a.look_distance, a.look_elevation
+                wrist_only = False
                 try:
                     traj, travel, problems = ho.look_plan(target, q_now)
-                except RuntimeError as err:  # e.g. no IK for any camera pose there: try the next cluster
+                except RuntimeError as err:  # e.g. no IK for any camera pose there: try the wrist turn below
                     say(f'  x {target[0] * 1000:.0f} y {target[1] * 1000:.0f} z {target[2] * 1000:.0f} mm: {err}')
-                    continue
-                if problems and all(p.startswith('wrist rises') or 'overhead frame' in p or 'other arm' in p
+                    traj, travel, problems = None, 0., [str(err)]
+                if traj is not None and problems and all(p.startswith('wrist rises') or 'overhead frame' in p or 'other arm' in p
                                     for p in problems):
                     # only the overhead frame (or arm A) is in the way: a closer or flatter (lower) camera view
                     for d2, e2 in ((.34, a.look_elevation), (.30, a.look_elevation), (.27, a.look_elevation),
@@ -1904,19 +1906,33 @@ def main():
                         if not pr2:
                             traj, travel, problems, dist_used, elev_used = t2, tr2, pr2, d2, e2
                             break
-                say(f'Camera {dist_used * 100:.0f} cm ({elev_used:.0f} deg up) from x {target[0] * 1000:.0f} y {target[1] * 1000:.0f} '
-                    f'z {target[2] * 1000:.0f} mm: joint move {traj.time[-1]:.1f} s, largest joint travel {travel:.0f} deg. '
-                    'NOT collision checked.')
+                if traj is not None:
+                    say(f'Camera {dist_used * 100:.0f} cm ({elev_used:.0f} deg up) from x {target[0] * 1000:.0f} y {target[1] * 1000:.0f} '
+                        f'z {target[2] * 1000:.0f} mm: joint move {traj.time[-1]:.1f} s, largest joint travel {travel:.0f} deg. '
+                        'NOT collision checked.')
                 if problems:
                     say('  not moving there: ' + '; '.join(problems))
-                    continue
+                    # the full camera move is refused (beam, travel, base turn): turn only the wrist (joints 3-5,
+                    # the table-scan wrist planner) so the camera points at the hand from where arm B is
+                    try:
+                        from tasks.table_scan import wrist_view
+                        tcp_cam = np.linalg.inv(ho.T_c_tcp)
+                        lim = np.radians(min(70., a.max_look_travel_deg, a.max_travel_deg))
+                        _, traj, peak, miss, _ = wrist_view(ho, lambda q: ho.tcp_world(q) @ tcp_cam, target,
+                                                            q_now, q_now, lim, ho.state())
+                    except (ValueError, RuntimeError) as err:
+                        say(f'  wrist-only turn: {err}')
+                        continue
+                    wrist_only, problems = True, []
+                    say(f'  wrist-only turn instead: {traj.time[-1]:.1f} s, camera {miss:.0f} deg off the target, '
+                        f'wrist top {peak * 1000:.0f} mm')
                 if not a.execute:
                     say('READ ONLY (no --execute): not moving.')
                     raise SystemExit(0)
                 say('Arm B will turn its camera towards your hand.')
                 if not a.streamlined:
                     gate(node, '')
-                ho.move_traj(traj)
+                ho.move_traj(traj, scale=min(1., .24 / a.velocity) if wrist_only else 1.)
                 say('Looking for the plate (SAM3 + tracker)...')
                 locked = ho.wait_lock(12.)
                 if locked is not None:
@@ -1925,7 +1941,7 @@ def main():
             if locked is not None or link.plate() is not None:
                 break
         else:
-            raise SystemExit('Could not find the plate in 3 tries. Hold it where the wrist camera sees it, or use '
+            raise SystemExit(f'Could not find the plate in {a.search_tries} tries. Hold it where the wrist camera sees it, or use '
                              '--look-at X Y Z (mm).')
 
         d = link.plate()
