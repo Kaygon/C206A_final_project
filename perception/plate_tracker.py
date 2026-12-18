@@ -322,7 +322,7 @@ def main():
     p.add_argument('--coarse-r', type=float, default=0.07, help='coarse: points this close to the predicted centre (m)')
     p.add_argument('--sam3-misses', type=int, default=6, help='SAM3 frames without the cover before lost')
     p.add_argument('--sam3-reset-m', type=float, default=0.03, help='SAM3 vs tracker disagreement that resets')
-    p.add_argument('--still-mm', type=float, default=8.)
+    p.add_argument('--still-mm', type=float, default=5.)
     p.add_argument('--still-deg', type=float, default=5.)
     p.add_argument('--table-z', type=float, default=.082)
     p.add_argument('--min-height', type=float, default=.04, help='a face lower than this above the table = on the table')

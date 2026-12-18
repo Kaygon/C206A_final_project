@@ -586,7 +586,9 @@ class Handover:
             raise RuntimeError(f'arm A: no camera pose {why} that is reachable and clear of arm B '
                                f'({len(dirs)} view directions, {tried} with IK; rejected: '
                                + ', '.join(f'{k} x{v}' for k, v in why_not.items()) + ')')
-        cost, traj, q1, cam = min(found, key=lambda f: f[0])
+        # dirs are in order of preference (straight down above the seat first): take the first that passes.
+        # (12/17: the cheapest of three made arm A take the seat picture 30 deg from the side, not from above)
+        cost, traj, q1, cam = found[0]
         return traj, q1, f'arm A camera at x {cam[0] * 1000:.0f} y {cam[1] * 1000:.0f} z {cam[2] * 1000:.0f} mm, ' \
                          f'largest joint travel {np.degrees(cost):.0f} deg, {traj.time[-1]:.1f} s'
 
@@ -1545,6 +1547,10 @@ def main():
                    help='the engine really was moved: accept an overview engine far from the last matched seat')
     p.add_argument('--max-match-mm', type=float, default=1.5)
     p.add_argument('--table-scan', action='store_true', help='from HOME: search three corners with B while A measures the seat; never seek a hand')
+    p.add_argument('--no-sweep', dest='sweep', action='store_false',
+                   help='hand search: do not sweep arm B\'s camera when the overview sees no cover')
+    p.add_argument('--sweep-h', type=float, default=.30, help='sweep: look this high above the table (m)')
+    p.add_argument('--sweep-wait', type=float, default=4., help='sweep: seconds to look at each spot')
     p.add_argument('--search-tries', type=int, default=6, help='hand search: overview/wrist snapshots before giving up')
     p.add_argument('--hand', action='store_true', help='the cover is in your hand: ignore anything on the table that looks like it')
     p.add_argument('--look-at', type=float, nargs=3, metavar=('X', 'Y', 'Z'), help='skip the search: look here (world mm)')
@@ -1818,7 +1824,23 @@ def main():
                 raise SystemExit(f'Arm A cannot take the seat picture: {e}. Run with --arm-a off.')
 
         # 3. search
+        def sweep_points():
+            """Hand-height spots on arcs around arm B's base (+x = over the table), serpentine order, outside the
+            engine zone and inside the work area: arm B turns its camera to each in turn."""
+            base, pts = ho.T_wb[:2, 3], []
+            for k, r in enumerate((.55, .80)):
+                angs = range(-60, 61, 20) if k % 2 == 0 else range(60, -61, -20)
+                for ang in angs:
+                    xy = base + r * np.array([np.cos(np.radians(ang)), np.sin(np.radians(ang))])
+                    if not (.30 <= xy[0] <= 1.50 and .10 <= xy[1] <= 1.55):
+                        continue
+                    if ho.seat_xy is not None and np.linalg.norm(xy - ho.seat_xy) < a.zone_r + .10:
+                        continue
+                    pts.append(np.r_[xy, a.table_z + a.sweep_h])
+            return pts
+
         for attempt in range(a.search_tries):
+            sweep = False
             # SAM3 runs at ~1 Hz: give the tracker a few seconds before searching with the point clouds
             if link.plate() is not None or (attempt == 0 and not a.look_at and ho.wait_lock(4.) is not None):
                 say('The wrist camera already sees the plate.')
@@ -1861,12 +1883,18 @@ def main():
                         f'{", reaches in from outside (an arm)" if cd["touches_edge"] else ""}'
                         + (f', PLATE seen at its tip ({pl["length_mm"]:.0f} x {pl["width_mm"]:.0f} mm, flat)' if pl else
                            ', no plate visible at its tip'))
-                if not cands:
+                if not any(cd['plate'] is not None for cd in cands) and a.sweep:
+                    targets = sweep_points()
+                    say(f'  the overview sees no cover in a hand: arm B sweeps its camera over {len(targets)} spots '
+                        f'around the table, {a.sweep_h * 100:.0f} cm up (stops as soon as it sees the cover)')
+                    sweep = True
+                elif not cands:
                     say('  nothing found above the table. Hold the plate up where the cameras see it '
                         f'({a.search_min_h * 100:.0f}-{a.search_max_h * 100:.0f} cm above the table) and wait.')
                     link.spin(5.)
                     continue
-                say(f'  saved {getattr(find_person, "last_ply", out_dir)} (open in RViz/MeshLab to check)')
+                if cands:
+                    say(f'  saved {getattr(find_person, "last_ply", out_dir)} (open in RViz/MeshLab to check)')
                 # a plate seen at the tip of a cluster wins, even a big one (a person's arm reaching in with the
                 # plate is 1500-2000 cm^3), unless that cluster is at arm A (its parked arm looked like that)
                 try:
@@ -1875,8 +1903,10 @@ def main():
                     tip_a = np.array([np.inf, np.inf, 0.]) if ho.use_a else None  # unknown: treat no cluster as arm A
                 cands.sort(key=lambda cd: not (cd['plate'] is not None and
                                                (tip_a is None or np.linalg.norm(cd['target'][:2] - tip_a[:2]) > .35)))
-                targets = [cd['target'] for cd in cands[:3]]
+                if not sweep:
+                    targets = [cd['target'] for cd in cands[:3]]
             locked = None
+            gated = False
             for target in targets:
                 # The blocking cloud search or a previous IK attempt can outlast
                 # the feedback age limit. Process pending callbacks before reading.
@@ -1929,12 +1959,16 @@ def main():
                 if not a.execute:
                     say('READ ONLY (no --execute): not moving.')
                     raise SystemExit(0)
-                say('Arm B will turn its camera towards your hand.')
-                if not a.streamlined:
+                if not sweep:
+                    say('Arm B will turn its camera towards your hand.')
+                if not a.streamlined and not gated:
+                    if sweep:
+                        say('Arm B sweeps its camera around the table now (each move checked). Stand clear of it.')
                     gate(node, '')
-                ho.move_traj(traj, scale=min(1., .24 / a.velocity) if wrist_only else 1.)
+                    gated = sweep
+                ho.move_traj(traj, scale=min(1., .24 / a.velocity) if (wrist_only or sweep) else 1.)
                 say('Looking for the plate (SAM3 + tracker)...')
-                locked = ho.wait_lock(12.)
+                locked = ho.wait_lock(a.sweep_wait if sweep else 12.)
                 if locked is not None:
                     break
                 say('  the wrist camera does not see the plate there.')
