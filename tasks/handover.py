@@ -1649,7 +1649,8 @@ def main():
     p.add_argument('--table-velocity', type=float, default=1., help='table pick: pick_and_place --velocity')
     p.add_argument('--grasp-depth-mm', type=float, default=5.,
                    help='table pick: fingertips this much deeper than SAM3 plans (grasp transformer depth_correction_mm; '
-                        'was 3.0, 12/18 grasp too shallow: cover not lifted). Max 8')
+                        'was 3.0; 12/18: even 8 left the TCP 22 mm above the table on a 14 mm cover, only the rim was gripped). '
+                        'Max 15. pick_and_place prints the planned TCP height and still refuses a grasp below the table')
     p.add_argument('--table-acceleration', type=float, default=1.6)
     p.add_argument('--engine-view-dist', type=float, default=.38,
                    help="parallel: arm A's camera to the plate shown next to the engine (m; closer brings the arms "
@@ -1685,8 +1686,8 @@ def main():
         if not all(np.isfinite(v) and v > 0 for v in (a.max_wrist_z, a.arm_gap, a.frame_margin, a.zone_r,
                 a.cover_view_h, a.max_look_base_deg, a.max_look_travel_deg, a.max_travel_deg, a.table_z)):
             p.error('Positive finite camera and clearance limits required')
-    if not 0 <= a.grasp_depth_mm <= 8:
-        p.error('--grasp-depth-mm must be 0-8 (deeper risks the fingertips hitting the table)')
+    if not 0 <= a.grasp_depth_mm <= 15:
+        p.error('--grasp-depth-mm must be 0-15 (the grasp transformer refuses more)')
     if a.execute and not sys.stdin.isatty():
         p.error('Physical execution requires an interactive terminal')
     if not 0 <= a.close_target <= a.contact_window[0] <= a.contact_window[1] < .99 or not 0 < a.gripper_speed <= .2:
