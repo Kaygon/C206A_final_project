@@ -187,12 +187,21 @@ def classify(blobs, area):
 
 
 def capture(name="overview"):
-    out = subprocess.run([sys.executable, os.path.join(HERE, "capture_view.py"), "--camera", "overview_camera",
-                          "--name", name], capture_output=True, text=True)
-    print(out.stdout, end="")
-    m = re.search(r"saved (\S+)", out.stdout)
-    if out.returncode != 0 or not m:
+    for k in range(2):
+        out = subprocess.run([sys.executable, os.path.join(HERE, "capture_view.py"), "--camera", "overview_camera",
+                              "--name", name], capture_output=True, text=True)
+        print(out.stdout, end="")
+        m = re.search(r"saved (\S+)", out.stdout)
+        if m and out.returncode != 0 and "Traceback" not in out.stderr:
+            # everything is written before "saved" is printed; the ZED/ROS teardown after it sometimes aborts (12/22)
+            print(f"  (capture saved; the program then exited with {out.returncode} while shutting down: ignored)")
+            break
+        if m and out.returncode == 0:
+            break
         print(out.stderr, end="")
+        if k == 0:
+            print("  overview capture did not work: once more", flush=True)
+    else:
         raise SystemExit("overview capture failed (cameras + publish_calib running?)")
     return m.group(1).rstrip(":")
 
