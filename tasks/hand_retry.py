@@ -7,7 +7,7 @@ import numpy as np
 
 def same_pose(d, ref, distance, degrees):
     # Unlike the outline comparison, a D flipping end-for-end invalidates a hand grasp.
-    T, U = d['T'], ref['T']
+    T, U = d.get('T_avg', d['T']), ref.get('T_avg', ref['T'])
     cosine = (np.trace(T[:3, :3].T @ U[:3, :3]) - 1.) / 2.
     return (d['hand'] == ref['hand'] and np.linalg.norm(T[:3, 3] - U[:3, 3]) <= distance
             and cosine >= np.cos(np.radians(degrees)))
@@ -27,7 +27,7 @@ def now(ho):
 
 def confirmed(ho, d, ref):
     return (stable(ho.a, d, now(ho)) and d['stamp'] > ref['stamp']
-            and same_pose(d, ref, min(.008, ho.a.abort_move_m), 5.))
+            and same_pose(d, ref, min(.010, ho.a.abort_move_m), 8.))
 
 
 def seeds(q, model):

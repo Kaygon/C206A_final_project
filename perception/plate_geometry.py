@@ -9,6 +9,7 @@ All poses are 4x4 world-from-frame matrices, metres.
   icp(model, scene, T0)    trimmed point-to-point ICP of the model onto scene points
   hand_side(scene, T)      which edge of the plate the person's hand is on
   still_seconds(history)   how long the plate has stayed within a tolerance
+  steady(history)          the same against the median pose (one bad frame does not reset it) + that median pose
   grasp_pose(...)          TCP pose that grabs the plate across its width, on the half away from the hand
   in_hand(...)             cover pose in the gripper (tool0 frame) from SAM3 views after the jaw closed
 """
@@ -23,6 +24,16 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE = os.path.join(HERE, '..', 'calibration', 'cover_template.yaml')
 sys.path.insert(0, os.path.join(HERE, '..', 'calibration'))
 from cover_heading import heading_xy  # noqa: E402
+
+# "insertion" below = how far the TCP goes BELOW the plate's top face (negative = it stays above it).
+# The TCP is between the finger pads, not at the fingertips: the 2F-85 mesh in cell_robotiq.urdf reaches 18.75 mm
+# past arm_b_tcp. The handover used +7 mm here as if the TCP were the fingertips, 13 mm deeper than the table pick
+# that works (TCP 19 mm above the table on this 13.2 mm cover; 10 mm hit the engine on the place).
+TIP_PAST_TCP = 0.01875
+THICKNESS = 0.0132
+TABLE_INSERTION = THICKNESS - 0.019   # -5.8 mm: the table pick, and what "dz = 0" means for the place height
+GRASP_INSERTION = 0.0                 # handover: TCP level with the face, ~6 mm deeper than the table pick, because
+                                      # the camera can read the face up to ~1 cm too high (12/18) and hands move
 
 
 def inside(poly, xy):
@@ -343,9 +354,52 @@ def still_seconds(history, pos_tol=0.008, ang_tol=np.radians(5), max_gap=0.5):
     return float(t_new - t_ok)
 
 
-def grasp_pose(T_plate, side, R_tcp_ref, poly, offset=0.015, insertion=0.007):
+def turned(T, ref):
+    """T, or T turned 180 deg about the plate normal if that is closer to ref (the tracker may swap the D's ends)."""
+    F = T @ np.diag([-1., -1., 1., 1.])
+    return F if rot_angle(ref[:3, :3].T @ F[:3, :3]) < rot_angle(ref[:3, :3].T @ T[:3, :3]) else T
+
+
+def average_pose(poses):
+    """Median position + mean rotation of plate poses (newest last; the D direction follows the newest)."""
+    from scipy.spatial.transform import Rotation
+    P = [turned(T, poses[-1]) for T in poses]
+    return make_T(Rotation.from_matrix(np.array([T[:3, :3] for T in P])).mean().as_matrix(),
+                  np.median([T[:3, 3] for T in P], axis=0))
+
+
+def steady(history, pos_tol=0.010, ang_tol=np.radians(8), window=1.0, outliers=0.1, max_gap=0.7):
+    """history: list of (t, T) oldest first. Returns (seconds, T_avg, frames averaged).
+    Seconds the plate has stayed within tol of its median pose over the last `window` s, with 1 frame in 10 allowed
+    outside. still_seconds compares everything with the NEWEST frame: one noisy frame there resets it to 0."""
+    if not history:
+        return 0.0, None, 0
+    t_new = history[-1][0]
+    recent = [T for t, T in history if t_new - t <= window]
+    T_avg = average_pose(recent)
+    t_ok, t_prev, bad = t_new, t_new, 0
+    for n, (t, T) in enumerate(reversed(history), 1):
+        d, a = pose_delta(T, T_avg)
+        out = d > pos_tol or a > ang_tol
+        bad += out
+        if bad > max(1, outliers * n) or t_prev - t > max_gap:
+            break
+        t_prev = t
+        if not out:
+            t_ok = t
+    return float(t_new - t_ok), T_avg, len(recent)
+
+
+def drift(T_ref, T):
+    """How far the plate went from T_ref, along the plate's own axes (m): (length, across = jaw axis, normal), deg."""
+    dp = T_ref[:3, :3].T @ (T[:3, 3] - T_ref[:3, 3])
+    return dp, float(np.degrees(pose_delta(T_ref, T)[1]))
+
+
+def grasp_pose(T_plate, side, R_tcp_ref, poly, offset=0.015, insertion=GRASP_INSERTION):
     """TCP pose (world) that grabs the plate across its width, `offset` from the centroid towards the free end,
-    fingertips `insertion` below the face. TCP z = approach (into the face), TCP x = jaw axis (across the width),
+    TCP `insertion` below the face (fingertips TIP_PAST_TCP further).
+    TCP z = approach (into the face), TCP x = jaw axis (across the width),
     x sign chosen closest to R_tcp_ref (the current TCP) so the wrist turns least.
     Returns (T_world_tcp, opening_needed_m) or (None, reason)."""
     if side not in ('+x', '-x'):
@@ -359,7 +413,7 @@ def grasp_pose(T_plate, side, R_tcp_ref, poly, offset=0.015, insertion=0.007):
     return make_T(R, p), width_at(poly, gx)
 
 
-def in_hand(views, T_tool0_tcp, thickness=0.0132, insertion=0.007):
+def in_hand(views, T_tool0_tcp, thickness=THICKNESS, insertion=TABLE_INSERTION):
     """Cover pose in the gripper from SAM3 views taken after the jaw closed (camera fixed on the tool).
     views: list of (N,3) cover points in the tool0 frame.
     Returns dict(a_tool, c_tool_m, dz_m, tilt_deg, jaw_offset_mm, contrast_mm, n) or raises ValueError.
@@ -405,18 +459,18 @@ def in_hand(views, T_tool0_tcp, thickness=0.0132, insertion=0.007):
             'agree': agree, 'n': len(res)}
 
 
-def bottom_frame(T_top, thickness=0.0132):
+def bottom_frame(T_top, thickness=THICKNESS):
     """Frame of the plate's OTHER face (seen from the far side): same x, z turned round, origin through the plate."""
     R = T_top[:3, :3] @ np.diag([1., -1., -1.])
     return make_T(R, T_top[:3, 3] - T_top[:3, 2] * thickness)
 
 
-def top_from_bottom(T_bottom, thickness=0.0132):
+def top_from_bottom(T_bottom, thickness=THICKNESS):
     """Inverse of bottom_frame."""
     return make_T(T_bottom[:3, :3] @ np.diag([1., -1., -1.]), T_bottom[:3, 3] - T_bottom[:3, 2] * thickness)
 
 
-def tool_plate(T_tool0_top, T_tool0_tcp, insertion=0.007):
+def tool_plate(T_tool0_top, T_tool0_tcp, insertion=TABLE_INSERTION):
     """a_tool, c_tool, dz, tilt (deg) from the top-face frame of the plate in tool0 (same meaning as in_hand)."""
     a = T_tool0_top[:3, 0].copy()
     a[2] = 0.0
@@ -427,13 +481,22 @@ def tool_plate(T_tool0_top, T_tool0_tcp, insertion=0.007):
     return a, c, dz, tilt
 
 
-def tool0_top_frame(a_tool, c_tool, dz, T_tool0_tcp, insertion=0.007):
+def tool0_top_frame(a_tool, c_tool, dz, T_tool0_tcp, insertion=TABLE_INSERTION):
     """Top-face plate frame in tool0 from a measured in-hand pose (normal = tool -z, towards the flange)."""
     z = np.array([0., 0., -1.])
     x = np.array([a_tool[0], a_tool[1], 0.])
     x /= np.linalg.norm(x)
     return make_T(np.column_stack([x, np.cross(z, x), z]),
                   np.array([c_tool[0], c_tool[1], T_tool0_tcp[2, 3] - insertion + dz]))
+
+
+def frame_with_normal(a_tool, n_tool):
+    """Rotation of the plate in tool0 from its round-end direction (projected on the tool plane) and its normal."""
+    z = np.asarray(n_tool, float) / np.linalg.norm(n_tool)
+    x = np.array([a_tool[0], a_tool[1], 0.])
+    x[2] = -(x[:2] @ z[:2]) / z[2]  # the direction in the face that projects onto a_tool
+    x /= np.linalg.norm(x)
+    return np.column_stack([x, np.cross(z, x), z])
 
 
 def fit_both_ways(scene, T_pred, poly, outline=None):
@@ -449,6 +512,52 @@ def fit_both_ways(scene, T_pred, poly, outline=None):
     ok.sort(key=lambda r: -r[1]['fit'])
     margin = ok[0][1]['fit'] - (ok[1][1]['fit'] if len(ok) > 1 else 0.0)
     return ok[0][0], ok[0][1], float(margin)
+
+
+def fit_grip(scene, T_pred, poly, outline=None, tie=0.08, slides=(0., .012, -.012)):
+    """fit_both_ways for a plate that was grabbed roughly: also starts from T_pred slid along the plate's length.
+    If the two directions of the D fit about equally well (< tie), the direction of T_pred is kept.
+    Returns (T, quality, margin) or (None, reason, 0)."""
+    outline = outline_points(poly) if outline is None else outline
+    best, why = [None, None], ''
+    for k, turn in enumerate((np.eye(4), np.diag([-1., -1., 1., 1.]))):
+        for s in slides:
+            T0 = T_pred.copy()
+            T0[:3, 3] += T_pred[:3, 0] * s
+            T, q = track(scene, T0 @ turn, '?', poly, outline, passes=3)
+            if T is None:
+                why = q
+            elif best[k] is None or q['fit'] > best[k][1]['fit']:
+                best[k] = (T, q)
+    fits = [b[1]['fit'] if b else 0.0 for b in best]
+    if not any(best):
+        return None, why, 0.0
+    k = int(fits[1] - fits[0] > tie) if best[0] else 1
+    return best[k][0], best[k][1], float(fits[k] - fits[1 - k])
+
+
+def settle_grips(grips, need=3):
+    """Repeated measurements of the plate in the gripper (list of T_tool0_top with the fit margin) -> one.
+    Returns (T, margin, spread m, spread deg, n) from those that agree on the D's direction, or None if < need."""
+    if not grips:
+        return None
+    ref = grips[-1][0]
+    vote = sum(np.sign(T[:3, 0] @ ref[:3, 0]) * (m + 1e-3) for T, m in grips)
+    keep = [(T, m) for T, m in grips if np.sign(T[:3, 0] @ ref[:3, 0]) == np.sign(vote)]
+    if len(keep) < need:
+        return None
+    T = average_pose([k[0] for k in keep])
+    d = [pose_delta(T, k[0]) for k in keep]
+    return (T, float(np.median([m for _, m in keep])), float(np.median([v[0] for v in d])),
+            float(np.degrees(np.median([v[1] for v in d]))), len(keep))
+
+
+def place_error(T_world_seat, T_world_plate):
+    """Where the plate's centre is over the seat, in the seat frame: (x mm, y mm, height mm of the top face,
+    yaw deg of the round end, tilt deg)."""
+    T = np.linalg.inv(T_world_seat) @ T_world_plate
+    return (*(T[:3, 3] * 1000), float(np.degrees(np.arctan2(T[1, 0], T[0, 0]))),
+            float(np.degrees(np.arccos(np.clip(T[2, 2], -1, 1)))))
 
 
 def find_flat_plate(P, cam_pos, iters=300, band=0.006, seed=0):

@@ -103,7 +103,7 @@ class Retry(unittest.TestCase):
     def test_motion_during_alignment(self):
         def servo(goal,done,**kw):
             moved = self.T.copy()
-            moved[0,3] += .01
+            moved[0,3] += .012
             self.ho.link.plate.return_value = dict(self.d,stamp=10.35,T=moved)
             return done(self.q,self.q,self.q,1.), self.q
         self.ho.c.servo.side_effect = servo

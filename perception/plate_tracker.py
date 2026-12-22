@@ -6,11 +6,12 @@ Where it is now:           the wrist camera cloud, up to --rate Hz. Each frame: 
                            D outline fitted to the face's 2D outline with the held end left out, then the free
                            tip pins the position along the length (perception/plate_geometry.py).
 Which end the hand holds:  points just outside the outline / on the face near an end (majority of 7 frames).
-Still:                     how long the pose stayed within 8 mm / 5 deg of the newest pose.
+Still:                     how long the pose stayed within --still-mm / --still-deg (10 mm / 8 deg) of its median over
+                           the last second (T_avg); 1 frame in 10 may be outside.
 
 Publishes
-  /handover/plate         std_msgs/String JSON {stamp, T (16, world from plate), fit, still_s, hand, counts,
-                          source, lost, ...}. tasks.handover follows this.
+  /handover/plate         std_msgs/String JSON {stamp, T (16, world from plate), T_avg (median, 1 s), fit,
+                          still_s, hand, counts, source, lost, ...}. tasks.handover follows this.
   /handover/plate_pose    PoseStamped (world) and /handover/plate_marker (D outline) for RViz.
 
   python3 -u -m perception.plate_tracker                    # "plate tracker" terminal (arm B camera + SAM3)
@@ -37,6 +38,7 @@ from visualization_msgs.msg import Marker
 from perception import plate_geometry as pg
 
 WORLD = 'world'
+VERSION = 2  # 2: T_avg and the 10 mm / 8 deg 'still' (tasks.handover asks for a restart if an older one is running)
 RAW = '/arm_b_wrist_camera/zed_node/point_cloud/cloud_registered'
 
 
@@ -233,9 +235,10 @@ class PlateTracker(Node):
             self.vel = 0.5 * self.vel + 0.5 * v
         self.T, self.t_pose, self.last_ok, self.last_any = T_new, stamp, now, now
         self.hist.append((stamp, T_new))
-        still = pg.still_seconds(list(self.hist), self.a.still_mm / 1000, np.radians(self.a.still_deg))
+        still, T_avg, n_avg = pg.steady(list(self.hist), self.a.still_mm / 1000, np.radians(self.a.still_deg))
         n = T_new[:3, 2]
-        out = {'stamp': stamp, 'T': np.round(T_new, 5).reshape(-1).tolist(), 'fit': round(q['fit'], 3),
+        out = {'v': VERSION, 'stamp': stamp, 'T': np.round(T_new, 5).reshape(-1).tolist(),
+               'T_avg': np.round(T_avg, 5).reshape(-1).tolist(), 'n_avg': n_avg, 'fit': round(q['fit'], 3),
                'rmse_mm': round(q['rmse_mm'], 2), 'still_s': round(still, 2), 'hand': self.side,
                'hand_now': side, 'counts': counts, 'speed_mm_s': round(float(np.linalg.norm(self.vel)) * 1000, 1),
                'tilt_deg': round(float(np.degrees(np.arccos(np.clip(n[2], -1, 1)))), 1),
@@ -265,7 +268,7 @@ class PlateTracker(Node):
             self.vel = 0.5 * self.vel + 0.5 * v
         self.T, self.t_pose, self.last_any = T, stamp, now
         n = T[:3, 2]
-        out = {'stamp': stamp, 'T': np.round(T, 5).reshape(-1).tolist(), 'fit': 0.0, 'rmse_mm': 0.0, 'still_s': 0.0,
+        out = {'v': VERSION, 'stamp': stamp, 'T': np.round(T, 5).reshape(-1).tolist(), 'fit': 0.0, 'rmse_mm': 0.0, 'still_s': 0.0,
                'hand': self.side, 'hand_now': '?', 'counts': {}, 'speed_mm_s': round(float(np.linalg.norm(self.vel)) * 1000, 1),
                'tilt_deg': round(float(np.degrees(np.arccos(np.clip(n[2], -1, 1)))), 1),
                'cam_dist_m': round(float(np.linalg.norm(T_wc[:3, 3] - c)), 3),
@@ -300,7 +303,7 @@ class PlateTracker(Node):
             self.lose(self.last_reason or 'no update')
         if self.T is None and now - self.last_lost_pub > 0.5:
             self.last_lost_pub = now
-            self.pub.publish(String(data=json.dumps({'stamp': now, 'lost': True, 'reason': self.last_reason,
+            self.pub.publish(String(data=json.dumps({'v': VERSION, 'stamp': now, 'lost': True, 'reason': self.last_reason,
                                                      'sam3_age_s': round(now - self.sam3_seen, 1)})))
 
 
@@ -322,8 +325,9 @@ def main():
     p.add_argument('--coarse-r', type=float, default=0.07, help='coarse: points this close to the predicted centre (m)')
     p.add_argument('--sam3-misses', type=int, default=6, help='SAM3 frames without the cover before lost')
     p.add_argument('--sam3-reset-m', type=float, default=0.03, help='SAM3 vs tracker disagreement that resets')
-    p.add_argument('--still-mm', type=float, default=5.)
-    p.add_argument('--still-deg', type=float, default=5.)
+    p.add_argument('--still-mm', type=float, default=10., help='a hand is never quite still: within this of the '
+                   'median pose of the last second counts as still (was 5 mm from the newest frame)')
+    p.add_argument('--still-deg', type=float, default=8.)
     p.add_argument('--table-z', type=float, default=.082)
     p.add_argument('--min-height', type=float, default=.04, help='a face lower than this above the table = on the table')
     a = p.parse_args()

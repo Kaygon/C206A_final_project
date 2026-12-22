@@ -12,14 +12,18 @@ while arm A takes the seat picture.
   3. ARM A FIRST, ALONE: camera above the engine, seat picture (the match runs in the background); it waits there.
      Then ARM B ALONE follows the plate at --standoff (18 cm, Enter starts, Enter stops); arm A does not move
      while arm B follows. Arm B may not enter the engine zone (--zone-r 30 cm) while arm A is there.
+     A hand is never quite still: the plate counts as still within 10 mm / 8 deg of its average (plate_tracker
+     --still-mm / --still-deg). After 0.5 s arm B stops too and holds until the plate really moves (--lock-mm).
   4. plate still 2 s, held by one END -> arm B approaches to 6 cm (a move > 15 mm -> back to following), straight
-     in, close
-  5. "let go" + Enter -> first grip estimate (arm B's camera), back out 8 cm
+     in, close. The grab may be rough: where the plate sits in the gripper is measured next, not assumed
+  5. "let go", then Enter -> first grip estimate (arm B's camera), back out 8 cm
   6. Enter -> arm B brings the plate to the edge of the engine zone, bottom face towards arm A; arm A turns its
-     camera from the seat to the plate (--engine-view-dist 38 cm) and fits the D outline: centre, round end,
-     depth, tilt. Fails -> overview camera. Tilted > 8 deg or > 15 mm from the wrist estimate -> not placed.
-  7. BOTH ARMS: arm A leaves the engine while arm B carries the plate in (arm B starts as late as needed to stay
-     clear; waits for the seat match), lowers, opens
+     camera from the seat to the plate (--engine-view-dist 38 cm) and fits the D outline again and again until 3
+     measurements agree: centre, round end, depth, tilt. Fails -> overview camera. The place planner puts THAT centre
+     over the seat's centre and levels the plate; the offset is printed and published on /handover/grip_error.
+     Tilted > 10 deg or > 30 mm from the wrist estimate -> not placed.
+  7. Enter -> BOTH ARMS: arm A leaves the engine while arm B carries the plate in (arm B starts as late as needed to
+     stay clear; waits for the seat match), lowers, opens
   8. BOTH ARMS: arm B backs away while arm A comes back above the seat for a picture of the placed plate
 
   Table pick: BOTH ARMS: arm B's camera above the cover, arm A's above the seat; arm A captures the seat and parks;
@@ -40,11 +44,12 @@ NOT checked against the table, engine or a person. Hold the E-stop.
   python -u -m tasks.handover --execute --hand                    # cover in your hand: ignore marks on the table
   python -u -m tasks.handover --execute --look-at 900 800 450     # skip the search: look there (world mm)
   python -u -m tasks.handover --execute --hand --streamlined --max-wrist-z 0.92
-      # like tasks.full_grasp --streamlined: one START, then search/follow/approach/close without Enter;
+      # like tasks.full_grasp --streamlined: one Enter, then search/follow/approach/close without another;
       # jaw defaults are Chaewon's measured --close-target 0.82 --contact-window 0.83 0.90 --gripper-speed 0.1.
       # Plate held too high: arm B still follows (up to --follow-drop below), but only grasps once it is lower.
 """
 import argparse
+import collections
 import glob
 import json
 import os
@@ -63,6 +68,7 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 from rclpy.signals import SignalHandlerOptions
 from rclpy.time import Time
+from scipy.spatial.transform import Rotation
 from sensor_msgs.msg import CameraInfo, Image, JointState, PointCloud2
 from std_msgs.msg import String
 from tf2_ros import Buffer, TransformListener
@@ -98,7 +104,6 @@ NEEDED = (
 
 
 def T_of(tf):
-    from scipy.spatial.transform import Rotation
     t, q = tf.transform.translation, tf.transform.rotation
     return pg.make_T(Rotation.from_quat([q.x, q.y, q.z, q.w]).as_matrix(), np.array([t.x, t.y, t.z]))
 
@@ -134,6 +139,9 @@ class Link:
         self.node = node
         self.msg, self.msg_t, self.seen_t = None, 0.0, 0.0
         self.msg_a, self.msg_a_t = None, 0.0
+        self.track = collections.deque(maxlen=10)  # (receive time, T) of the last tracked (not coarse) poses
+        self._recent = (None, None)
+        self.grip_pub = node.create_publisher(String, '/handover/grip_error', 10)
         self.joints, self.place, self.clouds = {}, {}, None
         self.need_a = False
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
@@ -156,6 +164,8 @@ class Link:
         self.msg, self.msg_t = d, time.monotonic()
         if not d.get('lost'):
             self.seen_t = self.msg_t
+            if d.get('source') != 'coarse':
+                self.track.append((self.msg_t, np.array(d['T']).reshape(4, 4)))
 
     def on_plate_a(self, m):
         try:
@@ -174,7 +184,19 @@ class Link:
             return None
         d = dict(d)
         d['T'] = np.array(d['T']).reshape(4, 4)
+        # median over the last second (a plate tracker from before 12/21 does not send it: single frames then)
+        d['T_avg'] = np.array(d['T_avg']).reshape(4, 4) if 'T_avg' in d else d['T']
         return d
+
+    def recent_pose(self, n=3, max_age=.8):
+        """Median of the last n tracked poses (~0.3 s): quicker than T_avg, but no single noisy frame. Or None."""
+        last = [(t, T) for t, T in self.track if time.monotonic() - t < max_age][-n:]
+        if not last:
+            return None
+        key = tuple(t for t, _ in last)
+        if key != self._recent[0]:  # asked at every 5 ms tick: average once per new frame
+            self._recent = (key, pg.average_pose([T for _, T in last]))
+        return self._recent[1]
 
     def spin(self, seconds):
         end = time.monotonic() + seconds
@@ -308,6 +330,10 @@ def find_person(P, a, scene, joints, urdf, out_dir, cam):
     except Exception as e:
         say(f'  (could not save search_clusters.ply: {e})')
     return cands
+
+
+class MissedPlate(RuntimeError):
+    """The jaw closed past the plate (nothing between the fingers) and is open again: worth another try."""
 
 
 class Handover:
@@ -951,10 +977,24 @@ class Handover:
                  with 5 deg hysteresis so it does not flip back and forth); needed before it comes in to grasp.
           watch: otherwise (tilted, too far a turn, no IK): the camera stays aimed at the plate centre,
                  --watch-dist away, from the side it already looks from. Any tilt or rotation.
-        The plate centre is smoothed (--watch-smooth), and a short tracker gap (< --hold-s) keeps the last goal
-        instead of braking, so the arm moves steadily instead of stop-and-go."""
+        The plate pose is smoothed (--watch-smooth), and a short tracker gap (< --hold-s) keeps the last goal
+        instead of braking, so the arm moves steadily instead of stop-and-go.
+        Hold: once the plate has been still for --lock-after, arm B goes to that (averaged) pose and STAYS there
+        until the plate has really moved (> --lock-mm / --lock-deg). Before, every tracker frame moved the goal a
+        little, so the arm never settled and never came in although the hand was still."""
         a, link = self.a, self.link
-        st = {'stamp': None, 'q': None, 'why': '', 'capped': '', 'mode': 'watch', 'c': None}
+        st = {'stamp': None, 'q': None, 'why': '', 'capped': '', 'mode': 'watch', 'c': None, 'R': None, 'lock': None,
+              'watched': None}
+
+        def held(d):
+            """Is the plate still where arm B is holding for it?"""
+            T0, side = st['lock']
+            if d.get('source') == 'coarse':  # centre only (outline not matched in this frame)
+                return np.linalg.norm(d['T'][:3, 3] - T0[:3, 3]) < 1.5 * a.lock_mm / 1000
+            dist, ang = pg.pose_delta(d['T_avg'], T0)
+            if d['hand'] in ('+x', '-x') and d['hand'] != side:  # the other end, or it was not known before
+                return False
+            return dist < a.lock_mm / 1000 and np.degrees(ang) < a.lock_deg
 
         def goal_fn(q, t):
             d = link.plate(coarse=True)
@@ -962,13 +1002,25 @@ class Handover:
                 return st['q'] if time.monotonic() - link.seen_t < a.hold_s else None
             if d['stamp'] != st['stamp']:
                 st['stamp'] = d['stamp']
+                if st['lock'] is not None:
+                    if held(d):
+                        return st['q']
+                    st['lock'] = None
+                    say('  [follow] the plate moved: following again')
                 c = d['T'][:3, 3]
                 if st['c'] is None or np.linalg.norm(c - st['c']) > .15:  # first lock, or a jump: take it as is
-                    st['c'] = c.copy()
+                    st['c'], st['R'] = c.copy(), d['T'][:3, :3]
                 else:
                     st['c'] = st['c'] + a.watch_smooth * (c - st['c'])
-                T = d['T'].copy()
-                T[:3, 3] = st['c']
+                    R = pg.turned(d['T'], pg.make_T(st['R'], c))[:3, :3]
+                    if pg.rot_angle(st['R'].T @ R) < np.radians(25):
+                        R = Rotation.from_matrix([st['R'], R]).mean([1 - a.watch_smooth, a.watch_smooth]).as_matrix()
+                    # keep the tracker's own D direction (the grasp goes on the end away from the hand)
+                    st['R'] = pg.turned(pg.make_T(R, c), d['T'])[:3, :3]
+                T = pg.make_T(st['R'], st['c'])
+                steady = d.get('source') != 'coarse' and d['still_s'] >= a.lock_after
+                if steady:
+                    T = d['T_avg'].copy()
                 limit = a.max_tilt - (0. if st['mode'] == 'grasp' else 5.)
                 if d.get('source') == 'coarse':  # centre only: watch, never line up for a grasp on it
                     r = (None, 'outline not matched just now (' + str(d.get('why', '')) + ')')
@@ -978,11 +1030,16 @@ class Handover:
                     r = (None, f'plate tilted {d["tilt_deg"]:.0f} deg (> {limit:.0f}): hold it flatter to be grasped')
                 if r[0] is not None:
                     st.update(q=r[0], why='', capped=self.capped, mode='grasp')
+                    st['watched'] = None
+                    if steady and not self.capped:
+                        st['lock'] = (T, d['hand'])
                 else:
-                    w = self.watch_q(st['c'], q)
                     st.update(why=r[1], capped='', mode='watch')
+                    if st['watched'] is not None and np.linalg.norm(st['c'] - st['watched']) < .005:
+                        return st['q']  # the camera still aims at it: do not move for noise
+                    w = self.watch_q(st['c'], q)
                     if w[0] is not None:
-                        st['q'] = w[0]
+                        st['q'], st['watched'] = w[0], st['c'].copy()
                     else:  # cannot watch from there either: keep the last goal
                         st['why'] = r[1] + '; ' + w[1]
             return st['q']
@@ -994,6 +1051,8 @@ class Handover:
                 return 'lost' if time.monotonic() - link.seen_t > a.lost_s else None
             hint = (f'locked on, watching ({st["why"]})' if st['mode'] == 'watch' else
                     f'following from below; {st["capped"]}' if st['capped'] else '')
+            if not hint and st['lock'] is not None and d['still_s'] < a.still_s:
+                hint = 'arm holds still'
             if not hint and d['still_s'] >= a.still_s and d['hand'] not in ('+x', '-x'):
                 hint = 'hold it by one END' if d['hand'] in ('side', 'under') else 'cannot tell where your hand is'
             if not hint and d['still_s'] >= a.still_s and d['fit'] < a.grasp_fit:
@@ -1035,27 +1094,35 @@ class Handover:
                             fk=self.model.fk, max_time=timeout, lower=self.model.lower, upper=self.model.upper)
 
     def approach(self):
-        """From the standoff to --pre-gap (6 cm) in front of the plate, following small moves.
-        Returns ('ready', plate dict) or (reason, None)."""
+        """From the standoff to --pre-gap (6 cm) in front of the plate's averaged pose. The goal only changes when
+        the averaged pose is more than --retarget-mm away from it, so the arm arrives instead of chasing noise.
+        Returns ('ready', plate dict with the averaged pose) or (reason, None)."""
         a, link = self.a, self.link
         d0 = link.plate()
         if d0 is None:
             return 'lost', None
         if self.retry_ref is not None and not hand_retry.confirmed(self, d0, self.retry_ref):
             raise RuntimeError('Plate changed before approach')
-        side, T0 = d0['hand'], d0['T']
-        st = {'stamp': None, 'q': None, 'd': d0}
+        side, T0 = d0['hand'], d0['T_avg']
+        q0, _ = self.here()
+        r = self.target_q(T0, side, a.pre_gap, q0)
+        if r[0] is None:
+            return f'cannot come in from here: {r[1]}', None
+        st = {'stamp': None, 'q': r[0], 'T': T0, 'd': d0}
         say(f'Plate still {d0["still_s"]:.1f} s, held at its {side} end: coming in to {a.pre_gap * 100:.0f} cm. '
             'Keep still (Enter stops).')
 
         def goal_fn(q, t):
             d = link.plate()
-            if d is None:
-                return None
+            if d is None:  # a short gap (or only a coarse pose): go on to the same goal, then stop where it is
+                return st['q'] if time.monotonic() - link.seen_t < a.hold_s else None
             if d['stamp'] != st['stamp']:
                 st['stamp'], st['d'] = d['stamp'], d
-                r = self.target_q(d['T'], side, a.pre_gap, q)
-                st['q'] = r[0]
+                dist, ang = pg.pose_delta(d['T_avg'], st['T'])
+                if d['still_s'] >= a.lock_after and (dist > a.retarget_mm / 1000 or np.degrees(ang) > a.lock_deg):
+                    r = self.target_q(d['T_avg'], side, a.pre_gap, q)
+                    if r[0] is not None:
+                        st['q'], st['T'] = r[0], d['T_avg']
             return st['q']
 
         def done_fn(q, v, goal, t):
@@ -1063,26 +1130,36 @@ class Handover:
             if self.retry_ref is not None and not hand_retry.confirmed(self, d, self.retry_ref):
                 return 'hand lock changed'
             if d is None:
-                return 'lost' if time.monotonic() - link.seen_t > .5 else None
-            dist, ang = pg.pose_delta(d['T'], T0)
-            if dist > a.abort_move_m or np.degrees(ang) > 10:
-                return f'moved {dist * 1000:.0f} mm (arm B camera)'
-            if d['hand'] not in (side, '?'):
+                return 'lost' if time.monotonic() - link.seen_t > 1.5 else None
+            now = link.recent_pose()
+            dist, ang = pg.pose_delta(d['T_avg'] if now is None else now, T0)
+            if dist > a.abort_move_m or np.degrees(ang) > a.abort_deg:
+                return f'moved {dist * 1000:.0f} mm / {np.degrees(ang):.0f} deg (arm B camera)'
+            if d['hand'] in ('+x', '-x') and d['hand'] != side:
                 return 'hand moved to the other end'
             self.status(d, 'approach')
-            if (st['q'] is not None and np.max(np.abs(st['q'] - q)) < .002 and np.max(np.abs(v)) < .005
-                    and d['still_s'] >= .5 and d['stamp'] == st['stamp']):
+            off = pg.pose_delta(d['T_avg'], st['T'])[0]
+            if (np.max(np.abs(st['q'] - q)) < .002 and np.max(np.abs(v)) < .005
+                    and off <= a.retarget_mm / 1000 and d['still_s'] >= .5 and d['stamp'] == st['stamp']):
                 return 'ready'
             return None
 
-        self.here()
+        self.here()  # fresh feedback right before the stream starts
         res, q = self.c.servo(goal_fn, done_fn, vmax=a.approach_vmax, amax=a.follow_amax, vlin=a.approach_mps,
                               fk=self.model.fk, max_time=30., lower=self.model.lower, upper=self.model.upper)
-        return res, (st['d'] if res == 'ready' else None)
+        if res != 'ready':
+            return res, None
+        d = dict(st['d'])
+        d['T'], d['hand'] = d['T_avg'], side
+        return res, d
 
     def insert(self, d):
-        """Straight in from the pre-grasp to the grasp (Cartesian line, slow), watching the plate.
-        Returns ('in', G world) or (reason, None)."""
+        """Straight in from the pre-grasp to the grasp (Cartesian line, slow). While the fingertips are still in
+        front of the plate the line is shifted sideways with it (at most --slide-in-m); once they pass its face the
+        line is fixed. The grasp does not have to be exact: arm A's camera measures afterwards how the plate sits in
+        the gripper. It only has to go between the fingers: across the jaw is the tight direction (~5 mm a side)
+        while the fingertips pass the face; along the plate and in depth there is more room.
+        Returns ('in', G world where the arm really is) or (reason, None)."""
         a, link = self.a, self.link
         q0, _ = self.here()
         T_p0, side = d['T'], d['hand']
@@ -1108,25 +1185,53 @@ class Handover:
                 or not hand_retry.confirmed(self, link.plate(), self.retry_ref)):
             raise RuntimeError('Hand alignment changed before insertion')
         say(f'Going in: {dist * 1000:.0f} mm in {dur:.1f} s, jaws across {width * 1000:.0f} mm of plate.')
+        st = {'dq': np.zeros(6), 'slide': np.zeros(3), 'stamp': d['stamp']}
+        slide_ok = self.retry_ref is None  # the reviewed alternate path is not changed on the way
+
+        def tip_gap(q, plate_dz=0.):
+            """Fingertips (TIP_PAST_TCP beyond the TCP) in front of the plate's face (m); < 0: already beside it."""
+            return (self.tcp_world(q)[:3, 3] - T_p0[:3, 3]) @ T_p0[:3, 2] - pg.TIP_PAST_TCP - plate_dz
 
         def goal_fn(q, t):
-            return curve(t)
+            d2 = link.plate(max_age=1.0)
+            if slide_ok and d2 is not None and d2['stamp'] != st['stamp'] and tip_gap(q) > .005:
+                now = link.recent_pose()
+                if now is not None:
+                    dp, _ = pg.drift(T_p0, now)
+                    slide = np.r_[np.clip(dp[:2], -a.slide_in_m, a.slide_in_m), 0.]
+                    if np.linalg.norm(slide - st['slide']) > .0015:
+                        move = self.T_bw[:3, :3] @ T_p0[:3, :3] @ slide  # arm_b_base
+                        J = self.model.jacobian(q)
+                        st['dq'] = J.T @ np.linalg.solve(J @ J.T + 1e-6 * np.eye(6), np.r_[move, 0., 0., 0.])
+                        st['slide'] = slide
+            if d2 is not None:
+                st['stamp'] = d2['stamp']
+            return curve(t) + st['dq']
 
         def done_fn(q, v, goal, t):
             d2 = link.plate(max_age=1.0)
             if self.retry_ref is not None and not hand_retry.confirmed(self, d2, self.retry_ref):
                 return 'hand lock changed during insertion'
-            if d2 is not None and d2['stamp'] != d['stamp']:  # B's camera may lose it close up; if it sees it, watch it
-                dist2, ang = pg.pose_delta(d2['T'], T_p0)
-                if dist2 > a.abort_insert_m or np.degrees(ang) > 8:
-                    return f'plate moved {dist2 * 1000:.0f} mm while going in (arm B camera)'
-            if t >= dur and np.max(np.abs(curve(dur) - q)) < .0015 and np.max(np.abs(v)) < .003:
+            now = link.recent_pose()
+            if d2 is not None and now is not None and d2['stamp'] != d['stamp']:
+                # B's camera may lose it close up; while it sees it, watch it (median of 3 frames)
+                dp, ang = pg.drift(T_p0, now)
+                off = dp - st['slide']
+                # tight only while the fingertips pass the face (they could land on it); once beside the plate the
+                # closing jaw centres it anyway
+                room = a.abort_jaw_m if -.003 <= tip_gap(q, dp[2]) <= .005 else a.abort_insert_m
+                if abs(off[1]) > room:
+                    return f'plate moved {abs(off[1]) * 1000:.0f} mm across the jaw while going in (arm B camera)'
+                if abs(off[0]) > a.abort_insert_m or abs(off[2]) > a.max_dz or ang > a.abort_deg:
+                    return (f'plate moved {abs(off[0]) * 1000:.0f} mm along, {abs(off[2]) * 1000:.0f} mm in depth, '
+                            f'{ang:.0f} deg while going in (arm B camera)')
+            if t >= dur and np.max(np.abs(curve(dur) + st['dq'] - q)) < .0015 and np.max(np.abs(v)) < .003:
                 return 'in'
             return None
 
         res, q = self.c.servo(goal_fn, done_fn, vmax=a.approach_vmax, amax=a.follow_amax, kp=6.,
                               fk=self.model.fk, max_time=dur + 8., lower=self.model.lower, upper=self.model.upper)
-        return res, (G if res == 'in' else None)
+        return res, (self.tcp_world(q) if res == 'in' else None)
 
     def back_out(self, gap):
         """Straight back along the gripper axis by `gap` (m)."""
@@ -1150,6 +1255,8 @@ class Handover:
             self.c.set_start(q, g)
             self.c.acquire()
             self.c.open_jaw(1.0, a.gripper_speed)
+            if 'missed the plate' in str(e) and self.retry_ref is None:
+                raise MissedPlate('closed next to the plate; the jaw is open again')
             raise RuntimeError('grasp failed; the jaw is open again. Nothing was taken.')
 
     # ------------------------------------------------------------------ overview camera
@@ -1293,34 +1400,66 @@ class Handover:
             raise RuntimeError('show move not safe: ' + '; '.join(problems))
         return traj, best[2], best[3], np.degrees(best[0])
 
-    def measure_overview(self, T_tool0_top, frames, label='overview camera'):
-        """Plate pose in the gripper from a camera's point clouds (world; arm B still, bottom face to the camera).
-        Returns (a_tool, c_tool, dz, tilt deg, round-end margin, info) or raises."""
+    def grip_fit(self, T_tool0_top, frames, label):
+        """Plate pose in the gripper from one set of a camera's point clouds (world; arm B still, bottom face to the
+        camera). Returns (T_tool0_top measured, round-end margin, fit, camera distance m) or raises."""
         q, _ = self.c.snapshot('arm_b')
         T_w_tool0 = self.tcp_world(q) @ np.linalg.inv(self.T_tool0_tcp)
         T_pred = pg.bottom_frame(T_w_tool0 @ T_tool0_top)
         c0 = T_pred[:3, 3]
         P = np.vstack([pts[np.linalg.norm(pts - c0, axis=1) < .12] for pts, _ in frames])
-        P = pg.voxel(P, .003, mean=True)  # several frames averaged per 3 mm cell
+        P = pg.voxel(P, .003, mean=True)  # the frames averaged per 3 mm cell
         dist = float(np.linalg.norm(frames[0][1] - c0))
         if len(P) < 150:
             raise RuntimeError(f'{label} sees only {len(P)} points around the plate ({dist:.2f} m away)')
-        T_b, q, margin = pg.fit_both_ways(P, T_pred, self.poly)
+        T_b, q, margin = pg.fit_grip(P, T_pred, self.poly)
         if T_b is None:
             raise RuntimeError(f'{label}: no plate outline ({q})')
         if q['fit'] < self.a.min_overview_fit:
             raise RuntimeError(f'{label}: outline fit only {q["fit"]:.2f}')
-        T_tool0_meas = np.linalg.inv(T_w_tool0) @ pg.top_from_bottom(T_b)
-        a_t, c_t, dz, tilt = pg.tool_plate(T_tool0_meas, self.T_tool0_tcp, self.a.insertion)
-        shift = np.linalg.norm(T_b[:3, 3] - T_pred[:3, 3])
-        info = (f'{label} {dist:.2f} m away, {len(frames)} frames, fit {q["fit"]:.2f}, round end margin '
-                f'{margin:.2f}, {shift * 1000:.0f} mm from the wrist estimate')
-        return a_t, c_t, dz, tilt, margin, info
+        return np.linalg.inv(T_w_tool0) @ pg.top_from_bottom(T_b), margin, q['fit'], dist
+
+    def measure_grip(self, T_est, topic, label, need=3, most=8):
+        """Where the plate really sits in the gripper, measured again and again while arm B holds it in front of
+        `topic`'s camera, until `need` measurements agree (--grip-spread-mm). Each one is printed and published on
+        /handover/grip_error (JSON: centre of the plate from the gripper centre). Returns a dict or raises."""
+        a = self.a
+        grips, seen, why, r = [], None, '', None
+        x_jaw = self.T_tool0_tcp[:3, 0]
+        y_len = self.T_tool0_tcp[:3, 1]
+        for k in range(most):
+            try:
+                T, margin, fit, dist = self.grip_fit(T_est, self.camera_frames(topic, 2), label)
+            except RuntimeError as e:
+                why = str(e)
+                say(f'  {k + 1}: {why}')
+                continue
+            grips.append((T, margin))
+            seen = (fit, dist)
+            off = (T[:3, 3] - self.T_tool0_tcp[:3, 3]) * 1000
+            say(f'  {k + 1}: plate centre {off @ x_jaw:+.1f} mm across the jaw, {off @ y_len:+.1f} mm along the plate '
+                f'from the gripper centre (fit {fit:.2f})')
+            self.link.grip_pub.publish(String(data=json.dumps(
+                {'stage': 'measuring', 'camera': label, 'n': k + 1, 'across_mm': round(float(off @ x_jaw), 1),
+                 'along_mm': round(float(off @ y_len), 1), 'fit': round(fit, 2)})))
+            r = pg.settle_grips(grips, need)
+            if r is not None and r[2] <= a.grip_spread_mm / 1000 and r[3] <= 3.:
+                break
+        if r is None:
+            raise RuntimeError(f'{label}: only {len(grips)} usable measurements ({why or "they disagree on the round end"})')
+        T, margin, spread, spread_deg, n = r
+        if spread > 2 * a.grip_spread_mm / 1000 or spread_deg > 6.:
+            raise RuntimeError(f'{label}: the measurements scatter by {spread * 1000:.1f} mm / {spread_deg:.0f} deg')
+        a_t, c_t, dz, tilt = pg.tool_plate(T, self.T_tool0_tcp)
+        info = (f'{label} {seen[1]:.2f} m away, {n} measurements within {spread * 1000:.1f} mm, fit {seen[0]:.2f}, '
+                f'round end margin {margin:.2f}, {np.linalg.norm(T[:3, 3] - T_est[:3, 3]) * 1000:.0f} mm from the '
+                'wrist estimate')
+        return {'T': T, 'a': a_t, 'c': c_t, 'dz': dz, 'tilt': tilt, 'margin': margin, 'info': info}
 
     def grip_with_arm_a_at_engine(self, T_est):
         """Arm A took the seat picture and went back to its start pose; it comes back next to the engine to look. Arm B brings the plate to the edge of
         the engine zone, bottom face towards arm A's camera, and arm A only turns its camera to it (a short move,
-        it stays where it is). Returns the measure_overview tuple, or raises."""
+        it stays where it is). Returns the measure_grip dict, or raises."""
         a = self.a
         if self.seat_job is not None and not self.seat_job_state().get('captured'):
             say('  waiting until arm A has taken the seat picture...')
@@ -1363,7 +1502,7 @@ class Handover:
         say(f'Arm A turns its camera from the seat to the grip ({info}).')
         self.a_move(traj_a)
         self.link.spin(1.0)
-        return self.measure_overview(T_est, self.camera_frames(RAW_A, a.overview_views), "arm A's camera")
+        return self.measure_grip(T_est, RAW_A, "arm A's camera")
 
     # ------------------------------------------------------------------ 6. in the hand
     def measure_in_hand(self, d_ready, G):
@@ -1376,7 +1515,7 @@ class Handover:
         a_pred[2] = 0
         a_pred /= np.linalg.norm(a_pred)
         c_pred = np.array([T_tool0_p[0, 3], T_tool0_p[1, 3], 0.])
-        dz_pred = T_tool0_p[2, 3] - (self.T_tool0_tcp[2, 3] - a.insertion)
+        dz_pred = T_tool0_p[2, 3] - (self.T_tool0_tcp[2, 3] - pg.TABLE_INSERTION)
         link.start_clouds()
         link.spin(a.measure_s)
         msgs = link.stop_clouds()
@@ -1397,9 +1536,8 @@ class Handover:
             f'round end {np.degrees(np.arctan2(a_pred[1], a_pred[0])):+.0f} deg '
             f'({"checked" if d_ready.get("d_checked") else "NOT checked"} by the free end, margin {d_ready.get("d_margin", 0):.2f}), '
             f'face {dz_pred * 1000:+.1f} mm')
+        tilt = None if m is None else round(m['tilt_deg'], 1)
         if m is not None:
-            if m['tilt_deg'] > a.max_hand_tilt:
-                raise RuntimeError(f'cover tilted {m["tilt_deg"]:.0f} deg in the gripper (> {a.max_hand_tilt}): not placing')
             if abs(m['jaw_offset_mm']) > 10 or np.linalg.norm(m['c_tool_m'][:2] - c_pred[:2]) > 0.02:
                 info.append('camera view disagrees with the prediction: using the prediction')
                 m = None
@@ -1412,8 +1550,53 @@ class Handover:
                 info.append('round end unclear in the gripper view: using the tracker\'s')
             c_use, dz_use, src = m['c_tool_m'], m['dz_m'], f'seen in the gripper ({m["n"]} views)'
         return {'a_tool': [round(float(v), 6) for v in a_use], 'c_tool_m': [round(float(v), 6) for v in c_use],
-                'dz_m': round(float(dz_use), 5), 'time': time.time(), 'source': 'handover',
+                'dz_m': round(float(dz_use), 5), 'time': time.time(), 'source': 'handover', 'tilt_deg': tilt,
                 'info': src + ('; ' + '; '.join(info) if info else '')}
+
+    def final_grip(self, hand, m):
+        """The grip used for the place: the second camera's (m, from measure_grip) if there is one, checked against
+        the wrist camera's; else the wrist camera's. The grab was only rough, so an off-centre or tilted plate is
+        normal here: it is measured and the place planner moves (and tilts) the gripper to make up for it."""
+        a = self.a
+        if m is None:
+            if (hand.get('tilt_deg') or 0.) > a.max_wrist_tilt:
+                raise RuntimeError(f'cover tilted {hand["tilt_deg"]:.0f} deg in the gripper and only the wrist camera '
+                                   'saw it: not placing')
+            return {**hand, 'n_tool': [0., 0., -1.], 'time': time.time(),
+                    'z_face_m': round(float(self.T_tool0_tcp[2, 3] - pg.TABLE_INSERTION + hand['dz_m']), 5)}
+        dc = float(np.linalg.norm(m['c'][:2] - np.array(hand['c_tool_m'][:2])))
+        say(f'  second camera: centre x {m["c"][0] * 1000:+.1f} y {m["c"][1] * 1000:+.1f} mm, round end '
+            f'{np.degrees(np.arctan2(m["a"][1], m["a"][0])):+.0f} deg, face {m["dz"] * 1000:+.1f} mm vs a table grasp, '
+            f'tilt {m["tilt"]:.1f} deg ({m["info"]})')
+        if m['tilt'] > a.max_hand_tilt:
+            raise RuntimeError(f'cover tilted {m["tilt"]:.0f} deg in the gripper (> {a.max_hand_tilt:.0f}): not placing')
+        if dc > a.max_disagree:
+            raise RuntimeError(f'second camera and wrist camera disagree by {dc * 1000:.0f} mm about where the '
+                               'cover sits in the gripper: not placing')
+        dz, note = m['dz'], ''
+        if abs(dz - hand['dz_m']) > .004:  # depth is each camera's weak direction: take the higher release
+            dz = max(dz, hand['dz_m'])
+            note = f'; depth: cameras differ by {abs(m["dz"] - hand["dz_m"]) * 1000:.0f} mm, using the higher release'
+        return {**hand, 'a_tool': [round(float(v), 6) for v in m['a']],
+                'c_tool_m': [round(float(v), 6) for v in m['c']], 'dz_m': round(float(dz), 5),
+                'n_tool': [round(float(v), 6) for v in m['T'][:3, 2]], 'tilt_deg': round(m['tilt'], 1),
+                'z_face_m': round(float(self.T_tool0_tcp[2, 3] - pg.TABLE_INSERTION + dz), 5),
+                'time': time.time(), 'info': m['info'] + note}
+
+    def place_error(self, T_w_tcp, hand, seat, stage):
+        """Offset between the plate's centre and the seat's centre for a gripper pose (world), from the measured
+        grip. Printed and published on /handover/grip_error. Returns (x mm, y mm, height mm, yaw deg, tilt deg)."""
+        T_tool0_top = pg.tool0_top_frame(hand['a_tool'], hand['c_tool_m'], hand['dz_m'], self.T_tool0_tcp)
+        if 'n_tool' in hand:
+            T_tool0_top[:3, :3] = pg.frame_with_normal(hand['a_tool'], hand['n_tool'])
+        T_seat = pg.make_T(Rotation.from_quat(seat['rotation_xyzw']).as_matrix(), np.array(seat['translation'], float))
+        e = pg.place_error(T_seat, T_w_tcp @ np.linalg.inv(self.T_tool0_tcp) @ T_tool0_top)
+        say(f'  {stage}: plate centre vs seat centre x {e[0]:+.1f} y {e[1]:+.1f} mm, turned {e[3]:+.1f} deg, '
+            f'tilted {e[4]:.1f} deg')
+        self.link.grip_pub.publish(String(data=json.dumps(
+            {'stage': stage, 'x_mm': round(e[0], 1), 'y_mm': round(e[1], 1), 'height_mm': round(e[2], 1),
+             'yaw_deg': round(e[3], 1), 'tilt_deg': round(e[4], 1)})))
+        return e
 
     def check_hand(self, hand):
         if abs(hand['dz_m']) > self.a.max_dz:
@@ -1650,6 +1833,12 @@ def main():
                    help='0-1: share of each new plate position used (lower = smoother, slower)')
     p.add_argument('--hold-s', type=float, default=.8,
                    help='tracker gap shorter than this: keep going to the last goal instead of braking (s)')
+    p.add_argument('--lock-after', type=float, default=.5,
+                   help='follow: plate still this long -> arm B goes to its averaged pose and stays there (s)')
+    p.add_argument('--lock-mm', type=float, default=10., help='... until the plate moves more than this')
+    p.add_argument('--lock-deg', type=float, default=8.)
+    p.add_argument('--retarget-mm', type=float, default=4., help='approach: new goal only if the averaged plate pose '
+                                                                 'is this far from the current one')
     p.add_argument('--follow-mps', type=float, default=.12, help='TCP speed cap while following (m/s)')
     p.add_argument('--follow-vmax', type=float, default=.35, help='joint speed cap (rad/s)')
     p.add_argument('--follow-amax', type=float, default=.8)
@@ -1663,23 +1852,31 @@ def main():
     p.add_argument('--max-wrist-z', type=float, default=.85)
     p.add_argument('--frame-margin', type=float, default=.03,
                    help='closest any arm part may get to the overhead frame beams (m, box check from the URDF)')
-    p.add_argument('--grasp-fit', type=float, default=.7, help='tracker outline fit needed to grasp')
+    p.add_argument('--grasp-fit', type=float, default=.6, help='tracker outline fit needed to grasp')
     # approach + grasp
     p.add_argument('--pre-gap', type=float, default=.06)
     p.add_argument('--approach-mps', type=float, default=.05)
     p.add_argument('--approach-vmax', type=float, default=.2)
     p.add_argument('--insert-mps', type=float, default=.025)
     p.add_argument('--abort-move-m', type=float, default=.015, help='plate moves more during the approach -> follow again')
-    p.add_argument('--abort-insert-m', type=float, default=.010)
+    p.add_argument('--abort-deg', type=float, default=10., help='the same for turning, approach and insertion')
+    p.add_argument('--abort-insert-m', type=float, default=.015, help='plate moves more along its length while going '
+                   'in -> back out (arm A measures afterwards where it was grabbed)')
+    p.add_argument('--slide-in-m', type=float, default=.010, help='going in: follow the plate sideways up to this far, '
+                   'until the fingertips reach it')
+    p.add_argument('--abort-jaw-m', type=float, default=.004, help='while the fingertips pass the face: plate more '
+                   'than this off across the jaw -> back out (the open jaw has only ~5 mm on each side)')
     p.add_argument('--grasp-offset', type=float, default=.015, help='grasp this far from the centre, away from the hand')
-    p.add_argument('--insertion', type=float, default=.007, help='fingertips below the face (same as the table pick)')
+    p.add_argument('--insertion', type=float, default=pg.GRASP_INSERTION,
+                   help='TCP below the plate face, m (the fingertips reach 18.75 mm past the TCP). -0.0058 = as deep as '
+                        'the table pick; default 0; was 0.007, which put the fingertips ~13 mm out below the plate')
     p.add_argument('--max-opening', type=float, default=.080)
     # jaw values measured on the cover by Chaewon (tasks.full_grasp / tasks.pick_and_place)
     p.add_argument('--close-target', type=float, default=.82)
     p.add_argument('--contact-window', type=float, nargs=2, default=[.83, .90])
     p.add_argument('--gripper-speed', type=float, default=.1)
     p.add_argument('--streamlined', action='store_true',
-                   help='like tasks.full_grasp --streamlined: type START once; then search moves, follow, approach '
+                   help='like tasks.full_grasp --streamlined: press Enter once; then search moves, follow, approach '
                         'and close run without Enter. "Let go" + Enter after the close still applies.')
     p.add_argument('--follow-drop', type=float, default=.10,
                    help='plate held too high: arm B still follows, up to this far (m) below the usual pose to keep '
@@ -1690,7 +1887,11 @@ def main():
     p.add_argument('--ignore-r', type=float, default=.10, help='radius around each --ignore-xy (m)')
     p.add_argument('--release-wait', type=float, default=0., help='s to wait for you to let go instead of Enter')
     p.add_argument('--measure-s', type=float, default=4.)
-    p.add_argument('--max-hand-tilt', type=float, default=8.)
+    p.add_argument('--max-hand-tilt', type=float, default=10., help='cover tilted more than this in the gripper (deg, '
+                   'second camera) -> not placing. Less is made up for by tilting the gripper')
+    p.add_argument('--max-wrist-tilt', type=float, default=8., help='the same when only the wrist camera measured it')
+    p.add_argument('--grip-spread-mm', type=float, default=3., help="arm A's repeated grip measurements must agree")
+    p.add_argument('--max-plan-error-mm', type=float, default=3., help='planned plate centre vs seat centre')
     p.add_argument('--max-dz', type=float, default=.008)
     p.add_argument('--grip-check', choices=['arm_a', 'overview', 'wrist'], default='arm_a',
                    help="second look at the grip: arm A's camera from over the engine (else overview), overview only, "
@@ -1716,11 +1917,11 @@ def main():
     p.add_argument('--arm-gap', type=float, default=.05, help='closest the two arms (collision boxes) may come (m)')
     p.add_argument('--velocity-a', type=float, default=.4, help='arm A joint speed (rad/s)')
     p.add_argument('--present-h', type=float, default=.30, help='plate height above the table for the grip check (m)')
-    p.add_argument('--overview-views', type=int, default=5, help='overview clouds averaged at the show pose')
     p.add_argument('--show-dist', type=float, default=.8, help='plate at most this far from the overview camera (m)')
     p.add_argument('--show-h', type=float, default=.30, help='plate at least this high above the table (m)')
     p.add_argument('--min-overview-fit', type=float, default=.5)
-    p.add_argument('--max-disagree', type=float, default=.015, help='overview vs wrist grip estimate (m)')
+    p.add_argument('--max-disagree', type=float, default=.030, help='second camera vs wrist camera grip estimate (m); '
+                   'the second camera is the one used')
     # place
     p.add_argument('--velocity', type=float, default=.5)
     p.add_argument('--acceleration', type=float, default=.80)
@@ -1811,10 +2012,10 @@ def main():
         on_table = bool(cover and cover.get('height_mm', 99) < ON_TABLE_MM) and not a.hand
         if a.hand and cover:
             say(f'--hand: ignoring the cover-like thing on the table at x {cover["xy_mm"][0]:.0f} y {cover["xy_mm"][1]:.0f} mm.')
-        e = scene['engine']['xy_mm']
+        engine_xy = scene['engine']['xy_mm']  # (not 'e': 'except ... as e' would delete it)
         if a.table_scan:
             from tasks.table_lock import inside
-            if len(e) != 2 or not inside(np.asarray(e, float) / 1000):
+            if len(engine_xy) != 2 or not inside(np.asarray(engine_xy, float) / 1000):
                 raise SystemExit('Invalid engine location in overview')
         # Safety: the overview can take a person (arm + hand + plate seen from above) for the engine; arm A then
         # goes "above the engine", i.e. to your hand (12/11 00:52: engine x 1220 y 618, really ~x 895 y 1162).
@@ -1822,13 +2023,13 @@ def main():
         last = (yaml.safe_load(open(CAL)) or {}).get('place_fixture') if os.path.exists(CAL) else None
         if last and not a.cam_check:
             lx, ly = np.array(last['translation'][:2]) * 1000
-            off = float(np.hypot(e[0] - lx, e[1] - ly))
+            off = float(np.hypot(engine_xy[0] - lx, engine_xy[1] - ly))
             if off > a.engine_max_move * 1000 and not a.engine_moved:
                 # Arm A goes wherever the overview puts the engine. If that is a person or an arm reaching in (12/11:
                 # 'engine' at x 1220 y 618, really ~x 895 y 1162), arm A would go there: so a big move is confirmed
                 # by you (look at the picture), not silently accepted. --engine-moved skips the question.
-                say(f'\nCHECK: the overview puts the engine at x {e[0]:.0f} y {e[1]:.0f} mm, {off:.0f} mm from where the '
-                    f'seat was last matched (x {lx:.0f} y {ly:.0f}). Look at '
+                say(f'\nCHECK: the overview puts the engine at x {engine_xy[0]:.0f} y {engine_xy[1]:.0f} mm, {off:.0f} mm '
+                    f'from where the seat was last matched (x {lx:.0f} y {ly:.0f}). Look at '
                     f'{os.path.join(scene.get("folder", "calibration/captures"), "scene.jpg")}: is the ORANGE part '
                     'the engine (not a person or arm)? Arm A will take the new seat picture there.')
                 if not a.execute:
@@ -1840,10 +2041,11 @@ def main():
             say('Table mode. Cover seen by the overview: straight to it. Not seen: arm B searches with its wrist '
             'camera while arm A measures the seat. No hand fallback.')
         elif on_table:
-            say(f'Engine at x {e[0]:.0f} y {e[1]:.0f} mm; the cover is ON THE TABLE at x {cover["xy_mm"][0]:.0f} '
+            say(f'Engine at x {engine_xy[0]:.0f} y {engine_xy[1]:.0f} mm; the cover is ON THE TABLE at x {cover["xy_mm"][0]:.0f} '
                 f'y {cover["xy_mm"][1]:.0f} mm -> table pick by arm B, seat picture by arm A at the same time.')
         else:
-            say(f'Engine at x {e[0]:.0f} y {e[1]:.0f} mm; no cover on the table -> it must be in someone\'s hand.')
+            say(f'Engine at x {engine_xy[0]:.0f} y {engine_xy[1]:.0f} mm; no cover on the table -> it must be in '
+                'someone\'s hand.')
 
         # 2. seat
         if not a.table_scan:
@@ -1851,28 +2053,36 @@ def main():
                 'its own; then arm A comes back and measures the grip.')
         seat = (yaml.safe_load(open(CAL)) or {}).get('place_fixture')
         if not seat:
-            seat = {'translation': [e[0] / 1000, e[1] / 1000, a.table_z + .10]}  # rough, until arm A matches it
+            seat = {'translation': [engine_xy[0] / 1000, engine_xy[1] / 1000, a.table_z + .10]}  # rough, until arm A matches it
 
         ho = Handover(a, link, model, planner, limits)
         c = ho.controller(cfg)
         q_now, _ = c.snapshot('arm_b')
         ho.out_dir = out_dir
-        ho.seat_xy = np.array(e, float) / 1000
+        ho.seat_xy = np.array(engine_xy, float) / 1000
         ho.seat_z = float(seat['translation'][2])
         if a.cam_check:
             cam_check(ho, a, node, link, cover, py)
             return
         if on_table or a.table_scan:
-            table_pick(ho, a, node, link, cover, e, out_dir, py)
+            table_pick(ho, a, node, link, cover, engine_xy, out_dir, py)
             return
+        old = []
+        if link.msg is not None and link.msg.get('v', 1) < 2:
+            old.append('the plate tracker')
+        if node.count_publishers('/place/features') == 0:
+            old.append('the place planner')
+        if old:
+            raise SystemExit('Still running old code: ' + ' and '.join(old) + '. In that terminal: Ctrl+C, then start it '
+                             'again (after git pull). Then run this again.')
         if a.execute:  # from here the place planner treats the cover as handed over (no table views, nothing learned)
             ho.alive()
         if a.streamlined:
-            say('\nSTREAMLINED: START lets arm A take the seat picture (it then goes back to its start pose), and arm B '
+            say('\nSTREAMLINED: Enter lets arm A take the seat picture (it then goes back to its start pose), and arm B '
                 'search for you, follow the plate, come in and close WITHOUT more '
                 'Enter prompts (Enter during follow/approach still stops it). After the close you still confirm '
                 'that you let go. Hold the plate up now, top face to the robot, by one END. Hand on the E-stop.')
-            gate(node, 'START')
+            gate(node, '')
         # Arm A first, alone: seat picture, then it waits above the engine for the grip check. Arm B never
         # follows while arm A moves (the paired stream is where the stale-feedback stops happened).
         if a.execute and not a.skip_seat:
@@ -2070,7 +2280,7 @@ def main():
             f'Hold still {a.still_s:.0f} s and it comes to take it. Enter stops the arm.')
         if not a.streamlined:
             gate(node, '')
-        searches = 0
+        searches = misses = refused = 0
         while True:
             res, q = ho.follow()
             say(f'Follow ended: {res}.')
@@ -2086,6 +2296,12 @@ def main():
                 continue
             res, d_ready = ho.approach()
             say(f'Approach: {res}.')
+            if res.startswith('cannot come in'):
+                refused += 1
+                if refused >= 5:
+                    raise SystemExit('Arm B cannot come in from there (see the reason above). Nothing was taken. Hold '
+                                     'the plate somewhere else or flatter, then run again.')
+                link.spin(2.)  # give the person time to change how they hold it
             if ho.retry_ref is not None and res != 'ready':
                 raise SystemExit(f'Alternate approach stopped ({res}). Inspect before any further movement.')
             if res == 'abort':
@@ -2102,7 +2318,15 @@ def main():
                 if res == 'abort':
                     raise SystemExit('Stopped. Nothing was taken.')
                 continue
-            g = ho.close()
+            try:
+                g = ho.close()
+            except MissedPlate as e:
+                misses += 1
+                ho.back_out(.06)
+                if misses >= 3:
+                    raise SystemExit(f'Missed the plate {misses} times. Stopped; the jaw is open.')
+                say(f'{e}. Backed out; trying again ({misses}/3). Keep holding it.')
+                continue
             holding = True
             say(f'Closed on the plate (jaw {g:.3f}).')
             break
@@ -2122,11 +2346,11 @@ def main():
         ho.back_out(.08)
 
         # 6b. measure the grip with a second camera: arm A's (close), else the overview's
-        T_est = pg.tool0_top_frame(hand['a_tool'], hand['c_tool_m'], hand['dz_m'], ho.T_tool0_tcp, a.insertion)
+        T_est = pg.tool0_top_frame(hand['a_tool'], hand['c_tool_m'], hand['dz_m'], ho.T_tool0_tcp)
         modes = {'arm_a': ['arm_a', 'overview'], 'overview': ['overview'], 'wrist': []}[a.grip_check]
         if 'arm_a' in modes:
             # arm A is over the engine: it looks at the grip from there (arm B brings the plate to the zone's edge)
-            if ho.seat_job is not None:
+            if ho.seat_xy is not None:
                 modes[modes.index('arm_a')] = 'arm_a_engine'
             else:
                 modes.remove('arm_a')
@@ -2149,7 +2373,7 @@ def main():
                         f'gripper {ang:.0f} deg off the camera direction.')
                     ho.move_traj(traj)
                     link.spin(1.0)
-                    measured = ho.measure_overview(T_est, ho.overview_frames(a.overview_views))
+                    measured = ho.measure_grip(T_est, a.overview_topic, 'overview camera')
                 break
             except RuntimeError as e:
                 if 'not placing' in str(e) or a.require_overview:
@@ -2157,23 +2381,11 @@ def main():
                 say(f'  grip check with {mode} failed ({e})')
                 pass
         if measured is None and modes:
-            say('  using the wrist camera estimate only')
-        if measured is not None:
-            a_o, c_o, dz_o, tilt_o, margin, info = measured
-            say(f'  second camera: centre x {c_o[0] * 1000:+.1f} y {c_o[1] * 1000:+.1f} mm, round end '
-                f'{np.degrees(np.arctan2(a_o[1], a_o[0])):+.0f} deg, face {dz_o * 1000:+.1f} mm vs a table grasp, '
-                f'tilt {tilt_o:.1f} deg ({info})')
-            dc = float(np.linalg.norm(c_o[:2] - np.array(hand['c_tool_m'][:2])))
-            if tilt_o > a.max_hand_tilt:
-                raise RuntimeError(f'cover tilted {tilt_o:.0f} deg in the gripper (> {a.max_hand_tilt}): not placing')
-            if dc > a.max_disagree:
-                raise RuntimeError(f'second camera and wrist camera disagree by {dc * 1000:.0f} mm about where the '
-                                   'cover sits in the gripper: not placing')
-            a_use = a_o if margin >= .08 else np.array(hand['a_tool'])
-            hand.update({'a_tool': [round(float(v), 6) for v in a_use],
-                         'c_tool_m': [round(float(v), 6) for v in c_o], 'dz_m': round(float(dz_o), 5),
-                         'time': time.time(),
-                         'info': info + ('' if margin >= .08 else '; round end from the wrist camera')})
+            say('No second camera measured the grip: only the wrist camera estimate is left (less accurate after a rough '
+                'grab). Enter = place with it anyway; anything else stops with the plate in the gripper.')
+            ho.alive(600.)
+            gate(node, '')
+        hand = ho.final_grip(hand, measured)
         ho.check_hand(hand)
         if ho.seat_job is not None:
             say('Waiting for arm A\'s seat match...')
@@ -2185,8 +2397,8 @@ def main():
             if not sj.get('ok') or not seat:
                 raise SystemExit('No good seat match: the plate stays in the gripper (python -u -m tasks.open_gripper, '
                                  'hold it). Check ' + str(sj.get('folder')))
-            gap = float(np.hypot(*(np.array(e) - np.array(seat['translation'][:2]) * 1000)))
-            if gap > 150:
+            gap = float(np.hypot(*(np.array(engine_xy) - np.array(seat['translation'][:2]) * 1000)))
+            if gap > 200:  # same limit as the table pick: correct matches gave up to 158 mm (12/18)
                 raise SystemExit(f'The matched seat is {gap:.0f} mm from the engine: the plate stays in the gripper.')
             ho.seat_xy = np.array(seat['translation'][:2])
         elif a.execute and not a.skip_seat:
@@ -2207,6 +2419,35 @@ def main():
         if place is None or place.header.frame_id != 'arm_b_base' or len(place.poses) != 3:
             raise SystemExit('No place decided. The plate stays in the gripper: python -u -m tasks.open_gripper '
                              'to let it go (hold it).')
+
+        # Does the planner's target really put the measured plate centre on the seat? (its deliberate --offset-mm /
+        # --yaw-offset-deg are allowed for) A stale grip or seat must not get as far as the engine.
+        T_place = ho.T_wb @ pose_to_T(place.poses[1])
+        err = ho.place_error(T_place, hand, seat, 'planned place')
+        try:
+            lp = yaml.safe_load(open('calibration/last_place.yaml')) or {}
+        except OSError:
+            lp = {}
+        off, yaw0 = lp.get('offset_mm', [0., 0.]), lp.get('yaw_offset_deg', 0.)
+        miss = float(np.hypot(err[0] - off[0], err[1] - off[1]))
+        with open(out_dir / 'grip.yaml', 'w') as f:  # to fit the remaining offset from several runs later
+            yaml.safe_dump({'grip': hand, 'planned_error': [round(float(v), 2) for v in err], 'offset_mm': off,
+                            'yaw_offset_deg': yaw0}, f, sort_keys=False)
+        if miss > a.max_plan_error_mm or abs(err[3] - yaw0) > 5. or err[4] > 5.:
+            raise SystemExit(f'The planned place would be {miss:.0f} mm / {err[3] - yaw0:+.0f} deg off the seat, tilted '
+                             f'{err[4]:.0f} deg (allowed: {a.max_plan_error_mm:.0f} mm, 5 deg, 5 deg). Restart the place '
+                             'planner. The plate stays in the gripper: python -u -m tasks.open_gripper (hold it).')
+        if any(off) or yaw0:
+            say(f'  (on purpose: --offset-mm {off[0]:+.1f} {off[1]:+.1f}, --yaw-offset-deg {yaw0:+.1f} of the place planner)')
+        n_seat = Rotation.from_quat(seat['rotation_xyzw']).as_matrix()[:, 2]
+        lean = float(np.degrees(np.arccos(np.clip(-T_place[:3, 2] @ n_seat, -1, 1))))
+        if lean > 3.:
+            say(f'  The gripper goes in tilted by {lean:.0f} deg to put the cover down flat: nothing checks it against the '
+                'engine, so look whether it clears.')
+        if (not a.streamlined or lean > 5.) and a.grip_check != 'wrist':
+            say('Next: arm B places it there. Step back from the robot.')
+            ho.alive(600.)
+            gate(node, '')
 
         # 7. carry, place
         q_lift, g = c.snapshot('arm_b')
@@ -2261,6 +2502,10 @@ def main():
             c.move(*carry)
         q_end = pc[1][0](pc[1][1])
         c.set_start(q_end, g)
+        try:
+            ho.place_error(ho.tcp_world(c.snapshot('arm_b')[0]), hand, seat, 'before release')
+        except RuntimeError as e:  # only a report: never stop here with the plate over the seat
+            say(f'  (no reading before the release: {e})')
         c.acquire()
         g = c.open_jaw(1.0, a.gripper_speed)
         holding = False

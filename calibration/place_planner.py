@@ -67,6 +67,51 @@ def rot_deg(Ra, Rb):
     return float(np.degrees(np.arccos(np.clip((np.trace(Ra.T @ Rb) - 1) / 2, -1, 1))))
 
 
+TILT_DEAD_DEG = 2.0       # a measured in-hand tilt smaller than this is camera noise
+FINGER_MARGIN_MM = 3.0    # a grasp this much deeper than the table pick still clears the engine (TCP 16-21 mm above
+                          # the table placed cleanly, 10 mm hit it, 12/18; the table pick is 19)
+
+
+def level_in_hand(n_tool, x_jaw, dead_deg=TILT_DEAD_DEG):
+    """Turn of the tool (3x3, to be applied in the tool0 frame) that makes a plate whose top normal is n_tool in
+    tool0 lie as if it were held flat (normal = tool -z), and the angle (deg). Only the turn about the jaw axis: flat
+    fingers hold the plate square the other way, so a tilt measured there is noise."""
+    x = np.asarray(x_jaw, float) / np.linalg.norm(x_jaw)
+    n = np.asarray(n_tool, float)
+    n = n - (n @ x) * x
+    n /= np.linalg.norm(n)
+    up = np.array([0.0, 0.0, -1.0])
+    t = float(np.arctan2(x @ np.cross(n, up), n @ up))
+    if abs(np.degrees(t)) < dead_deg:
+        return np.eye(3), 0.0
+    K = np.array([[0, -x[2], x[1]], [x[2], 0, -x[0]], [-x[1], x[0], 0]])
+    return np.eye(3) + np.sin(t) * K + (1 - np.cos(t)) * K @ K, float(np.degrees(t))
+
+
+def handover_place(R, z_tool, c_tool, z_face, n_tool, x_jaw):
+    """Tool0 pose in the seat frame that puts the MEASURED centre of the plate's top face over the seat origin.
+    R, z_tool: tool0 orientation and height for a plate held flat. Uses the whole 3D centre: the taught tool is
+    1.1 deg off the seat normal, so leaving out the ~148 mm from tool0 to the plate shifts it 2.9 mm (the table pick
+    does; --hand-offset-mm 3.0 1.4 makes up for it there). Returns (T, levelling angle deg)."""
+    Q, tilt = level_in_hand(n_tool, x_jaw)
+    c = np.array([c_tool[0], c_tool[1], z_face])
+    Rn = R @ Q
+    height = z_tool + (R @ c)[2]
+    return cc.make_T(Rn, np.array([0.0, 0.0, height]) - Rn @ c), tilt
+
+
+# corners of the open fingertips in the TCP frame (2F-85: 85 mm open, 22 mm wide pads, mesh tip 18.75 mm past the TCP)
+FINGERTIPS = np.array([[x, y, 0.01875, 1.0] for x in (-0.0425, 0.0425) for y in (-0.011, 0.011)]).T
+
+
+def finger_raise(T_place, T_taught, T_tool0_tcp, margin_mm=FINGER_MARGIN_MM):
+    """How much higher (m) to release so that no fingertip gets more than margin_mm lower over the seat than in the
+    taught place (a table pick): a plate grabbed deeper in the gripper, or tilted, has the fingertips further below it.
+    Poses are tool0 in the seat frame."""
+    low = [(T @ T_tool0_tcp @ FINGERTIPS)[2].min() for T in (T_place, T_taught)]
+    return max(0.0, low[1] - margin_mm / 1000 - low[0])
+
+
 def learn_camera_bias(R_look, c_look, R_grasp, c_grasp):
     """Wrist-camera centre bias, learned automatically.
 
@@ -144,6 +189,7 @@ class AutoFlip:
         self.before, self.after, self.closed_at, self.slide_done, self.tcp_x = [], [], None, True, None
         self.R_close = None
         self.rejected = 0
+        self.raise_m = 0.0  # handover: release this much higher (finger_raise)
 
     def on_joints(self, names_positions):
         if self.jaw_name in names_positions:
@@ -221,6 +267,7 @@ class AutoFlip:
             if saved and saved.get("source") == "handover" and time.time() - saved["time"] < 600:
                 self.hand = {"a": np.array(saved["a_tool"]), "c": np.array(saved["c_tool_m"]),
                              "dz": float(saved.get("dz_m", 0.0)), "source": "handover",
+                             "n": saved.get("n_tool"), "z_face": saved.get("z_face_m"),
                              "info": "handover: " + saved["info"]}
                 self.slide_done = True
                 return
@@ -337,6 +384,7 @@ class AutoFlip:
         self.update()
         if self.hand is None:
             return None, self.info
+        self.raise_m = 0.0
         Tf = cc.inv_T(T_world_fixture) @ T_world_tool0_teach      # teach, in the fixture frame
         a_f = Tf[:3, :3] @ self.hand["a"]
         yaw = np.arctan2(a_f[1], a_f[0])                           # cover +x vs seat +x, if placed like teach
@@ -351,6 +399,16 @@ class AutoFlip:
                 f"{' (FLIP)' if abs(yaw) > np.pi / 2 else ''}, shifted {shift:.0f} mm ({self.hand['info']})")
         if shift > 40:
             return None, f"UNDECIDED: measured grasp is {shift:.0f} mm from teach, not trusted. " + text
+        if self.hand.get("n") is not None and self.hand.get("z_face") is not None:  # handover, measured by arm A
+            x_jaw = self.T_tool0_tcp[:3, 0] if self.T_tool0_tcp is not None else np.array([1.0, 0.0, 0.0])
+            Tn, tilt = handover_place(R, Tn[2, 3], self.hand["c"], self.hand["z_face"], self.hand["n"], x_jaw)
+            if tilt:
+                text += f"; gripper tilted {tilt:+.1f} deg to put the cover down flat"
+            if self.T_tool0_tcp is not None:
+                self.raise_m = finger_raise(Tn, Tf, self.T_tool0_tcp)
+            if self.raise_m > 0.0005:
+                text += (f"; released {self.raise_m * 1000:.1f} mm higher (the fingertips are lower under the cover than "
+                         "in a table pick)")
         return T_world_fixture @ Tn, text
 
 
@@ -502,6 +560,8 @@ def run(node, args, world, tool0):
 
     latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
     status_pub = node.create_publisher(String, "/place/status", latched)
+    feature_pub = node.create_publisher(String, "/place/features", latched)  # tasks.handover needs grip_3d
+    feature_pub.publish(String(data="grip_3d"))
     pubs = {k: node.create_publisher(PoseStamped, f"/place/{k}_pose", latched) for k in ("pre", "target", "retreat")}
     array_pub = node.create_publisher(PoseArray, "/place/base_waypoints", latched)
     broadcaster = StaticTransformBroadcaster(node)
@@ -541,6 +601,9 @@ def run(node, args, world, tool0):
             if args.lower_mm:  # release lower than taught (deeper grasp = cover bottom sits higher in the hand)
                 tool0_poses = [T.copy() for T in tool0_poses]
                 tool0_poses[1][:3, 3] -= T_world_fixture[:3, 2] * args.lower_mm / 1000
+            if from_handover and auto.raise_m:
+                tool0_poses = [T.copy() for T in tool0_poses]
+                tool0_poses[1][:3, 3] += T_world_fixture[:3, 2] * auto.raise_m
             if args.offset_mm != [0.0, 0.0] or args.yaw_offset_deg:  # measured, repeatable placement error
                 tool0_poses = [placement_correction(T_world_fixture, args.offset_mm, args.yaw_offset_deg) @ T
                                for T in tool0_poses]

@@ -97,7 +97,10 @@ def test_grasp_pose():
     G, w = pg.grasp_pose(T, '+x', np.eye(3), POLY)
     assert np.allclose(G[:3, 2], -T[:3, 2]) and abs(G[:3, 0] @ T[:3, 1]) > 0.99
     assert (G[:3, 3] - T[:3, 3]) @ T[:3, 0] < 0  # grabbed on the half away from the hand
-    assert np.isclose((G[:3, 3] - T[:3, 3]) @ T[:3, 2], -0.007)
+    assert np.isclose((G[:3, 3] - T[:3, 3]) @ T[:3, 2], -pg.GRASP_INSERTION)
+    # fingertips: past the whole edge of the plate, but not far out below it (the hand is there)
+    below = pg.TIP_PAST_TCP + pg.GRASP_INSERTION - pg.THICKNESS
+    assert 0 <= below < .006
     assert pg.grasp_pose(T, 'side', np.eye(3), POLY)[0] is None
 
 
@@ -118,7 +121,7 @@ def test_in_hand():
     # cover held 15 mm off-centre along its length, turned 30 deg, face 3 mm deeper than a table grasp
     yaw, off = np.radians(30), 0.015
     R = Rotation.from_euler('z', yaw).as_matrix()
-    centre = np.array([0.0, 0.0, 0.1352 - 0.003]) - R @ np.array([-off, 0, 0])
+    centre = np.array([0.0, 0.0, 0.1422 - pg.TABLE_INSERTION - 0.003]) - R @ np.array([-off, 0, 0])
     views = []
     m, _, _ = pg.plate_model(1.5)
     for _ in range(4):
