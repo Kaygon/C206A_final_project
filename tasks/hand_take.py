@@ -274,7 +274,7 @@ class HandTake:
         curve, dur = paced(traj.q, traj.tcp[:, :3, 3], a.approach_mps, a.insert_mps, last=pg.TIP_PAST_TCP + a.insertion + .03,
                            vmax=.8 * a.approach_vmax)
         say(f'Going in: {np.linalg.norm(T0[:3, 3] - G[:3, 3]) * 100:.0f} cm in {dur:.1f} s. Keep holding it (Enter stops).')
-        st = {'dq': np.zeros(6), 'slide': np.zeros(3), 'stamp': d['stamp']}
+        st = {'dq': np.zeros(6), 'slide': np.zeros(3), 'stamp': d['stamp'], 'seen': d['stamp'], 'hand': 0}
 
         def tip_gap(q, plate_dz=0.):
             """Fingertips in front of the plate's face (m); < 0: already beside it."""
@@ -302,13 +302,17 @@ class HandTake:
                 dp, ang = pg.drift(T_p, now)
                 off = dp - st['slide']
                 gap = tip_gap(q, dp[2])
-                # tight only while the fingertips pass the face (they could land on it); once they are beside the
-                # plate the closing jaw centres it
+                # tight only while the fingertips pass the face (they could land on it). Once they are 1 cm past it the
+                # plate cannot leave the fingers any more and the gripper hides half of it: just close
                 room = a.abort_jaw_m if -.003 <= gap <= .005 else a.abort_insert_m
-                if abs(off[1]) > room or abs(off[0]) > a.abort_insert_m or abs(off[2]) > a.max_dz or ang > a.abort_deg:
+                if gap > -.010 and (abs(off[1]) > room or abs(off[0]) > a.abort_insert_m or abs(off[2]) > a.max_dz
+                                    or ang > a.abort_deg):
                     return (f'the plate moved ({off[0] * 1000:+.0f} mm along, {off[1] * 1000:+.0f} across, '
                             f'{off[2] * 1000:+.0f} in depth, {ang:.0f} deg)')
-                if gap > .0 and d2.get('lanes', [0, 0, 0])[self.goal['lane']] > 3 * LANE_POINTS:
+                if d2['stamp'] != st['seen']:  # a hand beside the plate, twice in a row, while there is time to stop
+                    st['seen'] = d2['stamp']
+                    st['hand'] = st['hand'] + 1 if d2.get('lanes', [0, 0, 0])[self.goal['lane']] > 3 * LANE_POINTS else 0
+                if gap > .02 and st['hand'] >= 2:
                     return 'a hand came in the way of the gripper'
             if t >= dur and np.max(np.abs(curve(dur) + st['dq'] - q)) < .003 and np.max(np.abs(v)) < .006:
                 return 'in'

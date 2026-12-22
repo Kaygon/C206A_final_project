@@ -211,6 +211,7 @@ class Sim:
         self.next_frame, self.next_record, self.frames = self.t, self.t, []
         self.said, self.gates, self.stage, self.stops, self.error = [], [], '', 0, None
         self.slowest_tick = 0.
+        self.passed, self.hits = np.inf, 0  # how far off across the jaw the plate was when the fingertips passed its face
 
     # ---- time, the hand, the tracker
     def tick(self, dt):
@@ -281,6 +282,7 @@ class Sim:
             goal = q if g is None else g
             res = done_fn(q, v, goal, self.t - t0)
             self.slowest_tick = max(self.slowest_tick, real_time.perf_counter() - c)
+            self.fingertips()
             if res is None:
                 q2, v = M.FC.servo_step(q, v, goal, dt, vmax, amax, kp)
                 if vlin is not None:
@@ -291,6 +293,16 @@ class Sim:
                 q = self.q['arm_b'] = q2
         self.spin(.25)
         return res or 'timeout', q
+
+    def fingertips(self):
+        """The open jaw has (85 - 76) / 2 mm of room on each side: further off, a fingertip lands on the plate."""
+        rel = np.linalg.inv(self.true) @ self.tcp('arm_b')
+        beside = rel[2, 3] < pg.TIP_PAST_TCP and rel[2, 2] < -.8 and abs(rel[0, 3]) < .05 and abs(rel[1, 3]) < .04
+        if beside and self.passed == np.inf:
+            self.passed = abs(rel[1, 3])
+            self.hits += self.passed > .0047
+        elif not beside:
+            self.passed = np.inf
 
     def move(self, arm, curve, dur):
         assert np.max(np.abs(curve(0.) - self.q[arm])) < .004, 'the move does not start where the arm is'
@@ -330,7 +342,7 @@ class Sim:
             R = Rotation.from_euler('x', r.uniform(-5, 5), degrees=True).as_matrix() @ np.column_stack(
                 [x, np.cross([0, 0, -1.], x), [0, 0, -1.]])
             rel = pg.make_T(R, np.array([0, r.uniform(-.018, .018), .0055 + r.uniform(-.004, .004)]))
-        ok = abs(np.linalg.inv(rel)[1, 3]) < .0075 and -.013 < rel[2, 3] < .017 and abs(rel[1, 3]) < .045
+        ok = (self.stage == 'give' or self.passed < .0047) and -.013 < rel[2, 3] < .017 and abs(rel[1, 3]) < .045
         for _ in range(12):
             self.jaw -= .01 if ok else .015
             self.spin(.1)

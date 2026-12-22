@@ -38,6 +38,8 @@ from visualization_msgs.msg import Marker
 from perception import plate_geometry as pg
 
 WORLD = 'world'
+TOOL = 'arm_b_tool0'
+TCP_Z = .1422  # arm_b_tcp in the tool0 frame (urdf/cell_robotiq.urdf: straight ahead, not turned)
 VERSION = 3  # 3: finds a plate with one end hidden by fingers, jaw lanes (tasks.handover refuses an older tracker)
 RAW = '/arm_b_wrist_camera/zed_node/point_cloud/cloud_registered'
 
@@ -55,6 +57,14 @@ def xyz_of(msg, max_points=300_000):
     return P[np.all(np.isfinite(P), axis=1)]
 
 
+def own_gripper(Q):
+    """Which points (tool0 frame) are the open gripper itself? The wrist camera sees its two fingers: on the way in they
+    looked like a hand beside the plate."""
+    x, y, z = np.abs(Q[:, 0]), np.abs(Q[:, 1]), Q[:, 2] - TCP_Z
+    fingers = (x > .0395) & (x < .085) & (y < .020) & (z < .024)  # open: inner sides 42.5 mm out, tips 18.75 mm past the TCP
+    return fingers | ((x < .09) & (y < .05) & (z < -.05))
+
+
 def T_of(tf):
     t, q = tf.transform.translation, tf.transform.rotation
     return pg.make_T(Rotation.from_quat([q.x, q.y, q.z, q.w]).as_matrix(), np.array([t.x, t.y, t.z]))
@@ -69,6 +79,7 @@ class PlateTracker(Node):
         self.buf = Buffer(cache_time=Duration(seconds=20.))
         self.tf_node = Node(a.name + '_tf')
         self.tfl = TransformListener(self.buf, self.tf_node, spin_thread=True)
+        self.T_tool = {}          # tool0 <- camera frame (fixed), by frame name
         _, self.poly, tpl = pg.plate_model(3.0)
         self.outline = pg.outline_points(self.poly)
         self.T = None             # world <- plate
@@ -120,6 +131,18 @@ class PlateTracker(Node):
             if 'future' not in str(e):
                 raise
             return T_of(self.buf.lookup_transform(WORLD, frame, Time(), timeout=Duration(seconds=0.1)))
+
+    def tool_from(self, frame):
+        """tool0 <- a wrist camera frame (does not change), or None while tf does not know it."""
+        if self.a.camera != 'arm_b':
+            return None
+        if frame not in self.T_tool:
+            try:
+                self.T_tool[frame] = T_of(self.buf.lookup_transform(TOOL, frame, Time(), timeout=Duration(seconds=0.1)))
+            except Exception as e:
+                self.get_logger().warn(f'no {TOOL} <- {frame} ({e}): cannot tell the gripper from a hand')
+                return None
+        return self.T_tool[frame]
 
     def pose_at(self, t):
         """Tracked pose nearest to time t (s), or None."""
@@ -218,10 +241,13 @@ class PlateTracker(Node):
         return pg.locate(guesses, P, self.poly, self.outline) if len(P) >= 80 else (None, 'nothing there now', 0)
 
     def near(self, msg, T_wc, c):
-        """Camera points within --gate-m of c, in world, one per 2.5 mm."""
+        """Camera points within --gate-m of c, without the gripper itself, in world, one per 2.5 mm."""
         c_cam = np.linalg.inv(T_wc) @ np.r_[c, 1.0]
         P = xyz_of(msg)
         P = P[np.sum((P - c_cam[:3]) ** 2, axis=1) < self.a.gate_m ** 2]
+        T_tool = self.tool_from(msg.header.frame_id)
+        if T_tool is not None:
+            P = P[~own_gripper(P @ T_tool[:3, :3].T + T_tool[:3, 3])]
         return pg.voxel(P @ T_wc[:3, :3].T + T_wc[:3, 3], 0.0025)
 
     # ------------------------------------------------------------------ wrist cloud: where it is now
@@ -279,7 +305,10 @@ class PlateTracker(Node):
         self.lanes.append(pg.jaw_lanes(P, T_new, self.poly))
         self.sides.append(side)
         votes = collections.Counter(self.sides).most_common(1)[0]
-        self.side = votes[0] if votes[1] >= 4 else '?'
+        # once it is known at which end the hand is, 'cannot tell' does not change that: with the gripper around the plate
+        # the hand is hidden, and an outline fit that does not know about the hand slides 12-20 mm along the plate
+        if votes[1] >= 4 and (votes[0] in ('+x', '-x', 'side') or self.side not in ('+x', '-x')):
+            self.side = votes[0]
         if self.t_pose is not None and stamp > self.t_pose:
             v = (T_new[:3, 3] - self.T[:3, 3]) / max(stamp - self.t_pose, 1e-3)
             self.vel = 0.5 * self.vel + 0.5 * v
