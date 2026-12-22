@@ -245,9 +245,46 @@ class ArmBoxes:
         return (f'{arm} {part.replace(PREFIX, "")} {what} the overhead frame ({beam}) at '
                 f'{100 * idx[k] / max(len(qs) - 1, 1):.0f}% of the move (part top {z * 1000:.0f} mm)')
 
+    def self_problem(self, qs, arm, state, margin=.03):
+        """Does the arm fold onto itself on the joint path qs: hand end (wrist 2, wrist 3, gripper, fingers, camera) against
+        upper arm, shoulder or forearm, forearm or wrist 1 against the shoulder end? 12/22: the grip check folded arm B's
+        gripper onto its own forearm and nothing looked. A pair already that close at the start may stay, not touch."""
+        R, c, h, n = self.boxes_along(qs, arm, state)
+        def kind(name):
+            for k, w in enumerate(('shoulder_link', 'upper_arm', 'forearm', 'wrist_1')):
+                if w in name:
+                    return k
+            return 4
+        k = [kind(x) for x in n]
+        pairs = [(i, j) for i in range(len(n)) for j in range(len(n)) if (k[i], k[j]) in
+                 ((0, 2), (0, 3), (1, 3), (0, 4), (1, 4), (2, 4))]
+        def touch(i, j, m):
+            return self._touch(R[:, i], c[:, i], np.broadcast_to(h[i] + m / 2, c[:, i].shape),
+                               R[:, j], c[:, j], np.broadcast_to(h[j] + m / 2, c[:, j].shape))
+        # wrist 2 sits 20-35 mm from the forearm in every pose, home too
+        near = {(i, j): touch(i, j, min(margin, .01) if k[i] == 2 and 'wrist_2' in n[j] else margin) for i, j in pairs}
+        folded = any(x[0] for x in near.values())  # it starts folded: it may unfold, without touching
+        first = None
+        for i, j in pairs:
+            hit = near[i, j]
+            if folded and hit.any():
+                hit = touch(i, j, 0.)
+                if hit[0]:
+                    hit = np.zeros(len(hit), bool)
+            if hit.any() and (first is None or np.argmax(hit) < first[0]):
+                first = (int(np.argmax(hit)), n[i], n[j])
+        if first is None:
+            return None
+        return (f'{arm} would fold onto itself at {100 * first[0] / max(len(R) - 1, 1):.0f}% of the move '
+                f'({first[2].replace(PREFIX, "")} / {first[1].replace(PREFIX, "")})')
+
     def path_problem(self, qs, arm, state, every=4, margin=None):
-        """First joint sample of `arm` (path qs, (N,6)) that comes near the other arm, as text; None if clear."""
+        """First joint sample of `arm` (path qs, (N,6)) that comes near the other arm or the arm's own links, as text;
+        None if clear."""
         idx = list(range(0, len(qs), every)) + [len(qs) - 1]
+        own = self.self_problem(np.asarray(qs, float)[idx], arm, state)
+        if own:
+            return own
         other = 'arm_b' if arm == 'arm_a' else 'arm_a'
         paths = {arm: np.asarray(qs, float)[idx], other: [[float(state[f'{PREFIX}{other}_joint{i}']) for i in range(6)]]}
         hit = self.first_gap(paths['arm_a'], paths['arm_b'], state, margin)

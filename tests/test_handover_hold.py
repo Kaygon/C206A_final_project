@@ -52,13 +52,16 @@ class WholeRun(unittest.TestCase):
     def test_the_camera_loses_it(self):
         s = Sim(hidden=(8., 18.)).go()  # someone stands in between: arm B goes back to its start and finds it again
         self.check(s)
-        self.assertIn('lost the plate and goes back', s.text)
+        self.assertIn('lost the plate, goes back', s.text)
         self.assertFalse(s.by_hand, s.text)
 
     def test_put_in_by_hand(self):
         s = Sim(argv=['--give']).go()
         self.check(s, prompts=4)
         s = Sim(plate_pose((1.1, .15, .30), 10, 0, 0), argv=['--wait-plate', '5']).go()  # nowhere near the camera
+        self.assertIn('found the plate', s.text)  # it looks around, sees it there and takes it from the hand
+        self.check(s)
+        s = Sim(hidden=(0., 80.), argv=['--look-s', '25']).go()  # never seen
         self.assertIn('does not see the plate', s.text)
         self.check(s, prompts=4)
 
@@ -121,7 +124,7 @@ class WholeRun(unittest.TestCase):
         self.assertGreater(stops, 2)
 
     def test_arm_a_sees_nothing(self):
-        s = Sim(arm_a_blind=True).go()
+        s = Sim(arm_a_blind=True, argv=['--grip-check', 'arm_a']).go()
         self.assertIn('only the wrist camera estimate is left', s.text)
         self.assertIsNotNone(s.error, s.text)
         self.assertEqual(len(s.gates), 4)
@@ -227,7 +230,11 @@ class Boxes(unittest.TestCase):
             st = joints(QA + rng.normal(0, .4, 6), QB + rng.normal(0, .4, 6))
             each = [{**st, **{f'{P}{arm}_joint{i}': float(v) for i, v in enumerate(q)}} for q in qs]
             gap = next((i for i, s in enumerate(each) if BOXES.gap_pairs(s, .3)), None)
-            text = BOXES.path_problem(qs, arm, st, every=1, margin=.3)
+            BOXES.self_problem = lambda *a, **k: None  # tested on its own below
+            try:
+                text = BOXES.path_problem(qs, arm, st, every=1, margin=.3)
+            finally:
+                del BOXES.self_problem
             self.assertEqual(text is None, gap is None)
             if gap is not None:
                 self.assertIn(f'at {100 * gap / 24:.0f}% of the move', text)
@@ -241,6 +248,17 @@ class Boxes(unittest.TestCase):
             found[0] += gap is not None
             found[1] += beam is not None
         self.assertTrue(all(5 < n < 55 for n in found), found)
+
+
+    def test_does_not_fold_onto_itself(self):
+        """Robot, 12/22: the grip check folded arm B's gripper to its own forearm (these are the joint angles)."""
+        home, folded = np.radians([-32.5, 12.3, -112.6, -30.9, 66.8, 336.4]), np.radians([-53.7, -79.8, -64.7, -31.2, 162.4, 342.7])
+        st = joints(QA, home)
+        way = home + np.linspace(0, 1, 50)[:, None] * (folded - home)
+        self.assertIn('fold onto itself', BOXES.path_problem(way, 'arm_b', st))
+        self.assertIsNone(BOXES.self_problem(way[::-1], 'arm_b', st))  # it may leave that pose again
+        for arm, q in (('arm_a', QA), ('arm_b', QB), ('arm_b', home)):
+            self.assertIsNone(BOXES.self_problem([q, q], arm, st))
 
 
 class SeatMatch(unittest.TestCase):

@@ -41,7 +41,7 @@ from perception import jaw_centre, plate_geometry as pg
 WORLD = 'world'
 TOOL = 'arm_b_tool0'
 TCP_Z = .1422  # arm_b_tcp in the tool0 frame (urdf/cell_robotiq.urdf: straight ahead, not turned)
-VERSION = 5  # 5: only near the hold spot, no walking centre; 4: jaw lanes, knows where it sees the middle of the jaw (tasks.handover refuses an older tracker)
+VERSION = 6  # 6: says where SAM3 sees it; 5: no walking centre; 4: jaw lanes, knows where it sees the middle of the jaw (tasks.handover refuses an older tracker)
 RAW = '/arm_b_wrist_camera/zed_node/point_cloud/cloud_registered'
 
 
@@ -96,6 +96,8 @@ class PlateTracker(Node):
         self.last_any = 0.0       # wall time of the last good OR coarse update
         self.last_raw = 0.0
         self.sam3_miss, self.sam3_seen, self.kept = 0, 0.0, 0
+        self.sight, self.sight_t = None, 0.0
+        self.kept_at, self.kept_same = np.full(3, 9.), 0
         self.d_checked, self.d_margin = False, 0.0  # D direction (+x = round end) checked against the free end
         self.last_reason, self.last_lost_pub = '', 0.0
         self.pub = self.create_publisher(String, a.out_topic, 10)
@@ -216,12 +218,13 @@ class PlateTracker(Node):
                 self.lose(self.last_reason)
             return
         c = np.mean([T[:3, 3] for T, _ in guesses], axis=0)
-        if self.a.camera == 'arm_b' and np.linalg.norm(c - self.a.hold_spot) > self.a.hold_r:
-            self.last_reason = f'SAM3 sees something at x {c[0] * 1000:.0f} y {c[1] * 1000:.0f} z {c[2] * 1000:.0f} mm: ' \
-                               'too far from where you hold it'
-            if self.T is not None and np.linalg.norm(self.T[:3, 3] - self.a.hold_spot) > self.a.hold_r:
-                self.lose(self.last_reason)
+        far = float(np.linalg.norm(c - T_wc[:3, 3]))
+        x0, x1, y0, y1 = self.a.area
+        if self.a.camera == 'arm_b' and not (far < self.a.max_dist and x0 < c[0] < x1 and y0 < c[1] < y1 and c[2] < self.a.max_z):
+            self.last_reason = f'SAM3 sees something at x {c[0] * 1000:.0f} y {c[1] * 1000:.0f} z {c[2] * 1000:.0f} mm, ' \
+                               f'{far * 100:.0f} cm away: not where you hold it'
             return
+        self.sight, self.sight_t = c, time.time()  # a real detection, even if the outline does not fit
         self.keep(P, T_wc, stamp)
         # Does the track still sit on what SAM3 sees? Compared by the points themselves: fingers over one end make
         # SAM3's own idea of the long axis jump by 90 deg, which used to restart the track (and 'still') every second.
@@ -255,6 +258,17 @@ class PlateTracker(Node):
         """Record what the cameras really see of a held plate, to work on the outline fit offline."""
         if self.a.record <= 0 or not self.raws:
             return
+        # held still in the gripper it filled all the places with one and the same picture (12/22): at most 5 of each
+        c = np.median(P, axis=0)
+        tool = self.tool_from(self.raws[-1].header.frame_id)
+        if tool is not None:
+            at = (tool @ np.linalg.inv(T_wc) @ np.r_[c, 1.])[:3]
+            if np.linalg.norm(at - self.kept_at) < .004:
+                self.kept_same += 1
+                if self.kept_same > 5:
+                    return
+            else:
+                self.kept_at, self.kept_same = at, 0
         try:
             d = Path(__file__).resolve().parents[1] / 'handover_runs' / 'plate_views'
             d.mkdir(parents=True, exist_ok=True)
@@ -427,7 +441,8 @@ class PlateTracker(Node):
             self.lose(self.last_reason or 'no update')
         if self.T is None and now - self.last_lost_pub > 0.5:
             self.last_lost_pub = now
-            self.pub.publish(String(data=json.dumps({'v': VERSION, 'stamp': now, 'lost': True, 'reason': self.last_reason,
+            self.pub.publish(String(data=json.dumps({'v': VERSION, 'stamp': now, 'lost': True, 'reason': self.last_reason, **(
+                {'sight': np.round(self.sight, 4).tolist()} if now - self.sight_t < 1.6 else {}),
                                                      'sam3_age_s': round(now - self.sam3_seen, 1)})))
 
 
@@ -447,9 +462,10 @@ def arguments(argv=None):
                    help='outline fit fails: keep publishing the centre of the points there (source coarse) this '
                         'long after the last good fit; 0 = off (on the robot that centre walked off along the arm '
                         'that held the plate, and arm B after it)')
-    p.add_argument('--hold-spot', type=float, nargs=3, default=[.674, .395, .361], metavar=('X', 'Y', 'Z'),
-                   help='where a person holds the plate (m, world): under arm B\'s wrist camera at HOME')
-    p.add_argument('--hold-r', type=float, default=.30, help='anything further than this from it is not that plate (m)')
+    p.add_argument('--max-dist', type=float, default=.75, help='SAM3 detections further from the camera are ignored (m)')
+    p.add_argument('--max-z', type=float, default=.58, help='... or higher than this (m, world)')
+    p.add_argument('--area', type=float, nargs=4, default=[.2, 1.25, -.1, .95], metavar=('X0', 'X1', 'Y0', 'Y1'),
+                   help='... and outside this area (m, world)')
     p.add_argument('--record', type=int, default=150, help='keep the last N SAM3 + camera pictures of the plate in '
                    'handover_runs/plate_views (0 = none)')
     p.add_argument('--coarse-r', type=float, default=0.07, help='coarse: points this close to the predicted centre (m)')
@@ -458,7 +474,7 @@ def arguments(argv=None):
                    'median pose of the last second counts as still (was 5 mm from the newest frame)')
     p.add_argument('--still-deg', type=float, default=8.)
     p.add_argument('--table-z', type=float, default=.082)
-    p.add_argument('--min-height', type=float, default=.04, help='a face lower than this above the table = on the table')
+    p.add_argument('--min-height', type=float, default=.10, help='a face lower than this above the table = on the table')
     a = p.parse_args(argv)
     a.raw_topic = a.raw_topic or RAW.replace('arm_b', a.camera)
     a.out_topic = a.out_topic or ('/handover/plate' if a.camera == 'arm_b' else '/handover/plate_a')

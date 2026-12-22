@@ -111,6 +111,9 @@ class HandTake:
             return None, False, f'the wrist would have to flip ({np.degrees(turn):.0f} deg): ' + self.better(goal)
         st = self.state()
         st.update({f'{self.prefix}arm_b_joint{i}': float(v) for i, v in enumerate(qn)})
+        own = self.boxes.self_problem([q, qn], 'arm_b', st)
+        if own:
+            return None, False, own
         if not self.boxes.clear(st):
             return None, False, f'arm B would come within {a.arm_gap * 100:.0f} cm of arm A'
         return qn, last, ''
@@ -120,6 +123,63 @@ class HandTake:
         T_c = self.tcp_world(self.qb_start) @ np.linalg.inv(self.T_c_tcp)
         d = (T_c[:3, 3] + .3 * T_c[:3, 2] - goal['at']) * 100
         return f'hold it flatter and move it x {d[0]:+.0f} y {d[1]:+.0f} z {d[2]:+.0f} cm'
+
+    # ------------------------------------------------------------------ look for it
+    def aim_q(self, c, q):
+        """Joints that turn arm B's camera to the point c (world) from where the camera is now: the hand end turns, the
+        camera stays where it is. None if it cannot."""
+        T = self.tcp_world(q) @ np.linalg.inv(self.T_c_tcp)
+        z = c - T[:3, 3]
+        z /= np.linalg.norm(z)
+        axis = np.cross(T[:3, 2], z)
+        ang = np.arctan2(np.linalg.norm(axis), T[:3, 2] @ z)
+        if ang > 1e-4:
+            T[:3, :3] = Rotation.from_rotvec(axis / np.linalg.norm(axis) * ang).as_matrix() @ T[:3, :3]
+        G = T @ self.T_c_tcp
+        G[2, 3] -= max(0., self.wrist_top(G) - self.a.max_wrist_z + .005)
+        try:
+            qn = self.ik_world(G, q)
+        except ValueError:
+            return None
+        return qn if np.max(np.abs(qn - q)) < 1.3 else None
+
+    def look_around(self, seconds):
+        """The plate is not in view: turn arm B's camera from spot to spot, 28 cm above the table, until SAM3 sees it."""
+        a, link = self.a, self.link
+        seen = lambda: link.plate() is not None or link.sight() is not None
+        end, z = time.monotonic() + seconds, a.table_z + .28
+        q0 = self.here()[0]
+        spots = []
+        for x, y in ((.80, .40), (.95, .20), (.95, .55), (.80, .65), (.60, .55), (.55, .25), (.75, .15)):
+            if self.seat_xy is not None and np.hypot(x - self.seat_xy[0], y - self.seat_xy[1]) < a.zone_r + .10:
+                continue
+            q = self.aim_q(np.array([x, y, z]), q0)
+            if q is not None:
+                spots.append((x, y, q))
+        say(f'\n=== Arm B turns its camera to look for the plate ({len(spots)} directions, Enter = stop looking).')
+        while spots and time.monotonic() < end:
+            for x, y, q in list(spots):
+                try:
+                    self.move_traj(self.planner.plan_joint_trajectory(self.here()[0], q), scale=.6)
+                except RuntimeError as e:
+                    if 'stopped' in str(e):
+                        raise
+                    say(f'  not to x {x * 1000:.0f} y {y * 1000:.0f} mm: {e}')
+                    spots = [s for s in spots if s[2] is not q]
+                    link.spin(.3)
+                    continue
+                say(f'  looking at x {x * 1000:.0f} y {y * 1000:.0f} mm...')
+                t = time.monotonic() + 2.2  # SAM3 looks about once a second
+                while time.monotonic() < t:
+                    link.spin(.05)
+                    if seen():
+                        c = link.sight()
+                        say('  found the plate' + ('' if c is None else f' at x {c[0] * 1000:.0f} y {c[1] * 1000:.0f} z '
+                                                   f'{c[2] * 1000:.0f} mm') + '.')
+                        return True
+                if self.entered() or time.monotonic() > end:
+                    return False
+        return False
 
     # ------------------------------------------------------------------ follow and line up
     def follow(self):
@@ -153,6 +213,12 @@ class HandTake:
 
         def goal_fn(q, t):
             d = link.plate(coarse=True)
+            c = link.sight() if d is None else None
+            if c is not None:  # SAM3 sees it, the outline does not fit yet: keep the camera on it, 30 cm away
+                if st['c'] is None or np.linalg.norm(c - st['c']) > .005:
+                    st.update(c=c, R=None, lock=None, there=False)
+                    watch(q, 'SAM3 sees it, its outline does not fit yet: top face to the camera, fingers only on one narrow end')
+                return st['q']
             if d is None:  # tracker gap: keep the last goal for a moment, then stop where it is
                 return st['q'] if time.monotonic() - link.seen_t < a.hold_s else None
             if d['stamp'] == st['stamp']:
@@ -166,7 +232,7 @@ class HandTake:
                 st.update(lock=None, there=False)
             if st['lock'] is None:
                 c = d['T'][:3, 3]
-                if st['c'] is None or np.linalg.norm(c - st['c']) > .15:  # first sight, or a jump: take it as it is
+                if st['c'] is None or st['R'] is None or np.linalg.norm(c - st['c']) > .15:  # first sight, or a jump: take it as it is
                     st['c'], st['R'] = c.copy(), d['T'][:3, :3]
                 else:
                     st['c'] = st['c'] + a.watch_smooth * (c - st['c'])
@@ -206,6 +272,8 @@ class HandTake:
                 return 'give'
             if d is None:
                 self.status(None, 'follow')
+                if link.sight() is not None:
+                    link.seen_t = time.monotonic()
                 return 'lost' if time.monotonic() - link.seen_t > a.lost_s else None
             self.why = st['why']
             if st['stuck'] is not None and time.monotonic() - st['stuck'] > (.5 if self.a_blocks() else a.stuck_s):
@@ -336,15 +404,13 @@ class HandTake:
     def learn_jaw_centre(self):
         """The closed jaw holds the plate in its middle: where arm B's camera sees it now is where it sees the middle of the
         jaw, and the next grabs are shifted by that. The pictures came in while you let go: no extra waiting."""
+        self.wrist_grip = None
         try:
             views = self.jaw_views()
+            fits = self.fit_in_jaw(views)
             if self.a.jaw_offset_mm is not None:
                 return
-            T, x = None, []
-            for P in views:
-                T, _ = pg.in_jaw(P, self.T_tool0_tcp[2, 3], self.poly, self.outline, None if T is None else [T])
-                if T is not None:
-                    x.append(jaw_centre.beside(T))
+            x = [jaw_centre.beside(T) for T in fits]
             if len(x) < 2 or np.ptp(x) > .003 or abs(np.median(x)) > .012:
                 say(f'  (middle of the jaw not measured: the plate in the gripper was seen in {len(x)} of {len(views)} pictures)')
                 if not jaw_centre.PATH.exists():
@@ -358,6 +424,39 @@ class HandTake:
                 f'by {self.jaw_off * 1000:+.1f} mm (this one {before * 1000:+.1f})')
         except Exception as e:  # only a help for the next grab: never a reason to end this run
             say(f'  (middle of the jaw not measured: {type(e).__name__} {e})')
+
+    def fit_in_jaw(self, views):
+        """The D outline in each picture of the plate in the closed jaw, round end both ways. Keeps self.wrist_grip (as
+        measure_grip returns it) if the pictures agree: that alone is enough to place it. Returns the poses (tool0)."""
+        z, ways = self.T_tool0_tcp[2, 3], {}
+        for e in (1., -1.):
+            R = np.array([[0., e, 0.], [e, 0., 0.], [0., 0., -1.]])
+            got = [pg.in_jaw(P, z, self.poly, self.outline, [pg.make_T(R, np.array([0., y, z + .003])) for y in (-.02, 0., .02)])
+                   for P in views]
+            ways[e] = [g for g in got if g[0] is not None and g[0][1, 0] * e > 0]
+        points = {e: sum(n for _, n in g) for e, g in ways.items()}
+        e = max(points, key=points.get)
+        fits = [T for T, _ in ways[e]]
+        if len(fits) < 2:
+            return fits
+        margin = 1. - points[-e] / points[e]  # how much worse the D fits the other way round
+        C = np.array([T[:3, 3] for T in fits])
+        good = np.linalg.norm(C - np.median(C, axis=0), axis=1) < .006  # 1 real picture in 30 was 17 mm off
+        if good.sum() >= max(2, .6 * len(fits)):
+            fits = [T for T, g in zip(fits, good) if g]
+            C = C[good]
+        k = int(np.argmin(np.linalg.norm(C - np.median(C, axis=0), axis=1)))
+        T = pg.make_T(Rotation.from_matrix(np.array([X[:3, :3] for X in fits])).mean().as_matrix(), np.median(C, axis=0))
+        spread = float(np.max(np.linalg.norm(C - C[k], axis=1)))
+        say(f'  plate in the gripper, seen by arm B: {T[1, 3] * 1000:+.1f} mm along it, face '
+            f'{(T[2, 3] - z) * 1000:+.1f} mm from the TCP, {len(fits)} pictures within {spread * 1000:.1f} mm, round end margin {margin:.2f}')
+        if spread < .006 and margin >= .2:
+            T[0, 3] -= jaw_centre.beside(T)  # the closed jaw holds it in its middle, whatever the camera says
+            a_t, c_t, dz, tilt = pg.tool_plate(T, self.T_tool0_tcp)
+            self.wrist_grip = {'T': T, 'a': a_t, 'c': c_t, 'dz': dz, 'tilt': tilt, 'margin': margin,
+                               'info': f"arm B's camera, {len(fits)} pictures within {spread * 1000:.1f} mm, "
+                                       f'round end margin {margin:.2f}'}
+        return fits
 
     # ------------------------------------------------------------------ the sure way
     def b_start_pose(self):
