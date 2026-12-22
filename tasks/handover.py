@@ -978,7 +978,9 @@ class Handover(HandTake):
     def watch_jaw(self):
         """Keep the last pictures of arm B's wrist camera while the program waits for you to let go (the arms stand still)."""
         self.raw = collections.deque(maxlen=4)
-        self.raw_sub = self.link.node.create_subscription(PointCloud2, RAW_B, self.raw.append, qos_profile_sensor_data)
+        # a lambda: rclpy reads the callback's signature, and a deque's own append has none
+        self.raw_sub = self.link.node.create_subscription(PointCloud2, RAW_B, lambda m: self.raw.append(m),
+                                                          qos_profile_sensor_data)
 
     def jaw_views(self):
         """Those pictures as points in the tool0 frame."""

@@ -79,6 +79,31 @@ class WholeRun(unittest.TestCase):
         self.check(s)
         self.assertFalse(s.by_hand or s.hits, s.text)
 
+    def test_jaw_pictures_from_ros(self):
+        """The real watch_jaw / jaw_views (the rehearsal replaces them), with rclpy's own check of the callback."""
+        import inspect
+        import numpy as np
+        from types import SimpleNamespace as Obj
+        from tasks import handover as H
+        got = {}
+
+        def subscribe(typ, topic, callback, qos):
+            inspect.signature(callback).bind(object())  # what rclpy does
+            got['callback'] = callback
+            return 'sub'
+        P = np.random.default_rng(0).normal(size=(50, 3)).astype('<f4')
+        cloud = Obj(fields=[Obj(name=n, offset=4 * i) for i, n in enumerate('xyz')], data=P.tobytes(), height=1, width=50,
+                    point_step=12, row_step=600, header=Obj(frame_id='cam'))
+        node = Obj(create_subscription=subscribe, destroy_subscription=lambda sub: got.update(closed=sub))
+        ho = H.Handover.__new__(H.Handover)
+        ho.link = Obj(node=node, lookup=lambda a, b: np.eye(4))
+        ho.watch_jaw()
+        for _ in range(6):
+            got['callback'](cloud)
+        views = ho.jaw_views()
+        self.assertEqual((len(views), views[0].shape, got['closed']), (4, (50, 3), 'sub'))
+        np.testing.assert_allclose(views[0], P, atol=1e-6)
+
     def test_practice(self):
         """--grab-only: the first round measures the middle of the jaw with the plate put in by hand, then arm B takes it."""
         s = Sim(camera_off=-.006, argv=['--grab-only']).go()  # goes on until the simulation gives up
