@@ -618,12 +618,23 @@ def in_hand(views, T_tool0_tcp, thickness=THICKNESS, insertion=TABLE_INSERTION):
             'agree': agree, 'n': len(res)}
 
 
+def face_height(P, tcp_z, reach=.045):
+    """How far past the TCP (m, > 0 = towards the fingertips) the face of a plate between the fingers is, from the wrist
+    camera's points P in the tool0 frame. None: nothing flat and big enough there."""
+    Q = P[(np.abs(P[:, 0]) < .030) & (np.abs(P[:, 1]) < .040) & (np.abs(P[:, 2] - tcp_z) < reach)]
+    Q = voxel(Q, .003) if len(Q) else Q
+    if len(Q) < 150:
+        return None
+    f = float(np.median(Q[:, 2]))
+    return f - tcp_z if np.mean(np.abs(Q[:, 2] - f) < .008) > .6 else None
+
+
 def in_jaw(P, tcp_z, poly, outline=None, poses=None):
     """The plate between the closed fingers, from the wrist camera's points P in the tool0 frame (x along the jaw, z the
     way it goes in). The long sides lie on the finger pads, so only the place along them and the D's direction are open.
     poses: start from these only. Returns (T_tool0_plate, outline points that match) or (None, 0)."""
     outline = outline_points(poly) if outline is None else outline
-    P = P[(np.abs(P[:, 0]) < 0.08) & (np.abs(P[:, 1]) < 0.10) & (np.abs(P[:, 2] - tcp_z) < 0.03)]
+    P = P[(np.abs(P[:, 0]) < 0.08) & (np.abs(P[:, 1]) < 0.10) & (np.abs(P[:, 2] - tcp_z) < 0.04)]
     P = voxel(P, 0.002) if len(P) else P
     if poses is None:
         poses = [make_T(np.array([[0., e, 0.], [e, 0., 0.], [0., 0., -1.]]), np.array([0., y, tcp_z + 0.003]))

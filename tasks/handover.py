@@ -828,10 +828,9 @@ class Handover(HandTake):
                 self.boxes.self_problem(qs, arm, st0)
             if pr:
                 raise RuntimeError(f'{what}: {pr}; not moving')
-        # The frame checks can outlast the feedback age limit. Service ROS before
-        # pair_delay reads state again. Never extend the controller's age limit.
-        if table_views:
-            self.link.spin(.3)
+        # The path checks can outlast the feedback age limit (robot, 12/22: 'Missing/stale hardware joint feedback' again and
+        # again). Service ROS before pair_delay reads state again. Never extend the controller's age limit.
+        self.link.spin(.3)
         d = self.pair_delay(curve_b, dur_b, curve_a, dur_a, wait=wait, zone=zone)
         if table_views and (d is None or d >= dur_a):
             reason = getattr(self, 'pair_why', 'no overlap')
@@ -995,18 +994,24 @@ class Handover(HandTake):
         """Keep the last pictures of arm B's wrist camera while the program waits for you to let go (the arms stand still)."""
         self.raw = collections.deque(maxlen=4)
         # a lambda: rclpy reads the callback's signature, and a deque's own append has none
-        self.raw_sub = self.link.node.create_subscription(PointCloud2, RAW_B, lambda m: self.raw.append(m),
-                                                          qos_profile_sensor_data)
+        self.raw_sub = self.jaw_camera(lambda m: self.raw.append(m))
+
+    def jaw_camera(self, callback):
+        return self.link.node.create_subscription(PointCloud2, RAW_B, callback, qos_profile_sensor_data)
 
     def jaw_views(self):
         """Those pictures as points in the tool0 frame."""
-        from perception.plate_tracker import xyz_of
         self.link.node.destroy_subscription(self.raw_sub)
         out = []
         for m in self.raw:
-            T = self.link.lookup('arm_b_tool0', m.header.frame_id)
-            out.append(xyz_of(m) @ T[:3, :3].T + T[:3, 3])
+            out.append(self.jaw_points(m))
         return out
+
+    def jaw_points(self, m):
+        """A picture of arm B's wrist camera as points in the tool0 frame."""
+        from perception.plate_tracker import xyz_of
+        T = self.link.lookup('arm_b_tool0', m.header.frame_id)
+        return xyz_of(m) @ T[:3, :3].T + T[:3, 3]
 
     # ------------------------------------------------------------------ overview camera
     def overview_frames(self, n=1, timeout=8.):
@@ -1361,9 +1366,9 @@ class Handover(HandTake):
     def check_hand(self, hand):
         # deeper in the gripper (< 0) is made up for: the place planner releases higher, so that the fingertips stay clear
         # of the engine. Too shallow and the gripper's hold is only the rim.
-        if not -1.5 * self.a.max_dz <= hand['dz_m'] <= self.a.max_dz:
+        if not -self.a.max_deep <= hand['dz_m'] <= self.a.max_dz:
             raise RuntimeError(f'cover sits {hand["dz_m"] * 1000:+.0f} mm off a normal grasp depth (allowed '
-                               f'{-1500 * self.a.max_dz:.0f} to {self.a.max_dz * 1000:+.0f}): not placing (no force control)')
+                               f'{-1000 * self.a.max_deep:.0f} to {self.a.max_dz * 1000:+.0f}): not placing (no force control)')
 
 
 def cam_check(ho, a, node, link, cover, py):
@@ -2322,6 +2327,8 @@ def main():
     p.add_argument('--grip-spread-mm', type=float, default=3., help="arm A's repeated grip measurements must agree")
     p.add_argument('--max-plan-error-mm', type=float, default=3., help='planned plate centre vs seat centre')
     p.add_argument('--max-dz', type=float, default=.008)
+    p.add_argument('--max-deep', type=float, default=.018, help='plate up to this much deeper in the gripper than a table '
+                   'pick is still placed, released that much higher (m); by hand it went in 12-14 mm deeper every time')
     p.add_argument('--grip-check', choices=['auto', 'arm_a', 'overview', 'wrist'], default='auto',
                    help="second look at the grip: arm A's camera from over the engine (else overview), overview only, "
                         "or arm B's wrist camera only")

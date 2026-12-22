@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from types import SimpleNamespace as Obj
 from unittest.mock import Mock, patch
@@ -106,6 +107,36 @@ class WholeRun(unittest.TestCase):
         views = ho.jaw_views()
         self.assertEqual((len(views), views[0].shape, got['closed']), (4, (50, 3), 'sub'))
         np.testing.assert_allclose(views[0], P, atol=1e-6)
+
+    def test_help_with_the_height(self):
+        """The real coach(): it says too low / too high / good while the program waits for Enter."""
+        import contextlib
+        import io
+        from types import SimpleNamespace as Obj
+        from tasks import handover as H
+        got, x = {}, np.random.default_rng(0).uniform(-1, 1, (4000, 2)) * (.037, .05)
+        ho = H.Handover.__new__(H.Handover)
+        ho.T_tool0_tcp = np.eye(4)
+        ho.T_tool0_tcp[2, 3] = .1422
+        ho.link = Obj(lookup=lambda a, b: np.eye(4), node=Obj(
+            create_subscription=lambda typ, topic, callback, qos: got.update(cb=callback) or 'sub',
+            destroy_subscription=lambda sub: got.update(closed=sub)))
+
+        def picture(f):
+            P = np.column_stack([x, np.full(len(x), .1422 + f)]).astype('<f4')
+            return Obj(fields=[Obj(name=n, offset=4 * i) for i, n in enumerate('xyz')], data=P.tobytes(), height=1, width=len(P),
+                       point_step=12, row_step=12 * len(P), header=Obj(frame_id='cam'))
+
+        def ask():
+            for f in (.025, -.007, .005, .3):
+                time.sleep(.55)
+                got['cb'](picture(f))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            ho.coach(ask)
+        self.assertEqual([w for line in out.getvalue().splitlines() for w in ('LOW', 'HIGH', 'GOOD', 'no plate') if w in line],
+                         ['LOW', 'HIGH', 'GOOD', 'no plate'], out.getvalue())
+        self.assertEqual(got['closed'], 'sub')
 
     def test_practice(self):
         """--grab-only: the first round measures the middle of the jaw with the plate put in by hand, then arm B takes it."""
@@ -351,7 +382,7 @@ class RoughGrab(unittest.TestCase):
         q = Rotation.from_matrix(seat[:3, :3]).as_quat()
         seat_d = {'translation': seat[:3, 3].tolist(), 'rotation_xyzw': q.tolist()}
         ho = H.Handover.__new__(H.Handover)
-        ho.a = Obj(max_hand_tilt=10., max_wrist_tilt=8., max_disagree=.03, max_dz=.008)
+        ho.a = Obj(max_hand_tilt=10., max_wrist_tilt=8., max_disagree=.03, max_dz=.008, max_deep=.018)
         ho.T_tool0_tcp, ho.link = T_TCP, Mock()
         flat_h = None
         for g in ((0, 0, 0, 0, 0), (.001, -.030, .002, 5, 7), (-.002, .012, -.004, -8, -9), (0, .02, 0, 184, 5)):
@@ -383,8 +414,8 @@ class RoughGrab(unittest.TestCase):
     def test_depth_window(self):
         """Deep in the gripper is made up for by a higher release, a plate held only by its rim is not placed."""
         ho = H.Handover.__new__(H.Handover)
-        ho.a = Obj(max_dz=.008)
-        for dz, ok in ((-.011, True), (-.003, True), (.007, True), (-.014, False), (.010, False)):
+        ho.a = Obj(max_dz=.008, max_deep=.018)
+        for dz, ok in ((-.011, True), (-.014, True), (.007, True), (-.020, False), (.010, False)):
             if ok:
                 ho.check_hand({'dz_m': dz})
             else:
@@ -393,7 +424,7 @@ class RoughGrab(unittest.TestCase):
 
     def test_refuses_bad_grips(self):
         ho = H.Handover.__new__(H.Handover)
-        ho.a = Obj(max_hand_tilt=10., max_wrist_tilt=8., max_disagree=.03, max_dz=.008)
+        ho.a = Obj(max_hand_tilt=10., max_wrist_tilt=8., max_disagree=.03, max_dz=.008, max_deep=.018)
         ho.T_tool0_tcp, ho.link = T_TCP, Mock()
         w = {'a_tool': [0, 1, 0], 'c_tool_m': [0, 0, 0], 'dz_m': 0., 'tilt_deg': 9.}
         with self.assertRaisesRegex(RuntimeError, 'not placing'):

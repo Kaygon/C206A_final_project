@@ -503,6 +503,9 @@ class Sim:
             def watch_jaw(self):
                 pass
 
+            def coach(self, ask):
+                ask()
+
             def jaw_views(self):
                 return sim.wrist_views()
         clock = Obj(time=lambda: self.t, monotonic=lambda: self.t, sleep=self.spin, strftime=lambda f: 'run')

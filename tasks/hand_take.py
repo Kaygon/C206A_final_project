@@ -406,8 +406,15 @@ class HandTake:
         jaw, and the next grabs are shifted by that. The pictures came in while you let go: no extra waiting."""
         self.wrist_grip = None
         try:
-            views = self.jaw_views()
-            fits = self.fit_in_jaw(views)
+            for k in range(3):
+                views = self.jaw_views()
+                fits = self.fit_in_jaw(views)
+                if self.wrist_grip is not None or k == 2:
+                    break
+                self.watch_jaw()  # your hand may have been in the last pictures: look again
+                self.link.spin(1.5)
+            if self.wrist_grip is None and len(views):
+                np.savez_compressed('handover_runs/jaw_not_seen.npz', *[np.asarray(P, np.float32) for P in views])
             if self.a.jaw_offset_mm is not None:
                 return
             x = [jaw_centre.beside(T) for T in fits]
@@ -429,15 +436,18 @@ class HandTake:
         """The D outline in each picture of the plate in the closed jaw, round end both ways. Keeps self.wrist_grip (as
         measure_grip returns it) if the pictures agree: that alone is enough to place it. Returns the poses (tool0)."""
         z, ways = self.T_tool0_tcp[2, 3], {}
+        heights = [pg.face_height(P, z) for P in views]  # a plate pushed far in is > 10 mm from where the fit used to start
         for e in (1., -1.):
             R = np.array([[0., e, 0.], [e, 0., 0.], [0., 0., -1.]])
-            got = [pg.in_jaw(P, z, self.poly, self.outline, [pg.make_T(R, np.array([0., y, z + .003])) for y in (-.02, 0., .02)])
-                   for P in views]
+            got = [pg.in_jaw(P, z, self.poly, self.outline, [pg.make_T(R, np.array([0., y, z + (.003 if f is None else f)]))
+                                                             for y in (-.02, 0., .02)]) for P, f in zip(views, heights)]
             ways[e] = [g for g in got if g[0] is not None and g[0][1, 0] * e > 0]
         points = {e: sum(n for _, n in g) for e, g in ways.items()}
         e = max(points, key=points.get)
         fits = [T for T, _ in ways[e]]
         if len(fits) < 2:
+            say(f'  arm B\'s camera: outline not found in {len(views)} pictures (face at '
+                f'{", ".join("?" if f is None else f"{f * 1000:+.0f}" for f in heights)} mm from the TCP)')
             return fits
         margin = 1. - points[-e] / points[e]  # how much worse the D fits the other way round
         C = np.array([T[:3, 3] for T in fits])
@@ -468,6 +478,43 @@ class HandTake:
         say(f'Arm B goes back to its start pose ({traj.time[-1]:.1f} s).')
         self.move_traj(traj)
 
+    @staticmethod
+    def height_advice(P, z):
+        """Is the plate at the right height between the open fingers? P: wrist camera points (tool0), z: of the TCP.
+        Returns (good?, what to do)."""
+        f = pg.face_height(P, z)
+        if f is None:
+            return False, 'no plate between the fingers yet'
+        off = (f - (pg.TIP_PAST_TCP - pg.THICKNESS)) * 1000  # 0: underside level with the fingertips; > 0: too low
+        if off > 5:
+            return False, f'{off:.0f} mm too LOW: push it up'
+        if off < -7:
+            return False, f'{-off:.0f} mm too HIGH: lower it a little'
+        return True, 'height is GOOD: hold it there, Enter = close'
+
+    def coach(self, ask):
+        """ask() (Enter), and while it waits arm B's camera says whether the plate is too high or too low."""
+        last = {'word': None, 'look': 0., 'said': 0.}
+
+        def look(m):
+            now = time.monotonic()
+            if now - last['look'] < .5:
+                return
+            last['look'] = now
+            try:
+                text = self.height_advice(self.jaw_points(m), self.T_tool0_tcp[2, 3])[1]
+            except Exception as e:  # only a help
+                text = f'no help with the height: {type(e).__name__} {e}'
+            word = text.split(' mm ')[-1]
+            if word != last['word'] or (' mm ' in text and now - last['said'] > 3.):
+                say('  ' + text)
+                last.update(word=word, said=now)
+        sub = self.jaw_camera(look)
+        try:
+            ask()
+        finally:
+            self.link.node.destroy_subscription(sub)
+
     def give(self, why, ask):
         """You put the plate between arm B's open fingers; Enter closes them. ask(): waits for Enter."""
         say(f'\n=== {why}. The sure way: put it into the gripper yourself.')
@@ -478,5 +525,5 @@ class HandTake:
         say('Hold the plate by one narrow END, TOP face towards the gripper, and push it up between the two fingers until '
             'its underside is level with the fingertips (the long sides go to the fingers).\n'
             'Your fingers away from the jaw. Enter = close.')
-        ask()
+        self.coach(ask)
         self.here()
