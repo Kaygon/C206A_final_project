@@ -124,6 +124,7 @@ def run(cmd, title):
 
 class Link:
     """ROS side of the task: tracker messages, joint states, the place planner's output, SAM3 clouds."""
+    _plate = (None, None)  # last message, unpacked
 
     def __init__(self, node):
         self.node = node
@@ -155,7 +156,7 @@ class Link:
         if not d.get('lost'):
             self.seen_t = self.msg_t
             if d.get('source') != 'coarse':
-                self.track.append((self.msg_t, np.array(d['T']).reshape(4, 4)))
+                self.track.append((self.msg_t, pg.proper(np.reshape(d['T'], (4, 4)))))
 
     def on_plate_a(self, m):
         try:
@@ -172,11 +173,11 @@ class Link:
             return None
         if d.get('source') == 'coarse' and not coarse:
             return None
-        d = dict(d)
-        d['T'] = np.array(d['T']).reshape(4, 4)
-        # median over the last second (a plate tracker from before 12/21 does not send it: single frames then)
-        d['T_avg'] = np.array(d['T_avg']).reshape(4, 4) if 'T_avg' in d else d['T']
-        return d
+        if d is not self._plate[0]:  # asked for at every 5 ms tick: unpack each message once
+            T = pg.proper(np.reshape(d['T'], (4, 4)))
+            # median over the last second (a plate tracker from before 12/21 does not send it: single frames then)
+            self._plate = (d, {**d, 'T': T, 'T_avg': pg.proper(np.reshape(d['T_avg'], (4, 4))) if 'T_avg' in d else T})
+        return dict(self._plate[1])
 
     def recent_pose(self, n=3, max_age=.8):
         """Median of the last n tracked poses (~0.3 s): quicker than T_avg, but no single noisy frame. Or None."""
@@ -612,16 +613,17 @@ class Handover(HandTake):
         self.a_trail.append(traj.q[-1])
         set_state(self.c, self.state())
 
-    def a_away(self):
-        """Is arm A away from its start pose?"""
-        return self.qa_park is not None and np.max(np.abs(self.qa() - self.qa_park)) >= .01
+    def a_away(self, start=None):
+        """Is arm A away from its start pose (or from the pose given)?"""
+        start = self.qa_park if start is None else start
+        return start is not None and np.max(np.abs(self.qa() - start)) >= .01
 
-    def a_way_back(self, arm_b_too=True):
-        """Arm A's joint moves back to its start pose: one straight move or, where that comes too near the overhead frame
-        (or arm B as it stands now, arm_b_too), the way it came. Raises if neither is clear."""
+    def a_way_back(self, arm_b_too=True, to=None):
+        """Arm A's joint moves back to its start pose (or `to`): one straight move or, where that comes too near the overhead
+        frame (or arm B as it stands now, arm_b_too), the way it came. Raises if neither is clear."""
         q, st, why = self.qa(), self.state(), None
         for stops in ([], [p for p in self.a_trail[::-1] if np.max(np.abs(p - q)) > .01]):
-            pts = [q, *stops, self.qa_park]
+            pts = [q, *stops] + ([self.qa_park] if stops and to is not None else []) + [self.qa_park if to is None else to]
             legs = [self.planner_a.plan_joint_trajectory(p0, p1) for p0, p1 in zip(pts, pts[1:])]
             qs = np.vstack([leg.q for leg in legs])
             problem = self.boxes.ceiling_problem(qs, 'arm_a', st, self.a.frame_margin) or \
@@ -631,14 +633,15 @@ class Handover(HandTake):
             why = why or problem
         raise RuntimeError(why)
 
-    def a_park(self):
-        """Arm A back to where it was at the start (out of arm B's way)."""
-        if self.a_away():
-            legs = self.a_way_back()
-            say(f'Arm A back to its start pose ({sum(leg.time[-1] for leg in legs):.1f} s).')
+    def a_park(self, to=None):
+        """Arm A back to where it was at the start, out of arm B's way (or to the pose given)."""
+        if self.a_away(to):
+            legs = self.a_way_back(to=to)
+            say(f'Arm A {"back to its start pose" if to is None else "out of the way"} '
+                f'({sum(leg.time[-1] for leg in legs):.1f} s).')
             for leg in legs:
                 self.a_move(leg)
-        self.a_trail = []
+        self.a_trail = [] if to is None else [np.asarray(to, float)]
         self.a_zone = False
 
     def b_look_down(self, target, height, q0=None):
@@ -1870,13 +1873,24 @@ def planned_place(ho, a, node, link, hand, seat, out_dir):
     return place
 
 
-def plan_carry(ho, planner, q0, targets):
+def arm_a_waits(ho):
+    """Where arm A can stand while arm B places: its start pose, or that with its base turned a bit (for some places of the
+    engine arm B's forearm passes 4 cm from arm A's start pose)."""
+    yield ho.qa_park
+    for deg in (-20, -30, 10, 20):
+        q = ho.qa_park.copy()
+        q[0] += np.radians(deg)
+        if np.all(q >= ho.model_a.lower) and np.all(q <= ho.model_a.upper) and \
+                not ho.boxes.ceiling_problem([ho.qa_park, q], 'arm_a', ho.state(), ho.a.frame_margin):
+            yield q
+
+
+def plan_carry(ho, planner, q0, targets, wait):
     """Arm B's way from q0 to above the seat (targets[0]), then the straight lowering (targets[1]) and backing away
     (targets[2]). Returns (joint moves to above the seat, lowering, backing away) as planned trajectories. Straight there
     if that is clear; else over one point in between, the quickest that does not dip more than 5 cm, stays under the
-    frame and clears arm A at its start pose. Raises RuntimeError if there is none."""
+    frame and clears arm A at its joints `wait`. Raises RuntimeError if there is none."""
     st, m = ho.state(), planner.model
-    parked = [ho.qa_park if ho.qa_park is not None else ho.qa()]
     T0, why, ends = m.fk(q0), '', []
     for seed in (q0, ho.qb_start):
         try:
@@ -1920,8 +1934,8 @@ def plan_carry(ho, planner, q0, targets):
             problem = f'it would dip {dip * 100:.0f} cm on the way' if dip > .05 else \
                 ho.boxes.ceiling_problem(qs, 'arm_b', st, ho.a.frame_margin)
             if not problem:
-                hit = ho.boxes.first_gap(parked, qs, st)
-                problem = hit and (f'arm B would come within {ho.a.arm_gap * 100:.0f} cm of arm A at its start pose '
+                hit = ho.boxes.first_gap([wait], qs, st)
+                problem = hit and (f'arm B would come within {ho.a.arm_gap * 100:.0f} cm of arm A where it waits '
                                    f'({hit[2]} / {hit[1]})')
             if problem:
                 why = why or problem
@@ -1942,15 +1956,25 @@ def carry_and_place(ho, a, planner, limits, place, hand, seat):
     c = ho.c
     targets = [pose_to_T(x) for x in place.poses]
 
+    def way():
+        """((joint moves, lowering, backing away), where arm A waits meanwhile), planned from where arm B is."""
+        why = None
+        for wait in arm_a_waits(ho):
+            try:
+                return plan_carry(ho, planner, c.snapshot('arm_b')[0], targets, wait), wait
+            except RuntimeError as e:
+                why = why or e
+        raise why
+
     def bring():
         try:
-            legs, low, away = plan_carry(ho, planner, c.snapshot('arm_b')[0], targets)
+            (legs, low, away), wait = way()
         except RuntimeError as e:
             say(f'  {e}: from its start pose instead.')
             arm_a_away(ho)
             ho.b_start_pose()
             try:
-                legs, low, away = plan_carry(ho, planner, c.snapshot('arm_b')[0], targets)
+                (legs, low, away), wait = way()
             except RuntimeError as e2:
                 raise SystemExit(f'{e2}. The plate stays in the gripper: python -u -m tasks.open_gripper (hold it).')
         over = [stage_curve(leg, 0, 1.) for leg in legs]
@@ -1959,12 +1983,12 @@ def carry_and_place(ho, a, planner, limits, place, hand, seat):
         ho.alive(600.)
         carry = chain(*over, down)
         together = False
-        if ho.a_away():
+        if ho.a_away(wait):
             # arm A leaves the engine while arm B brings the plate; arm B waits as long as needed to stay clear
             try:
-                ca, da = chain(*[stage_curve(leg, 0, 1.) for leg in ho.a_way_back(arm_b_too=False)])
-                # (the engine zone rule makes no sense where arm A's start pose is itself near the engine: the boxes decide)
-                ho.pair_curves(carry[0], carry[1], ca, da, 'Carry', zone=not ho.a_in_zone(ho.qa_park))
+                ca, da = chain(*[stage_curve(leg, 0, 1.) for leg in ho.a_way_back(arm_b_too=False, to=wait)])
+                # (the engine zone rule makes no sense where arm A waits near the engine: the boxes decide)
+                ho.pair_curves(carry[0], carry[1], ca, da, 'Carry', zone=not ho.a_in_zone(wait))
                 together = True
             except RuntimeError as e:
                 if 'stopped' in str(e) or HICCUP.search(str(e)):
@@ -1972,7 +1996,7 @@ def carry_and_place(ho, a, planner, limits, place, hand, seat):
                 say(f'  {e}')
         ho.a_zone = False
         if not together:
-            ho.a_park()  # arm A out of the way before arm B goes to the engine
+            ho.a_park(wait)  # arm A out of the way before arm B goes to the engine
             ho.check_b_path(np.vstack([[carry[0](t) for t in np.linspace(0, carry[1], 200)], away.q]))
             ho.here()
             c.max_rate = limits.execution_velocity

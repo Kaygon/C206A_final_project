@@ -458,6 +458,14 @@ def jaw_lanes(scene, T, poly):
     return [int(np.count_nonzero(lane & (np.abs(q[:, 0] - x) < 0.016))) for x in GRASP_X]
 
 
+def proper(T):
+    """T with an exactly orthonormal rotation (poses are rounded in the tracker's messages)."""
+    T = np.array(T, float)
+    U, _, Vt = np.linalg.svd(T[:3, :3])
+    T[:3, :3] = U @ Vt
+    return T
+
+
 def pose_delta(Ta, Tb):
     """(distance m, angle rad) between two plate poses; the angle ignores a 180 deg turn about z
     (a flipped D still lies in the same place)."""
