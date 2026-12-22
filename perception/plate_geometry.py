@@ -32,12 +32,19 @@ from cover_heading import heading_xy  # noqa: E402
 TIP_PAST_TCP = 0.01875
 THICKNESS = 0.0132
 TABLE_INSERTION = THICKNESS - 0.019   # -5.8 mm: the table pick, and what "dz = 0" means for the place height
-GRASP_INSERTION = 0.0                 # handover: TCP level with the face, ~6 mm deeper than the table pick, because
-                                      # the camera can read the face up to ~1 cm too high (12/18) and hands move
+GRASP_INSERTION = -0.003              # handover: 3 mm deeper than the table pick (fingertips ~2.5 mm out below the plate): the
+                                      # hand moves and the camera is a few mm off in depth, either way it still holds
 
 
 def inside(poly, xy):
     """Ray-casting point-in-polygon, vectorised. poly (M,2), xy (N,2)."""
+    xy = np.asarray(xy)
+    near = np.all((xy >= poly.min(0)) & (xy <= poly.max(0)), axis=1)  # most camera points are nowhere near
+    if not near.all():
+        hit = np.zeros(len(xy), bool)
+        if near.any():
+            hit[near] = inside(poly, xy[near])
+        return hit
     x, y = xy[:, 0][:, None], xy[:, 1][:, None]
     x0, y0 = poly[:, 0][None], poly[:, 1][None]
     x1, y1 = np.roll(poly[:, 0], -1)[None], np.roll(poly[:, 1], -1)[None]
@@ -133,6 +140,80 @@ def frame_from_points(P, cam_pos, size_range=((0.075, 0.130), (0.050, 0.100))):
                             'thick_mm': thick * 1000, 'points': len(P)}
 
 
+def on_plate(P, T, poly, grow=1.15, off=0.02):
+    """Share of the points P (world) that lie on the plate at T (outline grown by 15 %, within `off` of its face)."""
+    q = (P - T[:3, 3]) @ T[:3, :3]
+    return float(np.mean(inside(poly * grow, q[:, :2]) & (np.abs(q[:, 2]) < off))) if len(q) else 0.0
+
+
+def plate_guesses(P, cam_pos, poly):
+    """All poses the plate can have given SAM3's cover points in world, when the hand may hide one end of it.
+    Fingers across the end leave a nearly square 75 x 73 mm piece: its long axis (frame_from_points) is then a coin
+    toss, 90 deg wrong half the time. So: the face's plane, the straight sides (smallest rectangle), and from them
+    every way the D fits with one end hidden or none. locate() picks the right one on the camera cloud.
+    Returns [(T, side the hand must be at: '+x' / '-x' / '?')], or a reason (str)."""
+    P = np.asarray(P, float)
+    P = P[np.all(np.isfinite(P), axis=1)]
+    if len(P) < 150:
+        return f'too few cover points ({len(P)})'
+    P = P[np.linalg.norm(P - np.median(P, axis=0), axis=1) < 0.09]
+    keep = np.ones(len(P), bool)
+    for band in (0.012, 0.006, 0.004):  # plane of the face; the rim and a few hand points are dropped
+        c = P[keep].mean(0)
+        n = np.linalg.eigh(np.cov((P[keep] - c).T))[1][:, 0]
+        h = (P - c) @ n
+        keep = np.abs(h - np.median(h)) < band
+        if np.count_nonzero(keep) < 120:
+            return 'the cover points are not flat (mask on the hand too?)'
+    n = n if n @ (np.asarray(cam_pos) - c) > 0 else -n
+    P = P[keep]
+    e1 = np.cross(n, [0.0, 0.0, 1.0] if abs(n[2]) < 0.9 else [1.0, 0.0, 0.0])
+    e1 /= np.linalg.norm(e1)
+    e2 = np.cross(n, e1)
+    uv = np.column_stack([(P - c) @ e1, (P - c) @ e2])
+    best = None
+    for t in np.radians(np.arange(0, 90, 1.5)):  # direction of the straight sides
+        a, b = np.array([np.cos(t), np.sin(t)]), np.array([-np.sin(t), np.cos(t)])
+        area = np.ptp(np.percentile(uv @ a, [2, 98])) * np.ptp(np.percentile(uv @ b, [2, 98]))
+        if best is None or area < best[0]:
+            best = (area, t)
+    xmin, xmax = poly[:, 0].min(), poly[:, 0].max()
+    ymid, width = (poly[:, 1].min() + poly[:, 1].max()) / 2, np.ptp(poly[:, 1])
+    out = []
+    for k in range(4):
+        t = best[1] + k * np.pi / 2
+        a, b = np.array([np.cos(t), np.sin(t)]), np.array([-np.sin(t), np.cos(t)])
+        x0, x1 = np.percentile(uv @ a, [1, 99])
+        y0, y1 = np.percentile(uv @ b, [1, 99])
+        if not (width - 0.018 < y1 - y0 < width + 0.014 and 0.035 < x1 - x0 < xmax - xmin + 0.02):
+            continue
+        R = np.column_stack([a[0] * e1 + a[1] * e2, b[0] * e1 + b[1] * e2, n])
+        starts = [(x0 - xmin, '+x'), (x1 - xmax, '-x')]  # the free tip is where it is seen; the other end is held
+        if x1 - x0 > xmax - xmin - 0.015:  # seen over its whole length (a thumb hides only part of an end)
+            starts.insert(0, ((x0 + x1) / 2 - (xmin + xmax) / 2, '?'))
+        for x, side in starts:
+            out.append((make_T(R, c + R @ np.array([x, (y0 + y1) / 2 - ymid, 0.0])), side))
+    return out or 'not the size of the cover'
+
+
+def locate(guesses, P, poly, outline=None, min_fit=0.55):
+    """Which of plate_guesses() is right, from the wrist camera's points around the plate (world, with the hand in it):
+    the outline must fit AND the hand must be at the end that is hidden. Returns (T, side, quality) or (None, why, 0)."""
+    outline = outline_points(poly) if outline is None else outline
+    best, why = None, 'no guess fits the outline'
+    for T0, side in guesses:
+        T, q = track(P, T0, side, poly, outline, passes=2)
+        if T is None:
+            why = q
+            continue
+        hand, _ = hand_side(P, T, poly)
+        score = q['fit'] + (0.15 if hand in ('+x', '-x') and hand == side else 0.05 if side == '?' else
+                            0.0 if hand == '?' else -0.25)
+        if q['fit'] >= min_fit and (best is None or score > best[0]):
+            best = (score, T, side if side != '?' else (hand if hand in ('+x', '-x') else '?'), q)
+    return best[1:] if best else (None, why, 0)
+
+
 def kabsch(A, B):
     ca, cb = A.mean(0), B.mean(0)
     U, _, Vt = np.linalg.svd((A - ca).T @ (B - cb))
@@ -203,6 +284,13 @@ def outline_points(poly, spacing=0.0015):
     return np.vstack(pts)
 
 
+def outline_normals(M, outline):
+    """Unit normals of the closed outline at its points M."""
+    t = np.roll(outline, -1, 0) - np.roll(outline, 1, 0)
+    n = np.column_stack([t[:, 1], -t[:, 0]]) / np.maximum(np.linalg.norm(t, axis=1, keepdims=True), 1e-9)
+    return n[cKDTree(outline).query(M)[1]]
+
+
 def kabsch2(A, B):
     ca, cb = A.mean(0), B.mean(0)
     U, _, Vt = np.linalg.svd((A - ca).T @ (B - cb))
@@ -237,18 +325,21 @@ def track_once(scene, T_pred, side, poly, outline=None, res=0.002, cut=0.028):
     tip = poly[:, 0].max() if s > 0 else poly[:, 0].min()
     keep_end = (s * (q[:, 0] - tip) < -cut) if s else np.ones(len(q), bool)
     box = (np.abs(q[:, 0]) < 0.08) & (np.abs(q[:, 1]) < 0.065) & keep_end
-    sel = box & (np.abs(q[:, 2]) < 0.012)
+    # first the half that no finger reaches (fingers lie 6-16 mm above the face: with 45 mm of it covered they tilted the
+    # plane by 10 deg), then everything that lies in that plane
+    far = box & (s * (q[:, 0] - tip) < -0.050) if s else box
+    sel = far & (np.abs(q[:, 2]) < 0.012)
     if np.count_nonzero(sel) < 60:
         return None, f'{np.count_nonzero(sel)} points near the predicted face'
-    for band in (0.012, 0.004):  # plane, then refit on the inliers
-        P = q[sel]
-        c = P.mean(0)
-        n = np.linalg.eigh(np.cov((P - c).T))[1][:, 0]
+    for part, band in ((far, 0.006), (far, 0.004), (box, 0.004), (box, 0.004)):
+        Q = q[sel]
+        c = Q.mean(0)
+        n = np.linalg.eigh(np.cov((Q - c).T))[1][:, 0]
         if n[2] < 0:
             n = -n
         if n[2] < np.cos(np.radians(30)):
             return None, 'face turned > 30 deg since the last frame'
-        sel = box & (np.abs((q - c) @ n) < band)
+        sel = part & (np.abs((q - c) @ n) < band)
         if np.count_nonzero(sel) < 60:
             return None, 'face too sparse'
     # plate frame with the new normal (x = old x projected)
@@ -270,6 +361,11 @@ def track_once(scene, T_pred, side, poly, outline=None, res=0.002, cut=0.028):
     if nl == 0:
         return None, 'no face blob'
     occ = lab == (1 + int(np.argmax(ndimage.sum(occ, lab, range(1, nl + 1)))))
+    if s:  # fingers can reach further over the face than `cut`: leave out as much as they hide (at most half of it)
+        cols = np.flatnonzero(occ.sum(axis=1) > 0.5 * np.median(occ.sum(axis=1)[occ.any(axis=1)]))
+        if len(cols):
+            seen = lo[0] + ((cols.max() if s > 0 else cols.min()) + .5) * res
+            cut = float(np.clip(s * (tip - seen) + 0.006, cut, 0.052))
     edge = occ & ~ndimage.binary_erosion(occ)
     if s:  # the boundary where the fingers cut the face is not the plate's edge
         ii = np.argwhere(edge)
@@ -290,6 +386,23 @@ def track_once(scene, T_pred, side, poly, outline=None, res=0.002, cut=0.028):
             return None, 'outline does not match'
         dR, dt = kabsch2(Mp[m], B[idx[m]])
         R2, t2 = dR @ R2, dR @ t2 + dt
+    # Matching nearest points hardly turns the plate when most of what is left to see is its round end (held by the straight
+    # end, 40 mm covered: up to 24 deg off for seconds). Distances along the edge's normal find the turn in a few steps.
+    N = outline_normals(M, outline)
+    for k in range(12):
+        Mp, Nr = M @ R2.T + t2, N @ R2.T
+        dist, idx = tree.query(Mp, distance_upper_bound=0.006 if k < 6 else 0.004)
+        m = np.isfinite(dist)
+        if m.sum() < 30:
+            return None, 'outline does not match'
+        J = np.column_stack([Nr[m], Mp[m, 0] * Nr[m, 1] - Mp[m, 1] * Nr[m, 0]])
+        r = np.sum((B[idx[m]] - Mp[m]) * Nr[m], axis=1)
+        dx, dy, turn = np.linalg.solve(J.T @ J + np.diag([1e-3, 1e-3, 1e-6]) * m.sum(), J.T @ r)
+        turn = float(np.clip(turn, -.1, .1))
+        dR = np.array([[np.cos(turn), -np.sin(turn)], [np.sin(turn), np.cos(turn)]])
+        R2, t2 = dR @ R2, dR @ t2 + np.array([dx, dy])
+        if abs(turn) < 1e-4 and np.hypot(dx, dy) < 1e-5:
+            break
     Mp = M @ R2.T + t2
     dist, _ = tree.query(Mp, distance_upper_bound=0.003)
     fit = float(np.isfinite(dist).mean())
@@ -329,6 +442,20 @@ def hand_side(scene, T, poly, margin=0.006, reach=0.06, min_points=25):
     if ranked[0] < min_points or ranked[0] < 2 * ranked[1]:
         return '?', counts
     return best, counts
+
+
+GRASP_X = (-0.015, 0.0, 0.015)  # where along the plate the jaw can take it
+
+
+def jaw_lanes(scene, T, poly):
+    """Is something (a finger, the palm) where the gripper's two fingers go down beside the plate? Number of camera
+    points in both lanes for each grasp position of GRASP_X: ~0 = free. This is what keeps your fingers out of the jaw,
+    however you hold the plate."""
+    q = (scene - T[:3, 3]) @ T[:3, :3]
+    ymid, half = (poly[:, 1].min() + poly[:, 1].max()) / 2, np.ptp(poly[:, 1]) / 2
+    y = np.abs(q[:, 1] - ymid)
+    lane = (y > half + 0.005) & (y < half + 0.024) & (q[:, 2] > -0.024) & (q[:, 2] < 0.045)
+    return [int(np.count_nonzero(lane & (np.abs(q[:, 0] - x) < 0.016))) for x in GRASP_X]
 
 
 def pose_delta(Ta, Tb):
@@ -396,6 +523,33 @@ def drift(T_ref, T):
     return dp, float(np.degrees(pose_delta(T_ref, T)[1]))
 
 
+def grasp_at(T_plate, gx, R_tcp_ref, poly, insertion=GRASP_INSERTION, roll=1):
+    """TCP pose (world) that takes the plate across its width at `gx` (m along the plate), and that width.
+    TCP z = into the face, TCP x = jaw axis. The jaw is symmetrical: roll 1 = the way round that is nearest to
+    R_tcp_ref, -1 = the other one (180 deg)."""
+    n, ex, ey = T_plate[:3, 2], T_plate[:3, 0], T_plate[:3, 1]
+    x = (ey if ey @ R_tcp_ref[:, 0] >= 0 else -ey) * roll
+    return (make_T(np.column_stack([x, np.cross(-n, x), -n]), T_plate[:3, 3] + ex * gx - n * insertion),
+            width_at(poly, gx))
+
+
+def arc_step(T0, F, at, max_turn, max_move):
+    """Next pose (world) on the way from T0 to F around the point `at`: turns at most max_turn (rad) and moves at
+    most max_move (m), and stays as far from `at` as the two ends are (an arc, not a straight line through the hand).
+    Returns (pose, True if it is F)."""
+    from scipy.spatial.transform import Rotation
+    w = Rotation.from_matrix(T0[:3, :3].T @ F[:3, :3]).as_rotvec()
+    v0, v1 = T0[:3, 3] - at, F[:3, 3] - at
+    r0, r1 = max(np.linalg.norm(v0), 1e-6), max(np.linalg.norm(v1), 1e-6)
+    u0, u1 = v0 / r0, v1 / r1
+    ang = float(np.arccos(np.clip(u0 @ u1, -1, 1)))
+    s = min(1.0, max_turn / max(np.linalg.norm(w), 1e-9), max_move / max(ang * max(r0, r1) + abs(r1 - r0), 1e-9))
+    if s >= 1.0:
+        return F.copy(), True
+    u = (np.sin((1 - s) * ang) * u0 + np.sin(s * ang) * u1) / np.sin(ang) if 1e-4 < ang < np.pi - 1e-3 else u1
+    return make_T(T0[:3, :3] @ Rotation.from_rotvec(s * w).as_matrix(), at + u * (r0 + s * (r1 - r0))), False
+
+
 def grasp_pose(T_plate, side, R_tcp_ref, poly, offset=0.015, insertion=GRASP_INSERTION):
     """TCP pose (world) that grabs the plate across its width, `offset` from the centroid towards the free end,
     TCP `insertion` below the face (fingertips TIP_PAST_TCP further).
@@ -404,13 +558,7 @@ def grasp_pose(T_plate, side, R_tcp_ref, poly, offset=0.015, insertion=GRASP_INS
     Returns (T_world_tcp, opening_needed_m) or (None, reason)."""
     if side not in ('+x', '-x'):
         return None, f'hand position "{side}": hold the plate by one END'
-    gx = -offset if side == '+x' else offset
-    n, ex, ey = T_plate[:3, 2], T_plate[:3, 0], T_plate[:3, 1]
-    p = T_plate[:3, 3] + ex * gx - n * insertion
-    z = -n
-    x = ey if ey @ R_tcp_ref[:, 0] >= 0 else -ey
-    R = np.column_stack([x, np.cross(z, x), z])
-    return make_T(R, p), width_at(poly, gx)
+    return grasp_at(T_plate, -offset if side == '+x' else offset, R_tcp_ref, poly, insertion)
 
 
 def in_hand(views, T_tool0_tcp, thickness=THICKNESS, insertion=TABLE_INSERTION):
@@ -514,21 +662,27 @@ def fit_both_ways(scene, T_pred, poly, outline=None):
     return ok[0][0], ok[0][1], float(margin)
 
 
-def fit_grip(scene, T_pred, poly, outline=None, tie=0.08, slides=(0., .012, -.012)):
-    """fit_both_ways for a plate that was grabbed roughly: also starts from T_pred slid along the plate's length.
-    If the two directions of the D fit about equally well (< tie), the direction of T_pred is kept.
+WIDE = dict(slides=(0., .014, -.014, .028, -.028, .042, -.042), yaws=(0., 18., -18.), tie=0.0)
+
+
+def fit_grip(scene, T_pred, poly, outline=None, tie=0.08, slides=(0., .012, -.012), yaws=(0.,)):
+    """fit_both_ways for a plate that was grabbed roughly: also starts from T_pred slid along the plate's length (and
+    turned by `yaws` deg). If the two directions of the D fit about equally well (< tie), the direction of T_pred is
+    kept. **WIDE: nothing is known about the grip (a person put the plate into the gripper).
     Returns (T, quality, margin) or (None, reason, 0)."""
+    from scipy.spatial.transform import Rotation
     outline = outline_points(poly) if outline is None else outline
     best, why = [None, None], ''
-    for k, turn in enumerate((np.eye(4), np.diag([-1., -1., 1., 1.]))):
-        for s in slides:
-            T0 = T_pred.copy()
-            T0[:3, 3] += T_pred[:3, 0] * s
-            T, q = track(scene, T0 @ turn, '?', poly, outline, passes=3)
-            if T is None:
-                why = q
-            elif best[k] is None or q['fit'] > best[k][1]['fit']:
-                best[k] = (T, q)
+    ends = (np.eye(4), np.diag([-1., -1., 1., 1.]))
+    for k, s, yaw in ((k, s, y) for k in (0, 1) for s in slides for y in yaws):
+        T0 = T_pred.copy()
+        T0[:3, 3] += T_pred[:3, 0] * s
+        T0[:3, :3] = T0[:3, :3] @ Rotation.from_euler('z', yaw, degrees=True).as_matrix()
+        T, q = track(scene, T0 @ ends[k], '?', poly, outline, passes=3)
+        if T is None:
+            why = q
+        elif best[k] is None or q['fit'] > best[k][1]['fit']:
+            best[k] = (T, q)
     fits = [b[1]['fit'] if b else 0.0 for b in best]
     if not any(best):
         return None, why, 0.0

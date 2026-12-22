@@ -16,13 +16,25 @@ Saves calibration/captures/<name>_<time>/:
 import argparse
 import os
 import time
-import warnings
 
 import cv2
 import numpy as np
 import yaml
 
 import calib_common as cc
+
+
+def depth_median(frames):
+    """np.nanmedian over the frames (list of equal-sized arrays, NaN = no data), ~4x faster: this ran for several seconds
+    on a busy Jetson with the arm waiting for it."""
+    stack = np.stack(frames)
+    out = np.empty(stack.shape[1:], np.float32)
+    for k in range(0, stack.shape[1], 100):
+        s = np.sort(stack[:, k:k + 100], axis=0)                    # NaN sorts to the end
+        n = np.sum(np.isfinite(s), axis=0)
+        lo, hi = np.maximum(n - 1, 0) // 2, np.minimum(np.maximum(n, 1) // 2, len(s) - 1)
+        out[k:k + 100] = (np.take_along_axis(s, lo[None], 0)[0] + np.take_along_axis(s, hi[None], 0)[0]) / 2
+    return out
 
 
 def main():
@@ -53,9 +65,12 @@ def main():
         T_world_opt = node.lookup_still(config["world_frame"], optical)
         end = time.time() + 10
         while len(depths) < args.frames and time.time() < end:
-            time.sleep(0.05)
+            time.sleep(0.02)
         if len(depths) < 3:
             raise RuntimeError("no depth images. Check: ros2 topic list | grep depth")
+        bgr = cc.image_msg_to_bgr(node.latest(args.camera)[0])
+        node.lookup_still(config["world_frame"], optical, wait_s=0.05)
+        print("frames taken: the camera may move now", flush=True)
         # depth frames can arrive at different sizes (several publishers / resolutions):
         # keep the most common size, then bring it to the colour image size if needed
         shapes = {}
@@ -69,10 +84,7 @@ def main():
         if shape != target:
             print(f"  resizing depth {shape} -> {target}")
             depths = [cv2.resize(d, (target[1], target[0]), interpolation=cv2.INTER_NEAREST) for d in depths]
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            depth = np.nanmedian(np.stack(depths), axis=0).astype(np.float32)
-        bgr = cc.image_msg_to_bgr(node.latest(args.camera)[0])
+        depth = depth_median(depths)
         if depth.shape != bgr.shape[:2]:
             raise RuntimeError(f"depth {depth.shape} and colour {bgr.shape[:2]} sizes differ")
 

@@ -2,7 +2,8 @@
 
   python -u -m tasks.run_home -- python -u -m tasks.handover --execute --max-wrist-z 0.92
 
-1. If the arms are not at HOME: 5 s countdown, then both arms go HOME (the same start pose every run).
+1. If the arms are not at HOME: 5 s countdown, then both arms go HOME (the same start pose every run). At HOME already:
+   your task starts at once.
 2. Your task runs (all prompts work as usual).
 3. When it ends for any reason (finished, error, safety stop, Ctrl-C): countdown, then both arms go HOME again
    (5 s, also after a stop). The trip home is planned and checked first; if it is not clear,
@@ -20,21 +21,8 @@ import os
 import re
 import subprocess
 import sys
-import time
 
 HOME_CMD = [sys.executable, '-u', '-m', 'tasks.home_pose', '--execute', '--yes']
-
-
-def countdown(what, delay):
-    print(f'\n>>> {what} in {delay} s. Hand on the E-stop. Ctrl-C cancels.', flush=True)
-    try:
-        for s in range(delay, 0, -1):
-            print(f'    {s} ...', flush=True)
-            time.sleep(1.)
-    except KeyboardInterrupt:
-        print('    cancelled: the arms stay where they are.', flush=True)
-        return False
-    return True
 
 
 STOP_WORDS = re.compile(r'STOPPED|Traceback|Interrupted|stopped \(exit|E-stop|Conflict|emergency', re.I)
@@ -54,14 +42,17 @@ def ask_home():
 
 
 def go_home(delay, what):
-    """'ok', 'cancel' (you pressed Ctrl-C in the countdown) or 'fail'."""
-    if not countdown(what, delay):
+    """'ok', 'cancel' (you pressed Ctrl-C in the countdown) or 'fail'. The countdown is tasks.home_pose's: it plans the trip
+    first and does not count at all when both arms are at HOME already."""
+    p = subprocess.Popen(HOME_CMD + ['--countdown', str(delay), '--what', what])
+    while True:
+        try:
+            rc = p.wait()
+            break
+        except KeyboardInterrupt:
+            pass  # home_pose got the same Ctrl-C: it cancels the countdown or stops the arms, then ends
+    if rc == 3:
         return 'cancel'
-    try:
-        rc = subprocess.call(HOME_CMD)
-    except KeyboardInterrupt:
-        print('Home trip interrupted. Inspect robot.', flush=True)
-        return 'fail'
     if rc != 0:
         print(f'Home trip failed (exit {rc}). The arms may not be home: look at them before the next run.', flush=True)
         return 'fail'

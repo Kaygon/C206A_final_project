@@ -158,6 +158,76 @@ def chamfer_search_dir(maps, pts, normals, weights, res, angles):
     return (best[0] * res, best[1], best[2])
 
 
+QUICK_OK_MM = 1.0  # good matches score 0.62-0.79 mm (15 captures): above this the full search runs as well
+
+
+def score_near(maps, pts, normals, weights, res, th, centre, reach):
+    """chamfer_search_dir's score for one rotation, only for template origins within `reach` px of `centre`.
+    Returns (score_px, origin px)."""
+    H, W = maps[0].shape
+    q = pts @ rot(th).T / res
+    lo = np.floor(q.min(axis=0)).astype(int)
+    idx = np.round(q - lo).astype(int)
+    size = idx.max(axis=0) + 1
+    first = np.round(centre).astype(int) + lo
+    x = np.arange(max(first[0] - reach, 0), min(first[0] + reach, W - size[0]) + 1)
+    y = np.arange(max(first[1] - reach, 0), min(first[1] + reach, H - size[1]) + 1)
+    if not len(x) or not len(y):
+        return np.inf, None
+    bins = np.floor(np.mod(normals + th, np.pi) / (np.pi / NBINS)).astype(int) % NBINS
+    total = np.zeros((len(y), len(x)))
+    for b in np.unique(bins):
+        i = idx[bins == b]
+        rows = (y[:, None] + i[:, 1])[:, None, :]
+        cols = (x[:, None] + i[:, 0])[None, :, :]
+        total += maps[b][rows, cols] @ weights[bins == b]
+    k = np.unravel_index(np.argmin(total), total.shape)
+    return total[k] / weights.sum(), np.array([x[k[1]], y[k[0]]], float) - lo
+
+
+def quick_search(maps, pts, normals, weights, res, step_deg, keep=16):
+    """The same search as chamfer_search_dir over the whole picture, ~20x less work: every rotation (6 deg apart) at a
+    quarter of the resolution, then only around the `keep` best places at half and at full resolution.
+    Returns (score_mm, theta, centre_px) like chamfer_search_dir."""
+    half = [cv2.resize(m, None, fx=.5, fy=.5, interpolation=cv2.INTER_AREA) * .5 for m in maps]
+    tiny = [cv2.resize(m, None, fx=.5, fy=.5, interpolation=cv2.INTER_AREA) * .5 for m in half]
+    H, W = tiny[0].shape
+    found = []
+    for th in np.radians(np.arange(0, 360, 6.)):
+        q = pts @ rot(th).T / (4 * res)
+        lo = np.floor(q.min(axis=0)).astype(int)
+        idx = np.round(q - lo).astype(int)
+        tw, thh = idx.max(axis=0) + 1
+        if tw >= W or thh >= H:
+            continue
+        bins = np.floor(np.mod(normals + th, np.pi) / (np.pi / NBINS)).astype(int) % NBINS
+        total = 0.
+        for b in np.unique(bins):
+            sel = bins == b
+            templ = np.zeros((thh, tw), np.float32)
+            np.add.at(templ, (idx[sel, 1], idx[sel, 0]), weights[sel])
+            total = total + cv2.matchTemplate(tiny[b], templ, cv2.TM_CCORR)
+        for _ in range(3):  # the best three places for this rotation
+            _, _, loc, _ = cv2.minMaxLoc(total)
+            if not np.isfinite(total[loc[1], loc[0]]):
+                break
+            found.append((float(total[loc[1], loc[0]]), th, np.array(loc, float) - lo))
+            total[max(loc[1] - 4, 0):loc[1] + 5, max(loc[0] - 4, 0):loc[0] + 5] = np.inf
+    best = []
+    for _, th0, c in sorted(found, key=lambda f: f[0])[:keep]:
+        tries = [(*score_near(half, pts, normals, weights, 2 * res, th0 + d, 2 * c, 5), th0 + d)
+                 for d in np.radians((-4., -2., 0., 2., 4.))]
+        best.append(min(tries, key=lambda t: t[0]))
+    best = [b for b in sorted(best, key=lambda t: t[0])[:3] if b[1] is not None]
+    out = (np.inf, 0., None)
+    for _, c, th0 in best:
+        for th in th0 + np.radians(np.arange(-3., 3.001, step_deg / 8)):
+            score, centre = score_near(maps, pts, normals, weights, res, th, 2 * c, 5)
+            if score * res < out[0]:
+                out = (float(score * res), float(th), centre)
+    return out
+
+
 def find_holes(gray, pred_px, res, search_mm=4.0):
     """Darkest round spot near each predicted hole centre (blurred minimum, then centroid)."""
     found = []
@@ -244,13 +314,16 @@ def match(meta, depth, bgr, tpl, args):
         blur = cv2.GaussianBlur(g, (0, 0), 0.6 / args.res)
         edges = cv2.Canny(blur, args.canny[0], args.canny[1])
         maps = direction_maps(blur, edges, args.clip_mm / args.res)
-        # coarse: half resolution, all rotations
-        small = [cv2.resize(m, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA) * 0.5 for m in maps]
-        coarse = chamfer_search_dir(small, tpts, normals, weights, 2 * args.res,
-                                    np.radians(np.arange(0, 360, args.step)))
-        th0 = coarse[1]
-        fine = chamfer_search_dir(maps, tpts, normals, weights, args.res,
-                                  th0 + np.radians(np.arange(-args.step, args.step + 1e-9, args.step / 8)))
+        fine = None if args.full_search else quick_search(maps, tpts, normals, weights, args.res, args.step)
+        if fine is None or fine[2] is None or fine[0] > QUICK_OK_MM:  # not a clear match: look everywhere, slowly
+            # coarse: half resolution, all rotations
+            small = [cv2.resize(m, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA) * 0.5 for m in maps]
+            coarse = chamfer_search_dir(small, tpts, normals, weights, 2 * args.res,
+                                        np.radians(np.arange(0, 360, args.step)))
+            full = chamfer_search_dir(maps, tpts, normals, weights, args.res,
+                                      coarse[1] + np.radians(np.arange(-args.step, args.step + 1e-9, args.step / 8)))
+            if fine is None or fine[2] is None or full[0] < fine[0]:
+                fine = full
         score, th, c_px = fine
         if c_px is None:
             raise SystemExit("no match: the engine rim is not fully in the picture. Move the camera above the engine "
@@ -322,6 +395,8 @@ def main():
     parser.add_argument("--template", default=os.path.join(FOLDER, "cover_template.yaml"))
     parser.add_argument("--res", type=float, default=0.5, help="ortho resolution, mm per pixel")
     parser.add_argument("--step", type=float, default=2.0, help="coarse rotation step, deg")
+    parser.add_argument("--full-search", action="store_true", help="the old slow search (also used by itself when the "
+                        "quick one finds no clear match)")
     parser.add_argument("--shrink-mm", type=float, default=1.5, help="shrink the depth outline (it is a bit big)")
     parser.add_argument("--hole-weight", type=float, default=3.0)
     parser.add_argument("--clip-mm", type=float, default=6.0, help="cap on edge distance (robust to clutter)")

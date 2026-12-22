@@ -53,6 +53,21 @@ def read_state(c):
     return state, qs, jaws
 
 
+def countdown(node, what, seconds):
+    """Count down with fresh joint feedback coming in. False if Ctrl-C was pressed."""
+    print(f'\n>>> {what} in {seconds} s. Hand on the E-stop. Ctrl-C cancels.', flush=True)
+    try:
+        for s in range(seconds, 0, -1):
+            print(f'    {s} ...', flush=True)
+            end = time.monotonic() + 1.
+            while time.monotonic() < end:
+                rclpy.spin_once(node, timeout_sec=.02)
+    except KeyboardInterrupt:
+        print('    cancelled: the arms stay where they are.', flush=True)
+        return False
+    return True
+
+
 def load_home():
     try:
         with open(HOME_FILE) as f:
@@ -70,7 +85,10 @@ def main():
                    help='store HOME from 12 joint angles in degrees (arm A j0..j5, then arm B j0..j5); no motion')
     p.add_argument('--execute', action='store_true')
     p.add_argument('--one-at-a-time', action='store_true', help='never move both arms together')
-    p.add_argument('--yes', action='store_true', help='no HOME prompt (used by tasks.run_home, which counts down 5 s)')
+    p.add_argument('--yes', action='store_true', help='no Enter prompt (used by tasks.run_home, with --countdown)')
+    p.add_argument('--countdown', type=int, default=0, help='s to count down before the arms move (nothing to wait for if '
+                   'they are at HOME already). Ctrl-C in it cancels the trip: exit code 3')
+    p.add_argument('--what', default='Both arms go to the HOME pose', help='text of the countdown')
     p.add_argument('--velocity', type=float, default=.375)
     p.add_argument('--acceleration', type=float, default=.75)
     p.add_argument('--max-travel-deg', type=float, default=220., help='refuse bigger moves of joints 0-4 (wrist 3 = joint 5 may turn up to its limits: it only spins the gripper)')
@@ -293,6 +311,8 @@ def main():
             return
         if not a.yes:
             gate(node, 'HOME')
+        if a.countdown > 0 and not countdown(node, a.what, a.countdown):
+            sys.exit(3)
         try:
             tfl.unregister()  # no tf callbacks inside the 5 ms streaming loop
         except Exception:

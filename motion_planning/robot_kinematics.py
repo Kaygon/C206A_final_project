@@ -1,4 +1,5 @@
 """Read-only URDF-to-PyKDL kinematics; positions in metres, angles in radians."""
+import copy
 import xml.etree.ElementTree as ET
 import numpy as np
 import PyKDL as kdl
@@ -97,6 +98,13 @@ class RobotKinematics:
         self.jac_solver=kdl.ChainJntToJacSolver(self.chain)
         self.vel_solver=kdl.ChainIkSolverVel_pinv(self.chain)
         self.ik_solver=kdl.ChainIkSolverPos_NR_JL(self.chain,jarray(self.lower),jarray(self.upper),self.fk_solver,self.vel_solver,200,1e-6)
+
+    def quick(self,iterations=30):
+        """The same arm with an IK solver that gives up after a few iterations: for near targets inside a 5 ms
+        streaming loop, where a pose that cannot be reached must not cost 200 iterations."""
+        q=copy.copy(self)
+        q.ik_solver=kdl.ChainIkSolverPos_NR_JL(self.chain,jarray(self.lower),jarray(self.upper),self.fk_solver,self.vel_solver,iterations,1e-6)
+        return q
 
     def fk(self,q):
         """Return base-from-TCP homogeneous pose for six joint angles."""

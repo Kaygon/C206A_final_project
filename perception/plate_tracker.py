@@ -38,7 +38,7 @@ from visualization_msgs.msg import Marker
 from perception import plate_geometry as pg
 
 WORLD = 'world'
-VERSION = 2  # 2: T_avg and the 10 mm / 8 deg 'still' (tasks.handover asks for a restart if an older one is running)
+VERSION = 3  # 3: finds a plate with one end hidden by fingers, jaw lanes (tasks.handover refuses an older tracker)
 RAW = '/arm_b_wrist_camera/zed_node/point_cloud/cloud_registered'
 
 
@@ -64,15 +64,20 @@ class PlateTracker(Node):
     def __init__(self, a):
         super().__init__(a.name)
         self.a = a
+        # tf in its own node + thread (as in tasks.handover): in this node's own callbacks a transform that is a few ms late
+        # never came, the wait ran out (0.1 s per frame) and the newest one was used
         self.buf = Buffer(cache_time=Duration(seconds=20.))
-        self.tfl = TransformListener(self.buf, self)
+        self.tf_node = Node(a.name + '_tf')
+        self.tfl = TransformListener(self.buf, self.tf_node, spin_thread=True)
         _, self.poly, tpl = pg.plate_model(3.0)
         self.outline = pg.outline_points(self.poly)
         self.T = None             # world <- plate
         self.t_pose = None        # stamp (s) of self.T
         self.vel = np.zeros(3)
         self.hist = collections.deque(maxlen=200)
+        self.raws = collections.deque(maxlen=int(np.ceil(1.6 * a.rate)))
         self.sides = collections.deque(maxlen=7)
+        self.lanes = collections.deque(maxlen=5)  # points where the gripper's fingers would go (pg.jaw_lanes)
         self.side = '?'
         self.last_ok = 0.0        # wall time of the last good update
         self.last_any = 0.0       # wall time of the last good OR coarse update
@@ -131,6 +136,7 @@ class PlateTracker(Node):
         self.d_checked, self.d_margin = False, 0.0
         self.hist.clear()
         self.sides.clear()
+        self.lanes.clear()
         self.side = '?'
         self.get_logger().info(f'plate (re)acquired from SAM3: {why}')
 
@@ -140,6 +146,7 @@ class PlateTracker(Node):
         self.T, self.t_pose = None, None
         self.hist.clear()
         self.sides.clear()
+        self.lanes.clear()
         self.side = '?'
         self.last_reason = why
 
@@ -157,33 +164,78 @@ class PlateTracker(Node):
             self.last_reason = f'tf: {e}'
             return
         P = xyz_of(msg) @ T_wc[:3, :3].T + T_wc[:3, 3]
-        T0, info = pg.frame_from_points(P, T_wc[:3, 3])
-        if T0 is None:
+        guesses = pg.plate_guesses(P, T_wc[:3, 3], self.poly)
+        if isinstance(guesses, str):
             self.sam3_miss += 1
-            self.last_reason = 'SAM3 points: ' + info
+            self.last_reason = 'SAM3 points: ' + guesses
             return
         self.sam3_miss, self.sam3_seen = 0, time.time()
-        if T0[2, 3] < self.a.table_z + self.a.min_height:
-            self.last_reason = f'cover lies on the table (face {T0[2, 3] * 1000:.0f} mm): not a handover'
+        face = float(np.median([T[2, 3] for T, _ in guesses]))
+        if face < self.a.table_z + self.a.min_height:
+            self.last_reason = f'cover lies on the table (face {face * 1000:.0f} mm): not a handover'
             if self.T is not None:
                 self.lose(self.last_reason)
             return
-        if self.T is None:
-            self.reset(T0, stamp, f"{info['points']} points, {info['length_mm']:.0f} x {info['width_mm']:.0f} mm")
+        # Does the track still sit on what SAM3 sees? Compared by the points themselves: fingers over one end make
+        # SAM3's own idea of the long axis jump by 90 deg, which used to restart the track (and 'still') every second.
+        then = self.pose_at(stamp) if self.T is not None else None
+        if self.T is not None and (then is None or pg.on_plate(P, then, self.poly) > 0.7):
             return
-        then = self.pose_at(stamp)
-        if then is not None:
-            d, ang = pg.pose_delta(then, T0)
-            if d > self.a.sam3_reset_m or np.degrees(ang) > 25:
-                self.reset(T0, stamp, f'tracker disagreed with SAM3 by {d * 1000:.0f} mm / {np.degrees(ang):.0f} deg')
+        # (re)find it: SAM3 says which object and where its straight sides are; the camera cloud taken at the same
+        # moment says which way round it is and at which end the hand holds it
+        T, side, q = self.find(guesses, stamp)
+        if T is None:
+            self.last_reason = f'SAM3 sees the cover; {side}'
+            return
+        if self.T is None:
+            why = f"{len(P)} points, held at {side}, outline fit {q['fit']:.2f}"
+        else:
+            why = f'tracker was off what SAM3 sees ({pg.on_plate(P, then, self.poly):.0%} of it on the plate)'
+        self.reset(T, stamp, why)
+        if side in ('+x', '-x'):
+            self.sides.extend([side] * 4)
+            self.side = side
+        for m in [m for m in self.raws if self.stamp_of(m) > stamp + 0.05]:  # catch up to now
+            if self.T is None:
+                break
+            self.update(m, time.time())
+
+    @staticmethod
+    def stamp_of(msg):
+        return msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+
+    def find(self, guesses, stamp):
+        """The guess that fits the wrist cloud closest in time to SAM3's picture. (T, side, quality) or (None, why, 0)."""
+        if not self.raws:
+            return None, 'no wrist camera cloud yet', 0
+        msg = min(self.raws, key=lambda m: abs(self.stamp_of(m) - stamp))
+        try:
+            T_wc = self.lookup(msg.header.frame_id, msg.header.stamp)
+        except Exception as e:
+            return None, f'tf: {e}', 0
+        c = np.mean([T[:3, 3] for T, _ in guesses], axis=0)
+        P = self.near(msg, T_wc, c)
+        return pg.locate(guesses, P, self.poly, self.outline) if len(P) >= 80 else (None, 'nothing there now', 0)
+
+    def near(self, msg, T_wc, c):
+        """Camera points within --gate-m of c, in world, one per 2.5 mm."""
+        c_cam = np.linalg.inv(T_wc) @ np.r_[c, 1.0]
+        P = xyz_of(msg)
+        P = P[np.sum((P - c_cam[:3]) ** 2, axis=1) < self.a.gate_m ** 2]
+        return pg.voxel(P @ T_wc[:3, :3].T + T_wc[:3, 3], 0.0025)
 
     # ------------------------------------------------------------------ wrist cloud: where it is now
     def on_raw(self, msg):
         now = time.time()
-        if self.T is None or now - self.last_raw < 1.0 / self.a.rate:
+        if now - self.last_raw < 0.9 / self.a.rate:
             return
         self.last_raw = now
-        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        self.raws.append(msg)  # the last ~1.5 s, for find()
+        if self.T is not None:
+            self.update(msg, now)
+
+    def update(self, msg, now):
+        stamp = self.stamp_of(msg)
         try:
             T_wc = self.lookup(msg.header.frame_id, msg.header.stamp)
         except Exception as e:
@@ -192,10 +244,7 @@ class PlateTracker(Node):
         dt = float(np.clip(stamp - self.t_pose, 0.0, 0.5))
         T_pred = self.T.copy()
         T_pred[:3, 3] += np.clip(self.vel * dt, -0.05, 0.05)
-        c_cam = np.linalg.inv(T_wc) @ np.r_[T_pred[:3, 3], 1.0]
-        P = xyz_of(msg)
-        P = P[np.sum((P - c_cam[:3]) ** 2, axis=1) < self.a.gate_m ** 2]
-        P = pg.voxel(P @ T_wc[:3, :3].T + T_wc[:3, 3], 0.0025)
+        P = self.near(msg, T_wc, T_pred[:3, 3])
         T_new, q = (None, f'{len(P)} points around the plate') if len(P) < 80 else \
             pg.track(P, T_pred, self.side, self.poly, self.outline)
         if T_new is not None and not isinstance(q, dict):  # never crash the tracker on a bad quality value
@@ -227,6 +276,7 @@ class PlateTracker(Node):
                     self.get_logger().info(f'D turned round: the round end is the other way ({-self.d_margin:.2f} better fit)')
                 self.d_checked = True
         side, counts = pg.hand_side(P, T_new, self.poly)
+        self.lanes.append(pg.jaw_lanes(P, T_new, self.poly))
         self.sides.append(side)
         votes = collections.Counter(self.sides).most_common(1)[0]
         self.side = votes[0] if votes[1] >= 4 else '?'
@@ -240,7 +290,7 @@ class PlateTracker(Node):
         out = {'v': VERSION, 'stamp': stamp, 'T': np.round(T_new, 5).reshape(-1).tolist(),
                'T_avg': np.round(T_avg, 5).reshape(-1).tolist(), 'n_avg': n_avg, 'fit': round(q['fit'], 3),
                'rmse_mm': round(q['rmse_mm'], 2), 'still_s': round(still, 2), 'hand': self.side,
-               'hand_now': side, 'counts': counts, 'speed_mm_s': round(float(np.linalg.norm(self.vel)) * 1000, 1),
+               'hand_now': side, 'counts': counts, 'lanes': np.median(self.lanes, axis=0).astype(int).tolist(), 'speed_mm_s': round(float(np.linalg.norm(self.vel)) * 1000, 1),
                'tilt_deg': round(float(np.degrees(np.arccos(np.clip(n[2], -1, 1)))), 1),
                'cam_dist_m': round(float(np.linalg.norm(T_wc[:3, 3] - T_new[:3, 3])), 3),
                'sam3_age_s': round(now - self.sam3_seen, 1), 'd_checked': self.d_checked,
@@ -307,7 +357,7 @@ class PlateTracker(Node):
                                                      'sam3_age_s': round(now - self.sam3_seen, 1)})))
 
 
-def main():
+def arguments(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--camera', choices=['arm_b', 'arm_a'], default='arm_b',
                    help="arm_a: arm A's wrist camera, started from arm B's tracker (no SAM3), publishes /handover/plate_a")
@@ -324,19 +374,23 @@ def main():
                         'long after the last good fit, so the camera stays locked on; 0 = off')
     p.add_argument('--coarse-r', type=float, default=0.07, help='coarse: points this close to the predicted centre (m)')
     p.add_argument('--sam3-misses', type=int, default=6, help='SAM3 frames without the cover before lost')
-    p.add_argument('--sam3-reset-m', type=float, default=0.03, help='SAM3 vs tracker disagreement that resets')
     p.add_argument('--still-mm', type=float, default=10., help='a hand is never quite still: within this of the '
                    'median pose of the last second counts as still (was 5 mm from the newest frame)')
     p.add_argument('--still-deg', type=float, default=8.)
     p.add_argument('--table-z', type=float, default=.082)
     p.add_argument('--min-height', type=float, default=.04, help='a face lower than this above the table = on the table')
-    a = p.parse_args()
+    a = p.parse_args(argv)
     a.raw_topic = a.raw_topic or RAW.replace('arm_b', a.camera)
     a.out_topic = a.out_topic or ('/handover/plate' if a.camera == 'arm_b' else '/handover/plate_a')
     if a.camera == 'arm_a':
         a.seed_topic = a.seed_topic or '/handover/plate'
         a.sam3_topic = 'none'  # SAM3 points are arm B's camera; arm A's tracker starts from arm B's tracker
     a.name = 'plate_tracker' if a.camera == 'arm_b' else 'plate_tracker_a'
+    return a
+
+
+def main():
+    a = arguments()
     rclpy.init()
     node = PlateTracker(a)
     try:
@@ -344,6 +398,11 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        try:
+            node.tfl.unregister()
+            node.tf_node.destroy_node()
+        except Exception:
+            pass
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

@@ -33,7 +33,8 @@ class TrajectoryPlanner:
     def _ik_once(self,target,seed):
         rc,q,(p,r)=self.model.solve(target,seed)
         self.check_q(q)
-        if rc!=0 or p>.001 or r>np.deg2rad(.2):
+        # rc -5 = the solver ran out of iterations before its own 1 um; the pose reached is checked here anyway
+        if p>.001 or r>np.deg2rad(.2) or (rc!=0 and (rc!=-5 or p>.0002 or r>np.deg2rad(.05))):
             raise ValueError(f'IK failed: code={rc}, {p*1000:.3f} mm, {np.degrees(r):.3f} deg')
         return q
 

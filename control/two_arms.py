@@ -52,6 +52,7 @@ class ArmBoxes:
             if arm:
                 lo, hi = v.min(0), v.max(0)
                 self.parts[arm].append((name, T, (lo + hi) / 2, (hi - lo) / 2))
+        self.tree = {arm: self._tree(arm_of, arm) for arm in ('arm_a', 'arm_b')}
         # overhead frame: the cell's fixed collision parts whose bottom is above 0.9 m (beams, top plate), as
         # world boxes. The URDF frame is fixed, so any state gives the same boxes.
         st = {f'{PREFIX}{a}_{j}': 0. for a in ('arm_a', 'arm_b') for j in
@@ -70,59 +71,118 @@ class ArmBoxes:
             if lo[2] > .9:
                 self.frame.append((f'{name}#{i}', (lo + hi) / 2, (hi - lo) / 2))
 
-    def boxes(self, state, arm):
-        F = self.ch.transforms(state)
-        R, c, h, n = [], [], [], []
-        for name, T, ctr, half in self.parts[arm]:
+    # The checks below run over whole joint paths at once (numpy arrays over the samples). The results are the same as
+    # one sample at a time with CollisionChecker.transforms; that took 0.5-0.8 s per path (12/21: arm B's and arm A's
+    # moves waited 10-30 s in total for it on the Jetson), this takes a few ms.
+    def _tree(self, arm_of, arm):
+        """The links of one arm in order: (link, parent or None, fixed transform in front of the joint, joint)."""
+        fixed, steps = {self.ch.world: np.eye(4)}, []
+        for p, c, j, T, a in self.ch.ordered:
+            if arm_of.get(c) != arm:
+                if j.get('type') == 'fixed' and p in fixed:
+                    fixed[c] = fixed[p] @ T
+                continue
+            m, typ = j.find('mimic'), j.get('type')
+            joint = None
+            if typ == 'revolute':
+                K = np.array([[0., -a[2], a[1]], [a[2], 0., -a[0]], [-a[1], a[0], 0.]])
+                joint = [True, K, K @ K]
+            elif typ == 'prismatic':
+                joint = [False, a, None]
+            elif typ != 'fixed':
+                raise ValueError(f'Unsupported joint {typ}')
+            if joint is not None:
+                joint += [j.get('name'), 1., 0.] if m is None else \
+                    [m.get('joint'), float(m.get('multiplier', '1')), float(m.get('offset', '0'))]
+            if arm_of.get(p) != arm:  # first joint of the arm: its parent does not move
+                steps.append((c, None, fixed[p] @ T, joint))
+            else:
+                steps.append((c, p, T, joint))
+        return steps
+
+    def boxes_along(self, qs, arm, state):
+        """Collision boxes of one arm at every joint vector of qs (N,6): R (N,parts,3,3), centres (N,parts,3) in world,
+        half sizes (parts,3), names. The jaw comes from `state`."""
+        qs = np.asarray(qs, float).reshape(-1, 6)
+        own = {f'{PREFIX}{arm}_joint{i}': qs[:, i] for i in range(6)}
+        F = {}
+        for link, parent, T, joint in self.tree[arm]:
+            A = T[None] if parent is None else F[parent] @ T
+            if joint is not None:
+                turns, K, K2, name, k, off = joint
+                x = np.asarray(own[name] if name in own else float(state[name]), float) * k + off
+                x = np.broadcast_to(x, (len(qs),))
+                if not np.isfinite(x).all():
+                    raise ValueError('Nonfinite joint state')
+                M = np.zeros((len(qs), 4, 4))
+                M[:, range(4), range(4)] = 1.
+                if turns:
+                    M[:, :3, :3] += np.sin(x)[:, None, None] * K + (1. - np.cos(x))[:, None, None] * K2
+                else:
+                    M[:, :3, 3] = x[:, None] * K
+                A = A @ M
+            F[link] = A
+        n = len(self.parts[arm])
+        R, c = np.empty((len(qs), n, 3, 3)), np.empty((len(qs), n, 3))
+        for k, (name, T, ctr, _) in enumerate(self.parts[arm]):
             A = F[name] @ T
-            R.append(A[:3, :3])
-            c.append(A[:3, :3] @ ctr + A[:3, 3])
-            h.append(half)
-            n.append(name)
-        return np.array(R), np.array(c), np.array(h), n
+            R[:, k] = A[:, :3, :3]
+            c[:, k] = A[:, :3, :3] @ ctr + A[:, :3, 3]
+        return R, c, np.array([p[3] for p in self.parts[arm]]), [p[0] for p in self.parts[arm]]
+
+    def boxes(self, state, arm):
+        q = [float(state[f'{PREFIX}{arm}_joint{i}']) for i in range(6)]
+        R, c, h, n = self.boxes_along([q], arm, state)
+        return R[0], c[0], h, n
 
     @staticmethod
-    def _hits(Ri, ci, hi, Rb, cb, hb):
-        """Separating-axis test of one box (Ri, ci, hi) against many boxes (Rb, cb, hb). Bool per box."""
-        d = cb - ci                                             # (nb,3)
-        axes = [Ri[:, k] for k in range(3)]
-        hit = np.ones(len(cb), bool)
-        for k in range(3):                                      # box i's axes
-            ax = Ri[:, k]
-            rb = np.sum(hb * np.abs(np.einsum('nij,i->nj', Rb, ax)), axis=1)
-            hit &= np.abs(d @ ax) <= hi[k] + rb
-        for k in range(3):                                      # the other boxes' axes
-            axb = Rb[:, :, k]                                   # (nb,3)
-            ra = np.abs(axb @ Ri) @ hi
-            hit &= np.abs(np.sum(d * axb, axis=1)) <= ra + hb[:, k]
-        for p in range(3):                                      # cross products
-            for k in range(3):
-                ax = np.cross(axes[p], Rb[:, :, k])
-                nrm = np.linalg.norm(ax, axis=1)
-                ok = nrm > 1e-9
-                ax = np.where(ok[:, None], ax / np.maximum(nrm, 1e-12)[:, None], 0.)
-                ra = np.abs(ax @ Ri) @ hi
-                rb = np.sum(hb * np.abs(np.einsum('nij,ni->nj', Rb, ax)), axis=1)
-                hit &= ~ok | (np.abs(np.sum(d * ax, axis=1)) <= ra + rb)
+    def _touch(Ra, ca, ha, Rb, cb, hb):
+        """Separating-axis test of box a[k] against box b[k], for all k at once (R (n,3,3), centre, half size (n,3)).
+        True where the two boxes touch."""
+        R = np.einsum('nji,njk->nik', Ra, Rb)       # b's axes seen from a
+        t = np.einsum('nji,nj->ni', Ra, cb - ca)
+        A = np.abs(R)
+        hit = np.all(np.abs(t) <= ha + np.einsum('nij,nj->ni', A, hb), axis=1)                         # a's axes
+        hit &= np.all(np.abs(np.einsum('nj,njk->nk', t, R)) <= hb + np.einsum('nj,njk->nk', ha, A), axis=1)  # b's axes
+        for i in range(3):                          # cross products of a's axis i with b's three axes
+            j, k = (i + 1) % 3, (i + 2) % 3
+            apart = np.abs(t[:, k, None] * R[:, j] - t[:, j, None] * R[:, k])
+            reach = (ha[:, j, None] * A[:, k] + ha[:, k, None] * A[:, j]
+                     + hb[:, [1, 2, 0]] * A[:, i][:, [2, 0, 1]] + hb[:, [2, 0, 1]] * A[:, i][:, [1, 2, 0]])
+            hit &= np.all(apart <= reach + 1e-12, axis=1)
         return hit
+
+    def _arm_hits(self, A, B, margin):
+        """Touching pairs of two boxes_along results sampled together: (sample, part of A, part of B) arrays, in order."""
+        (Ra, ca, ha, _), (Rb, cb, hb, _) = A, B
+        ha, hb = ha + margin / 2, hb + margin / 2
+        # two boxes can only touch if their bounding spheres do: the exact test runs on those pairs only
+        gap2 = np.sum((ca[:, :, None, :] - cb[:, None, :, :]) ** 2, axis=3)
+        s, i, j = np.nonzero(gap2 <= (np.linalg.norm(ha, axis=1)[:, None] + np.linalg.norm(hb, axis=1)[None, :]) ** 2)
+        if len(s):
+            keep = self._touch(Ra[s, i], ca[s, i], ha[i], Rb[s, j], cb[s, j], hb[j])
+            s, i, j = s[keep], i[keep], j[keep]
+        return s, i, j
 
     def gap_pairs(self, state, margin=None):
         """Pairs (arm A part, arm B part) whose boxes come within margin (m). Empty = clear."""
-        m = self.margin if margin is None else margin
-        Ra, ca, ha, na = self.boxes(state, 'arm_a')
-        Rb, cb, hb, nb = self.boxes(state, 'arm_b')
-        ha, hb = ha + m / 2, hb + m / 2
-        # quick pre-filter (same result): two boxes can only touch if their bounding spheres do. Most part pairs
-        # are far apart, so the exact separating-axis test runs on a few pairs only (keeps the 50 ms
-        # streaming loop's live gap check short on a busy Jetson).
-        near = (np.linalg.norm(ca[:, None, :] - cb[None, :, :], axis=2)
-                <= np.linalg.norm(ha, axis=1)[:, None] + np.linalg.norm(hb, axis=1)[None, :])
+        out = [self.boxes_along([[float(state[f'{PREFIX}{arm}_joint{i}']) for i in range(6)]], arm, state)
+               for arm in ('arm_a', 'arm_b')]
+        _, i, j = self._arm_hits(*out, self.margin if margin is None else margin)
+        return [(out[0][3][a], out[1][3][b]) for a, b in zip(i, j)]
+
+    def first_gap(self, qs_a, qs_b, state, margin=None):
+        """Both arms moving, sampled at the same times: (sample, arm A part, arm B part) of the first time their boxes
+        come within margin, or None. One joint vector for an arm that stands still is enough."""
+        n = max(len(qs_a), len(qs_b))
         out = []
-        for i in np.flatnonzero(near.any(axis=1)):
-            js = np.flatnonzero(near[i])
-            hit = self._hits(Ra[i], ca[i], ha[i], Rb[js], cb[js], hb[js])
-            out += [(na[i], nb[j]) for j in js[hit]]
-        return out
+        for qs, arm in ((qs_a, 'arm_a'), (qs_b, 'arm_b')):
+            R, c, h, names = self.boxes_along(qs, arm, state)
+            if len(R) == 1 and n > 1:
+                R, c = np.broadcast_to(R, (n, *R.shape[1:])), np.broadcast_to(c, (n, *c.shape[1:]))
+            out.append((R, c, h, names))
+        s, i, j = self._arm_hits(*out, self.margin if margin is None else margin)
+        return None if not len(s) else (int(s[0]), out[0][3][i[0]], out[1][3][j[0]])
 
     def clear(self, state, margin=None):
         return not self.gap_pairs(state, margin)
@@ -134,20 +194,30 @@ class ArmBoxes:
         k = int(np.argmax(tops))
         return float(tops[k]), n[k]
 
+    def _frame_hits(self, qs, arm, state, margin):
+        """(sample, arm part, frame part) arrays of the boxes that come within margin of the overhead frame, in order,
+        the top z of every arm part at every sample, and the part names."""
+        R, c, h, n = self.boxes_along(qs, arm, state)
+        tops = c[:, :, 2] + np.sum(np.abs(R[:, :, 2, :]) * h, axis=2)
+        fc = np.array([f[1] for f in self.frame])
+        fh = np.array([f[2] for f in self.frame]) + margin / 2
+        h = h + margin / 2
+        # the frame's boxes stand square in world: a part that is clear of one along x, y or z cannot touch it
+        reach = np.einsum('snij,nj->sni', np.abs(R), h)
+        near = np.all(np.abs(c[:, :, None, :] - fc) <= reach[:, :, None, :] + fh, axis=3)
+        s, i, j = np.nonzero(near)
+        if len(s):
+            keep = self._touch(R[s, i], c[s, i], h[i], np.broadcast_to(np.eye(3), (len(s), 3, 3)), fc[j], fh[j])
+            s, i, j = s[keep], i[keep], j[keep]
+        return s, i, j, tops, n
+
     def frame_hits(self, state, arm, margin):
         """{(arm part, frame part): top z of that arm part} for boxes that come within margin (m)."""
         if not self.frame:
             return {}
-        R, c, h, n = self.boxes(state, arm)
-        tops = c[:, 2] + np.sum(np.abs(R[:, 2, :]) * h, axis=1)
-        fc = np.array([f[1] for f in self.frame])
-        fh = np.array([f[2] for f in self.frame]) + margin / 2
-        fR = np.repeat(np.eye(3)[None], len(fc), axis=0)
-        out = {}
-        for i in range(len(n)):
-            for j in np.flatnonzero(self._hits(R[i], c[i], h[i] + margin / 2, fR, fc, fh)):
-                out[(n[i], self.frame[j][0])] = float(tops[i])
-        return out
+        q = [float(state[f'{PREFIX}{arm}_joint{i}']) for i in range(6)]
+        s, i, j, tops, n = self._frame_hits([q], arm, state, margin)
+        return {(n[a], self.frame[b][0]): float(tops[0, a]) for a, b in zip(i, j)}
 
     def ceiling_problem(self, qs, arm, state, margin=.03, every=2):
         """Does any part of `arm` (joint path qs) come within `margin` of the overhead frame (beams at 0.965 m,
@@ -156,33 +226,35 @@ class ArmBoxes:
         beam only if it does not rise more than 5 mm. Text, or None if fine."""
         if not self.frame:
             return 'no overhead frame parts found in the URDF; not moving'
-        st = dict(state)
-        idx = list(range(0, len(qs), every)) + [len(qs) - 1]
-        st.update({f'{PREFIX}{arm}_joint{i}': float(v) for i, v in enumerate(qs[0])})
-        near0 = self.frame_hits(st, arm, margin)
-        for k in idx:
-            st.update({f'{PREFIX}{arm}_joint{i}': float(v) for i, v in enumerate(qs[k])})
-            for (part, beam), z in sorted(self.frame_hits(st, arm, margin).items()):
-                z0 = near0.get((part, beam))
-                if z0 is not None and z <= z0 + .005:
-                    continue
-                what = f'rises {1000 * (z - z0):.0f} mm while under' if z0 is not None else \
-                    f'would come within {margin * 1000:.0f} mm of'
-                return (f'{arm} {part.replace(PREFIX, "")} {what} the overhead frame ({beam}) at '
-                        f'{100 * k / max(len(qs) - 1, 1):.0f}% of the move (part top {z * 1000:.0f} mm)')
-        return None
+        idx = [0] + list(range(0, len(qs), every)) + [len(qs) - 1]
+        s, i, j, tops, n = self._frame_hits(np.asarray(qs, float)[idx], arm, state, margin)
+        near0 = {(n[a], self.frame[b][0]): float(tops[0, a]) for k, a, b in zip(s, i, j) if k == 0}
+        bad = []
+        for k, a, b in zip(s, i, j):
+            if bad and k > bad[0][0]:
+                break
+            part, beam, z = n[a], self.frame[b][0], float(tops[k, a])
+            z0 = near0.get((part, beam))
+            if z0 is None or z > z0 + .005:
+                bad.append((k, part, beam, z, z0))
+        if not bad:
+            return None
+        k, part, beam, z, z0 = min(bad, key=lambda v: v[:3])
+        what = f'rises {1000 * (z - z0):.0f} mm while under' if z0 is not None else \
+            f'would come within {margin * 1000:.0f} mm of'
+        return (f'{arm} {part.replace(PREFIX, "")} {what} the overhead frame ({beam}) at '
+                f'{100 * idx[k] / max(len(qs) - 1, 1):.0f}% of the move (part top {z * 1000:.0f} mm)')
 
     def path_problem(self, qs, arm, state, every=4, margin=None):
         """First joint sample of `arm` (path qs, (N,6)) that comes near the other arm, as text; None if clear."""
-        st = dict(state)
         idx = list(range(0, len(qs), every)) + [len(qs) - 1]
-        for k in idx:
-            st.update({f'{PREFIX}{arm}_joint{i}': float(v) for i, v in enumerate(qs[k])})
-            pairs = self.gap_pairs(st, margin)
-            if pairs:
-                return (f'{arm} would come within {(self.margin if margin is None else margin) * 100:.0f} cm of the '
-                        f'other arm at {100 * k / max(len(qs) - 1, 1):.0f}% of the move ({pairs[0][0]} / {pairs[0][1]})')
-        return None
+        other = 'arm_b' if arm == 'arm_a' else 'arm_a'
+        paths = {arm: np.asarray(qs, float)[idx], other: [[float(state[f'{PREFIX}{other}_joint{i}']) for i in range(6)]]}
+        hit = self.first_gap(paths['arm_a'], paths['arm_b'], state, margin)
+        if hit is None:
+            return None
+        return (f'{arm} would come within {(self.margin if margin is None else margin) * 100:.0f} cm of the '
+                f'other arm at {100 * idx[hit[0]] / max(len(qs) - 1, 1):.0f}% of the move ({hit[1]} / {hit[2]})')
 
 
 # --------------------------------------------------------------------------- both arms at once (option 2)
