@@ -459,20 +459,31 @@ class Handover(HandTake):
         self.c = c
         st = self.state()
         set_state(c, st)
-        self.qa_park, self.qb_start = self.qa(), c.snapshot('arm_b')[0].copy()
+        self.qa_park, self.qb_start = self.qa(), self.look('arm_b')[0].copy()
         return c
 
-    def state(self):
+    def look(self, arm='arm_b'):
+        """(joints, jaw) now, for planning. Planning can take longer than the 0.3 s feedback stays valid: receive ROS
+        messages and read again instead of giving up (robot, 12/22). The controllers keep their own age limit in motion."""
+        try:
+            return self.c.snapshot(arm)
+        except RuntimeError as e:
+            if 'stale' not in str(e):
+                raise
+        self.link.spin(.3)
+        return self.c.snapshot(arm)
+
+    def state(self, moving=False):
         """Real joint state of both arms now (fresh feedback), plus any other joints from /joint_states."""
         st = {k: float(v) for k, v in self.link.joints.items()}
         for arm in ('arm_a', 'arm_b'):
-            q, g = self.c.snapshot(arm)
+            q, g = self.c.snapshot(arm) if moving else self.look(arm)
             st.update({f'{PREFIX}{arm}_joint{i}': float(v) for i, v in enumerate(q)})
             st[f'{PREFIX}{arm}_gripper_width_joint'] = float(g)
         return st
 
     def qa(self):
-        return self.c.snapshot('arm_a')[0]
+        return self.look('arm_a')[0]
 
     def here(self):
         """Arm B controller ready at the current pose; both arms' references refreshed (arm A may have moved)."""
@@ -666,7 +677,7 @@ class Handover(HandTake):
         """Joint move putting arm B's wrist camera `height` straight above `target` (world), from q0 (default:
         where arm B is). Returns the trajectory."""
         if q0 is None:
-            q0, _ = self.c.snapshot('arm_b')
+            q0, _ = self.look('arm_b')
         seeds = [q0] + [q0 + np.eye(6)[j] * d for j in (3, 5) for d in (np.pi / 2, -np.pi / 2, np.pi)]
         best = None
         for k in range(12):
@@ -725,7 +736,7 @@ class Handover(HandTake):
         back must be clear of those too."""
         seat = np.r_[self.seat_xy, self.seat_z]
         traj, q1, info = self.a_view_plan(seat, self.a_dirs(self.seat_xy), self.a.seat_view_dist,
-                                          [self.c.snapshot('arm_b')[0]] + list(b_also), 'above the seat',
+                                          [self.look('arm_b')[0]] + list(b_also), 'above the seat',
                                           check_return=bool(b_also))
         say(f'  arm A: {info}')
         return stage_curve(traj, 0, 1.)
@@ -736,7 +747,7 @@ class Handover(HandTake):
         goes back to its start pose when the picture is taken, out of arm B's way. Raises on failure."""
         seat = np.r_[self.seat_xy, self.seat_z]
         traj, _, info = self.a_view_plan(seat, self.a_dirs(self.seat_xy), self.a.seat_view_dist,
-                                         [self.c.snapshot('arm_b')[0]], 'above the seat')
+                                         [self.look('arm_b')[0]], 'above the seat')
         say(f'  arm A: {info}')
         self.a_move(traj)
         self.a_zone = True  # from here arm B keeps out of the engine zone
@@ -982,7 +993,7 @@ class Handover(HandTake):
             if 'NOT CONFIRMED' in str(e):
                 raise
             say(f'JAW PROBLEM: {e}. Opening again.')
-            q, g = self.c.snapshot('arm_b')
+            q, g = self.look('arm_b')
             self.c.set_start(q, g)
             self.c.acquire()
             self.c.open_jaw(1.0, a.gripper_speed)
@@ -1101,7 +1112,7 @@ class Handover(HandTake):
         --show-dist from the camera, at least --show-h above the table; gripper axis within 45 deg of the camera
         direction. Returns (trajectory, T_world_tcp goal, gripper-to-camera angle deg, joint travel deg) or raises."""
         a = self.a
-        q0, _ = self.c.snapshot('arm_b')
+        q0, _ = self.look('arm_b')
         st_now = self.state()
         u = (cam - P) / np.linalg.norm(cam - P)  # towards the camera
         c_tcp = (np.linalg.inv(self.T_tool0_tcp) @ T_tool0_top)[:3, 3]  # plate centre in the TCP frame
@@ -1157,7 +1168,7 @@ class Handover(HandTake):
     def grip_fit(self, T_tool0_top, frames, label, wide=False):
         """Plate pose in the gripper from one set of a camera's point clouds (world; arm B still, bottom face to the
         camera). Returns (T_tool0_top measured, round-end margin, fit, camera distance m) or raises."""
-        q, _ = self.c.snapshot('arm_b')
+        q, _ = self.look('arm_b')
         T_w_tool0 = self.tcp_world(q) @ np.linalg.inv(self.T_tool0_tcp)
         T_pred = pg.bottom_frame(T_w_tool0 @ T_tool0_top)
         c0 = T_pred[:3, 3]
@@ -1221,7 +1232,7 @@ class Handover(HandTake):
             self.wait_picture()
         # where arm A's camera was for the seat picture (it is still there, or comes back from its start pose)
         cam_a = np.r_[self.seat_xy, self.seat_z + a.seat_view_dist]
-        toward_b = self.tcp_world(self.c.snapshot('arm_b')[0])[:3, 3][:2] - self.seat_xy
+        toward_b = self.tcp_world(self.look('arm_b')[0])[:3, 3][:2] - self.seat_xy
         toward_b /= max(np.linalg.norm(toward_b), 1e-6)
         why = ''
         for r, turn in ((r, turn) for r in (a.zone_r + .12, a.zone_r + .2) for turn in (0, 25, -25, 50, -50, 75, -75)):
@@ -1385,7 +1396,7 @@ def cam_check(ho, a, node, link, cover, py):
                          'or give --look-at X Y Z (world mm).')
     say(f'\n=== camera check: both wrist cameras look at the cover at x {target[0] * 1000:.0f} '
         f'y {target[1] * 1000:.0f} mm, one arm at a time')
-    qb0 = ho.c.snapshot('arm_b')[0].copy()
+    qb0 = ho.look('arm_b')[0].copy()
     traj_b = ho.b_look_down(target, a.check_dist, qb0)
     q_look = traj_b.q[-1]
     say(f'  arm B: camera {a.check_dist * 100:.0f} cm above the cover ({traj_b.time[-1]:.1f} s), capture.')
@@ -1436,7 +1447,7 @@ def cam_check(ho, a, node, link, cover, py):
     fb = re.search(r'saved (\S+)', text).group(1)
     link.spin(.5)  # fresh joint feedback after the capture
     say(f'Arm B moves {where}.')
-    ho.move_traj(ho.planner.plan_joint_trajectory(ho.c.snapshot('arm_b')[0], qr))
+    ho.move_traj(ho.planner.plan_joint_trajectory(ho.look('arm_b')[0], qr))
     say('Arm A moves now.')
     link.spin(.3)
     traj_a, _, info = ho.a_view_plan(target, ho.a_dirs(target[:2]), a.check_dist, [], 'above the cover')
@@ -1642,7 +1653,7 @@ def search_hand(ho, a, node, link, scene, out_dir):
             # The blocking cloud search or a previous IK attempt can outlast
             # the feedback age limit. Process pending callbacks before reading.
             link.spin(.3)
-            q_now, _ = c.snapshot('arm_b')
+            q_now, _ = ho.look('arm_b')
             dist_used, elev_used = a.look_distance, a.look_elevation
             wrist_only = False
             try:
@@ -2010,7 +2021,7 @@ def carry_and_place(ho, a, planner, limits, place, hand, seat):
         why = None
         for wait in arm_a_waits(ho):
             try:
-                return plan_carry(ho, planner, c.snapshot('arm_b')[0], targets, wait), wait
+                return plan_carry(ho, planner, ho.look('arm_b')[0], targets, wait), wait
             except RuntimeError as e:
                 why = why or e
         raise why
@@ -2025,7 +2036,9 @@ def carry_and_place(ho, a, planner, limits, place, hand, seat):
             try:
                 (legs, low, away), wait = way()
             except RuntimeError as e2:
-                raise SystemExit(f'{e2}. The plate stays in the gripper: python -u -m tasks.open_gripper (hold it).')
+                raise SystemExit(f'{e2}. The plate stays in the gripper: python -u -m tasks.open_gripper (hold it). '
+                                 'If the overhead frame is in the way: hold the plate by its OTHER end next time (round end the '
+                                 'other way), or turn the engine.')
         over = [stage_curve(leg, 0, 1.) for leg in legs]
         down = paced(low.q, low.tcp[:, :3, 3], a.lower_mps, a.touch_mps, last=.025)
         say(f'Carry + place: {sum(v[1] for v in over) + down[1]:.1f} s (the last 25 mm in {.025 / a.touch_mps:.0f} s).')
@@ -2053,7 +2066,7 @@ def carry_and_place(ho, a, planner, limits, place, hand, seat):
         return down[0](down[1])
     q_release = steady_on(ho, bring)
     try:
-        ho.place_error(ho.tcp_world(c.snapshot('arm_b')[0]), hand, seat, 'before release')
+        ho.place_error(ho.tcp_world(ho.look('arm_b')[0]), hand, seat, 'before release')
     except RuntimeError as e:  # only a report: never stop here with the plate over the seat
         say(f'  (no reading before the release: {e})')
 
@@ -2096,7 +2109,7 @@ def hand_demo(ho, a, node, link, planner, limits, engine_xy, out_dir, py):
         if d is None:
             say('Arm B\'s camera does not see the plate now.')
         else:
-            goals = ho.waiting_poses(d['T_avg'], d['hand'], ho.c.snapshot('arm_b')[0])
+            goals = ho.waiting_poses(d['T_avg'], d['hand'], ho.look('arm_b')[0])
             say(f'Plate seen: hand {d["hand"]}, tilt {d["tilt_deg"]:.0f} deg, fit {d["fit"]:.2f}, points in the jaw\'s way '
                 f'{d.get("lanes")}. ' + (f'It cannot be taken there: {goals}' if isinstance(goals, str) else
                                          f'It would wait {goals[0]["gap"] * 100:.0f} cm in front of it.'))
@@ -2496,7 +2509,7 @@ def main():
 
         ho = Handover(a, link, model, planner, limits)
         c = ho.controller(cfg)
-        q_now, _ = c.snapshot('arm_b')
+        q_now, _ = ho.look('arm_b')
         ho.out_dir = out_dir
         ho.seat_xy = np.array(engine_xy, float) / 1000
         ho.seat_z = float(seat['translation'][2])

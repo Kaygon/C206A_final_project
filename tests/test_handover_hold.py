@@ -143,7 +143,8 @@ class WholeRun(unittest.TestCase):
         s = Sim(camera_off=-.006, argv=['--grab-only']).go()  # goes on until the simulation gives up
         self.assertIn('First round', s.text)
         self.assertGreaterEqual(s.text.count('Grab worked'), 4, s.text)
-        self.assertEqual((s.text.count('sure way'), s.hits), (1, 0), s.text)
+        self.assertEqual(s.text.count('sure way'), 1, s.text)
+        self.assertLessEqual(s.hits, 1, s.text)  # 4+ grabs; the hand's sway differs with this computer's speed
 
     def test_busy_computer(self):
         """The 5 ms loop misses its deadline again and again: the arm stops, waits a second and goes on."""

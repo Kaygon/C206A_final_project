@@ -213,6 +213,7 @@ class Sim:
         self.held, self.placed, self.true, self.hand_t = None, None, self.P0.copy(), None
         self.x, self.w, self.hist = np.zeros(3), np.zeros(3), collections.deque(maxlen=200)
         self.next_frame, self.next_record, self.frames = self.t, self.t, []
+        self.heard = 0.
         self.said, self.gates, self.stage, self.stops, self.error = [], [], '', 0, None
         self.slowest_tick = 0.
         self.passed, self.hits = np.inf, 0  # how far off across the jaw the plate was when the fingertips passed its face
@@ -220,6 +221,7 @@ class Sim:
     # ---- time, the hand, the tracker
     def tick(self, dt):
         self.t += dt
+        self.heard = real_time.thread_time()
         if self.t >= self.next_frame:
             self.next_frame += .1
             k = np.exp(-.1 / .8)  # slow sway of the hand (std per axis = sway)
@@ -235,6 +237,11 @@ class Sim:
             self.next_record += 1 / 15
             self.frames.append(Obj(t=self.t - 100., qa=self.q['arm_a'].copy(), qb=self.q['arm_b'].copy(), jaw=self.jaw,
                                    plate=self.plate().copy(), stage=self.stage))
+
+    def feedback_age(self):
+        """As on the robot: joint feedback older than 0.3 s is refused. The Jetson computes ~4x slower than this."""
+        if 4 * (real_time.thread_time() - self.heard) > .3:
+            raise RuntimeError('Missing/stale hardware joint feedback')
 
     def spin(self, seconds):
         for _ in range(int(round(seconds / .02))):
@@ -415,9 +422,10 @@ class Sim:
         sim, other = self, {'arm_a': 'arm_b', 'arm_b': 'arm_a'}[arm]  # arm A's controller calls its arm 'arm_b' too
 
         def snapshot(which='arm_b'):
+            sim.feedback_age()
             real = arm if which == 'arm_b' else other
             return sim.q[real].copy(), sim.jaw if real == 'arm_b' else 1.
-        return Obj(snapshot=snapshot, reference=snapshot, acquire=lambda *a: None, set_start=lambda q, g: None, servo=sim.servo,
+        return Obj(snapshot=snapshot, reference=snapshot, acquire=lambda *a: sim.feedback_age(), set_start=lambda q, g: None, servo=sim.servo,
                    move=lambda curve, dur: sim.move(arm, curve, dur), close_watch=sim.close, open_jaw=sim.open, pair=sim.pair)
 
     def link_(self):
@@ -479,9 +487,6 @@ class Sim:
                 self.c, self.ca, self.cd = (sim.controller(arm) for arm in ('arm_b', 'arm_a', 'arm_b'))
                 self.qa_park, self.qb_start = sim.q['arm_a'].copy(), sim.q['arm_b'].copy()
                 return self.c
-
-            def state(self):
-                return joints(sim.q['arm_a'], sim.q['arm_b'], 1., sim.jaw)
 
             def here(self):
                 sim.spin(.3)

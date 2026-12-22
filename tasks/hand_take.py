@@ -109,7 +109,7 @@ class HandTake:
         turn = np.max(np.abs(qn - q))
         if turn > a.max_jump:
             return None, False, f'the wrist would have to flip ({np.degrees(turn):.0f} deg): ' + self.better(goal)
-        st = self.state()
+        st = self.state(moving=True)
         st.update({f'{self.prefix}arm_b_joint{i}': float(v) for i, v in enumerate(qn)})
         own = self.boxes.self_problem([q, qn], 'arm_b', st)
         if own:
