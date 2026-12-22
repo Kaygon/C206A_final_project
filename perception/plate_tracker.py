@@ -21,6 +21,7 @@ import argparse
 import collections
 import json
 import time
+from pathlib import Path
 
 import numpy as np
 import rclpy
@@ -40,7 +41,7 @@ from perception import jaw_centre, plate_geometry as pg
 WORLD = 'world'
 TOOL = 'arm_b_tool0'
 TCP_Z = .1422  # arm_b_tcp in the tool0 frame (urdf/cell_robotiq.urdf: straight ahead, not turned)
-VERSION = 4  # 4: jaw lanes, knows where it sees the middle of the jaw (tasks.handover refuses an older tracker)
+VERSION = 5  # 5: only near the hold spot, no walking centre; 4: jaw lanes, knows where it sees the middle of the jaw (tasks.handover refuses an older tracker)
 RAW = '/arm_b_wrist_camera/zed_node/point_cloud/cloud_registered'
 
 
@@ -94,7 +95,7 @@ class PlateTracker(Node):
         self.last_ok = 0.0        # wall time of the last good update
         self.last_any = 0.0       # wall time of the last good OR coarse update
         self.last_raw = 0.0
-        self.sam3_miss, self.sam3_seen = 0, 0.0
+        self.sam3_miss, self.sam3_seen, self.kept = 0, 0.0, 0
         self.d_checked, self.d_margin = False, 0.0  # D direction (+x = round end) checked against the free end
         self.last_reason, self.last_lost_pub = '', 0.0
         self.pub = self.create_publisher(String, a.out_topic, 10)
@@ -214,6 +215,14 @@ class PlateTracker(Node):
             if self.T is not None:
                 self.lose(self.last_reason)
             return
+        c = np.mean([T[:3, 3] for T, _ in guesses], axis=0)
+        if self.a.camera == 'arm_b' and np.linalg.norm(c - self.a.hold_spot) > self.a.hold_r:
+            self.last_reason = f'SAM3 sees something at x {c[0] * 1000:.0f} y {c[1] * 1000:.0f} z {c[2] * 1000:.0f} mm: ' \
+                               'too far from where you hold it'
+            if self.T is not None and np.linalg.norm(self.T[:3, 3] - self.a.hold_spot) > self.a.hold_r:
+                self.lose(self.last_reason)
+            return
+        self.keep(P, T_wc, stamp)
         # Does the track still sit on what SAM3 sees? Compared by the points themselves: fingers over one end make
         # SAM3's own idea of the long axis jump by 90 deg, which used to restart the track (and 'still') every second.
         then = self.pose_at(stamp) if self.T is not None else None
@@ -241,6 +250,27 @@ class PlateTracker(Node):
     @staticmethod
     def stamp_of(msg):
         return msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+
+    def keep(self, P, T_wc, stamp):
+        """Record what the cameras really see of a held plate, to work on the outline fit offline."""
+        if self.a.record <= 0 or not self.raws:
+            return
+        try:
+            d = Path(__file__).resolve().parents[1] / 'handover_runs' / 'plate_views'
+            d.mkdir(parents=True, exist_ok=True)
+            m = min(self.raws, key=lambda x: abs(self.stamp_of(x) - stamp))
+            T = self.lookup(m.header.frame_id, m.header.stamp)
+            Q = xyz_of(m) @ T[:3, :3].T + T[:3, 3]
+            Q = Q[np.linalg.norm(Q - np.median(P, axis=0), axis=1) < .2]
+            tool = self.tool_from(m.header.frame_id)
+            np.savez_compressed(d / f'{self.kept % self.a.record:04d}.npz', cloud=Q.astype(np.float32), sam3=P.astype(np.float32),
+                                T_wc=T, T_wc_sam3=T_wc, T_tool=np.zeros((4, 4)) if tool is None else tool,
+                                stamp=[stamp, self.stamp_of(m)], tracked=np.zeros((4, 4)) if self.T is None else self.T,
+                                reason=str(self.last_reason), side=self.side)
+            self.kept += 1
+        except Exception as e:  # only a recording
+            self.get_logger().warn(f'plate view not recorded: {e}')
+            self.a.record = 0
 
     def find(self, guesses, stamp):
         """The guess that fits the wrist cloud closest in time to SAM3's picture. (T, side, quality) or (None, why, 0)."""
@@ -413,9 +443,15 @@ def arguments(argv=None):
     p.add_argument('--gate-m', type=float, default=0.12, help='only camera points this close to the predicted plate')
     p.add_argument('--min-fit', type=float, default=0.55, help='share of the outline that must match')
     p.add_argument('--lost-s', type=float, default=1.0, help='no good update this long = lost (SAM3 re-acquires)')
-    p.add_argument('--coarse-s', type=float, default=3.0,
+    p.add_argument('--coarse-s', type=float, default=0.,
                    help='outline fit fails: keep publishing the centre of the points there (source coarse) this '
-                        'long after the last good fit, so the camera stays locked on; 0 = off')
+                        'long after the last good fit; 0 = off (on the robot that centre walked off along the arm '
+                        'that held the plate, and arm B after it)')
+    p.add_argument('--hold-spot', type=float, nargs=3, default=[.674, .395, .361], metavar=('X', 'Y', 'Z'),
+                   help='where a person holds the plate (m, world): under arm B\'s wrist camera at HOME')
+    p.add_argument('--hold-r', type=float, default=.30, help='anything further than this from it is not that plate (m)')
+    p.add_argument('--record', type=int, default=150, help='keep the last N SAM3 + camera pictures of the plate in '
+                   'handover_runs/plate_views (0 = none)')
     p.add_argument('--coarse-r', type=float, default=0.07, help='coarse: points this close to the predicted centre (m)')
     p.add_argument('--sam3-misses', type=int, default=6, help='SAM3 frames without the cover before lost')
     p.add_argument('--still-mm', type=float, default=10., help='a hand is never quite still: within this of the '

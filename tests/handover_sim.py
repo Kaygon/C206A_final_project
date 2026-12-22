@@ -195,7 +195,7 @@ class TooManyPrompts(Exception):
 
 class Sim:
     def __init__(self, plate=None, engine_mm=(880., 1010.), seat=None, argv=(), seed=0, side='+x', sway=.0015, noise=.001,
-                 noise_deg=1., moves=None, hiccups=0., arm_a_blind=False, stale_offset=0., tracker=4, features=1,
+                 noise_deg=1., moves=None, hiccups=0., arm_a_blind=False, stale_offset=0., tracker=5, features=1,
                  match_s=8., hidden=(), camera_off=0., jaw_file=None,
                  record=False, echo=False):
         """plate: how it is held (4x4, world). moves(t): where the hand moves it to, t s after the first Enter. hiccups:

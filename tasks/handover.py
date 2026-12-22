@@ -2061,7 +2061,7 @@ def hand_demo(ho, a, node, link, planner, limits, engine_xy, out_dir, py):
         gate(node, '')
 
     old = []
-    if link.msg is not None and link.msg.get('v', 1) < 4:
+    if link.msg is not None and link.msg.get('v', 1) < 5:
         old.append('the plate tracker')
     if node.count_publishers('/place/features') == 0 and not a.grab_only:
         old.append('the place planner')

@@ -159,6 +159,9 @@ class HandTake:
                 return st['q']
             st['stamp'] = d['stamp']
             coarse = d.get('source') == 'coarse'
+            if coarse:  # only a blob's centre: never run after it
+                st.update(why='turn the top face to the camera', there=False)
+                return st['q']
             if st['lock'] is not None and not same_place(d):
                 st.update(lock=None, there=False)
             if st['lock'] is None:
@@ -171,8 +174,6 @@ class HandTake:
                     if pg.rot_angle(st['R'].T @ R) < np.radians(25):
                         R = Rotation.from_matrix([st['R'], R]).mean([1 - a.watch_smooth, a.watch_smooth]).as_matrix()
                     st['R'] = pg.turned(pg.make_T(R, c), d['T'])[:3, :3]  # the tracker's own way round
-                if coarse:
-                    return watch(q, 'turn the top face to the camera')
                 steady = d['still_s'] >= a.lock_after
                 T = d['T_avg'] if steady else pg.make_T(st['R'], st['c'])
                 goals = self.waiting_poses(T, d['hand'], q)
