@@ -20,7 +20,7 @@ Everything in this folder reads its settings from `config.yaml`.
 | `urdf/cell_robotiq.urdf` | the one robot/cell model (meshes in `urdf/meshes`) |
 | `calibration/` | camera and seat calibration tools and their results (`camera_calibration.yaml`, `home_pose.yaml`, `place_goal.yaml`), `place_planner.py`, `live_view.py` |
 | `perception/grasp_oop_documented/` | SAM3 live grasp (`sam3_live_grasp.py`) and the grasp transformer |
-| `perception/plate_tracker.py`, `plate_geometry.py` | cover tracking for the handover |
+| `perception/plate_tracker.py`, `plate_geometry.py`, `jaw_centre.py` | cover tracking for the handover, where the wrist camera sees the middle of the jaw |
 | `tasks/` | what you run: `handover`, `pick_and_place`, `home_pose`, `run_home`, `check_place`, `look_at_cover`, `open_gripper`; the rest are their helpers |
 | `control/`, `motion_planning/` | arm streaming/controllers, kinematics, trajectory planning, preview |
 | `scouting/` | Chaewon's scanned environment, used by the handover to remove the background |

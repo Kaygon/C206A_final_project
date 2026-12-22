@@ -311,12 +311,13 @@ def track(scene, T_pred, side, poly, outline=None, passes=2, **kw):
     return T, q_good
 
 
-def track_once(scene, T_pred, side, poly, outline=None, res=0.002, cut=0.028):
+def track_once(scene, T_pred, side, poly, outline=None, res=0.002, cut=0.028, hide=None):
     """One tracking update from raw camera points (world) around the predicted plate pose.
       1. plane of the face (points near the predicted face, hand end left out)
       2. 2D outline of the face in that plane (occupancy image, holes filled, boundary pixels)
       3. 2D ICP of the D outline (hand end left out) onto that boundary; long edges fix y and the turn
       4. the free (unheld) tip fixes the position along the length
+    hide: (from, to) along the plate where the gripper's fingers are on its sides: no edge is looked for there.
     Returns (T, quality dict) or (None, reason)."""
     from scipy import ndimage
     outline = outline_points(poly) if outline is None else outline
@@ -373,6 +374,8 @@ def track_once(scene, T_pred, side, poly, outline=None, res=0.002, cut=0.028):
         edge[ii[s * (xs - tip) > -cut - 0.004, 0], ii[s * (xs - tip) > -cut - 0.004, 1]] = False
     B = lo + (np.argwhere(edge) + .5) * res
     M = outline[(s * (outline[:, 0] - tip) < -cut - 0.004)] if s else outline
+    if hide is not None:
+        B, M = (X[(X[:, 0] < hide[0]) | (X[:, 0] > hide[1])] for X in (B, M))
     if len(B) < 40:
         return None, 'face outline too short'
     tree = cKDTree(B)
@@ -412,7 +415,7 @@ def track_once(scene, T_pred, side, poly, outline=None, res=0.002, cut=0.028):
     T, shift = free_tip_correction(scene, T, side, poly)
     rmse = float(np.sqrt(np.mean(dist[np.isfinite(dist)] ** 2))) if np.isfinite(dist).any() else np.inf
     return T, {'fit': fit, 'rmse_mm': rmse * 1000, 'tip_shift_mm': shift * 1000, 'face_points': int(sel.sum()),
-               'outline_points': int(len(B))}
+               'outline_points': int(len(B)), 'model_points': int(len(M))}
 
 
 def hand_side(scene, T, poly, margin=0.006, reach=0.06, min_points=25):
@@ -613,6 +616,32 @@ def in_hand(views, T_tool0_tcp, thickness=THICKNESS, insertion=TABLE_INSERTION):
     return {'a_tool': np.array([a[0], a[1], 0.0]), 'c_tool_m': c_tool, 'dz_m': face - face_nominal,
             'tilt_deg': tilt, 'jaw_offset_mm': jaw * 1000, 'contrast_mm': float(np.median([r[1] for r in res])),
             'agree': agree, 'n': len(res)}
+
+
+def in_jaw(P, tcp_z, poly, outline=None, poses=None):
+    """The plate between the closed fingers, from the wrist camera's points P in the tool0 frame (x along the jaw, z the
+    way it goes in). The long sides lie on the finger pads, so only the place along them and the D's direction are open.
+    poses: start from these only. Returns (T_tool0_plate, outline points that match) or (None, 0)."""
+    outline = outline_points(poly) if outline is None else outline
+    P = P[(np.abs(P[:, 0]) < 0.08) & (np.abs(P[:, 1]) < 0.10) & (np.abs(P[:, 2] - tcp_z) < 0.03)]
+    P = voxel(P, 0.002) if len(P) else P
+    if poses is None:
+        poses = [make_T(np.array([[0., e, 0.], [e, 0., 0.], [0., 0., -1.]]), np.array([0., y, tcp_z + 0.003]))
+                 for e in (1., -1.) for y in (-0.02, 0., 0.02)]
+    best = (None, 0)
+    for T0 in poses:
+        for side in ('?', '+x', '-x'):  # nobody holds it any more, or somebody still does
+            T, q = T0, None
+            for _ in range(3):
+                x = float(-T[:2, 3] @ T[:2, 0])  # the TCP along the plate: no edge is visible beside the fingers there
+                T, q = track_once(P, T, side, poly, outline, hide=(x - 0.022, x + 0.022))
+                if T is None:
+                    break
+            if T is None or q['fit'] < 0.7 or abs(T[0, 0]) > np.sin(np.radians(8)):
+                continue
+            if q['fit'] * q['model_points'] > best[1]:
+                best = (T, q['fit'] * q['model_points'])
+    return best
 
 
 def bottom_frame(T_top, thickness=THICKNESS):

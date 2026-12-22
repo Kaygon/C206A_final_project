@@ -15,6 +15,7 @@ import tempfile
 import time as real_time
 import types
 import xml.etree.ElementTree as ET
+from pathlib import Path
 from types import SimpleNamespace as Obj
 from unittest.mock import Mock, patch
 
@@ -25,7 +26,7 @@ from scipy.spatial.transform import Rotation
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 os.chdir(ROOT)
 sys.path[:0] = [ROOT, os.path.join(ROOT, 'calibration')]
-from perception import plate_geometry as pg  # noqa: E402
+from perception import jaw_centre, plate_geometry as pg  # noqa: E402
 
 STUBS = ('rclpy rclpy.duration rclpy.parameter rclpy.node rclpy.qos rclpy.signals rclpy.time geometry_msgs geometry_msgs.msg '
          'sensor_msgs sensor_msgs.msg std_msgs std_msgs.msg visualization_msgs visualization_msgs.msg tf2_ros PyKDL '
@@ -194,17 +195,20 @@ class TooManyPrompts(Exception):
 
 class Sim:
     def __init__(self, plate=None, engine_mm=(880., 1010.), seat=None, argv=(), seed=0, side='+x', sway=.0015, noise=.001,
-                 noise_deg=1., moves=None, hiccups=0., arm_a_blind=False, stale_offset=0., tracker=3, features=1,
-                 match_s=8., hidden=(), record=False, echo=False):
+                 noise_deg=1., moves=None, hiccups=0., arm_a_blind=False, stale_offset=0., tracker=4, features=1,
+                 match_s=8., hidden=(), camera_off=0., jaw_file=None,
+                 record=False, echo=False):
         """plate: how it is held (4x4, world). moves(t): where the hand moves it to, t s after the first Enter. hiccups:
         chance per move that the computer is too busy and the controller stops it. hidden: (from, to) s after the first Enter
-        in which the camera does not see the plate."""
+        in which the camera does not see the plate. camera_off: arm B's camera sees everything this far (m) beside where it
+        is, along the jaw. jaw_file: keep what the runs learn about that (default: this run starts without knowing it)."""
         self.P0 = plate_pose(UNDER_CAMERA, 20, -60, 40) if plate is None else plate
         self.engine, self.seat = list(engine_mm), seat_pose(.946, .966, -56) if seat is None else seat
         self.argv, self.rng, self.side = list(argv), np.random.default_rng(seed), side
         self.sway, self.noise, self.noise_deg, self.moves = sway, noise, noise_deg, moves
         self.hiccups, self.arm_a_blind, self.stale, self.match_s = hiccups, arm_a_blind, stale_offset, match_s
         self.tracker, self.features, self.hidden, self.record, self.echo = tracker, features, hidden, record, echo
+        self.camera_off, self.jaw_file = camera_off, jaw_file
         self.t, self.q, self.jaw = 100., {'arm_a': QA.copy(), 'arm_b': QB.copy()}, 1.
         self.held, self.placed, self.true, self.hand_t = None, None, self.P0.copy(), None
         self.x, self.w, self.hist = np.zeros(3), np.zeros(3), collections.deque(maxlen=200)
@@ -245,7 +249,7 @@ class Sim:
         if self.hidden and self.hidden[0] < self.t - self.hand_t < self.hidden[1]:
             return
         Z = T.copy()
-        Z[:3, 3] += self.noise * self.rng.normal(size=3)
+        Z[:3, 3] += self.noise * self.rng.normal(size=3) + self.tcp('arm_b')[:3, 0] * self.camera_off
         Z[:3, :3] = Rotation.from_rotvec(np.radians(self.noise_deg) * self.rng.normal(size=3)).as_matrix() @ Z[:3, :3]
         self.hist.append((self.t, Z))
         still, avg, _ = pg.steady(list(self.hist))
@@ -332,16 +336,20 @@ class Sim:
             self.q['arm_b'] = q
         return 'timeout', q, self.q['arm_a']
 
+    def put_in(self):
+        """How the person holds the plate between the open fingers (TCP frame): along the jaw, a bit off, turned and tilted."""
+        r, s = self.rng, self.rng.choice([-1, 1])
+        x = np.array([np.sin(np.radians(r.uniform(-4, 4))), s, 0])
+        x /= np.linalg.norm(x)
+        R = Rotation.from_euler('x', r.uniform(-5, 5), degrees=True).as_matrix() @ np.column_stack(
+            [x, np.cross([0, 0, -1.], x), [0, 0, -1.]])
+        return pg.make_T(R, np.array([0, r.uniform(-.018, .018), .0055 + r.uniform(-.004, .004)]))
+
     def close(self, target, speed, window):
         self.spin(.4)
         rel = np.linalg.inv(self.tcp('arm_b')) @ self.true  # the plate in the TCP frame
-        if self.stage == 'give':  # the person puts it in: along the jaw, a bit off, turned and tilted
-            r, s = self.rng, self.rng.choice([-1, 1])
-            x = np.array([np.sin(np.radians(r.uniform(-4, 4))), s, 0])
-            x /= np.linalg.norm(x)
-            R = Rotation.from_euler('x', r.uniform(-5, 5), degrees=True).as_matrix() @ np.column_stack(
-                [x, np.cross([0, 0, -1.], x), [0, 0, -1.]])
-            rel = pg.make_T(R, np.array([0, r.uniform(-.018, .018), .0055 + r.uniform(-.004, .004)]))
+        if self.stage == 'give':
+            rel = self.put_in()
         ok = (self.stage == 'give' or self.passed < .0047) and -.013 < rel[2, 3] < .017 and abs(rel[1, 3]) < .045
         for _ in range(12):
             self.jaw -= .01 if ok else .015
@@ -391,6 +399,15 @@ class Sim:
             Q = np.vstack([FACE * [1, -1, 1] @ B[:3, :3].T + B[:3, 3], f @ X[:3, :3].T + X[:3, 3]])
             u = (Q - cam[:3, 3]) / np.linalg.norm(Q - cam[:3, 3], axis=1, keepdims=True)
             out.append((Q + u * self.rng.normal(0, .0025, (len(Q), 1)) + self.rng.normal(0, .0007, Q.shape), cam[:3, 3]))
+        return out
+
+    def wrist_views(self, n=4):
+        """Arm B's wrist camera (tool0 frame): the plate in the closed jaw, with the fingers on its long sides."""
+        out = []
+        for _ in range(n):
+            f = self.rng.uniform([-.055, -.011, -.03], [.055, .011, .0187], (900, 3)) + T_TOOL_TCP['arm_b'][:3, 3]
+            Q = np.vstack([FACE * [1, -1, 1] @ self.held[:3, :3].T + self.held[:3, 3], f[np.abs(f[:, 0]) > .0385]])
+            out.append(Q + self.rng.normal(0, .0012, Q.shape) + [self.camera_off, 0., 0.])
         return out
 
     # ---- run main()
@@ -482,6 +499,12 @@ class Sim:
 
             def camera_frames(self, topic, n=1, timeout=8.):
                 return sim.clouds(topic, n)
+
+            def watch_jaw(self):
+                pass
+
+            def jaw_views(self):
+                return sim.wrist_views()
         clock = Obj(time=lambda: self.t, monotonic=lambda: self.t, sleep=self.spin, strftime=lambda f: 'run')
         fakes = dict(say=self.say, gate=self.gate, time=clock, Handover=Rehearsal, Node=Mock(return_value=self.link.node),
                      rclpy=Mock(ok=lambda: True, spin_once=self.place_planner), Link=Mock(return_value=self.link),
@@ -499,6 +522,7 @@ class Sim:
                     with open(name, 'w') as f:
                         yaml.safe_dump(d, f)
                 with patch.multiple(H, **fakes), patch.multiple(M.HT, say=self.say, time=clock), \
+                        patch.object(jaw_centre, 'PATH', Path(self.jaw_file or f'{tmp}/jaw_centre.yaml')), \
                         patch.object(sys, 'argv', ['handover', '--execute', '--hand', '--urdf', URDF, *self.argv]), \
                         patch.object(sys, 'stdin', Mock(isatty=lambda: True)):
                     try:
@@ -508,6 +532,7 @@ class Sim:
                         self.stop = str(e)
                     except TooManyPrompts:
                         self.stop = 'asked for Enter again and again'
+                    self.learned = jaw_centre.read()  # (m, measurements)
             finally:
                 os.chdir(ROOT)
         self.text = '\n'.join(t for _, t in self.said)

@@ -10,6 +10,8 @@ while arm A takes the seat picture.
   3. still 1 s -> it goes in and closes, in one move. The grab may be rough: where the plate sits in the gripper is
      measured next, not assumed. If it cannot take it (reason printed), is too slow (--give-after 30 s) or you press
      Enter, arm B goes back to its start pose and you put the plate between its fingers, Enter closes them.
+     The open fingers have 4.7 mm of room on each side of the plate. The closed jaw holds it in its middle, so every grab
+     also shows where arm B's camera sees that middle (handover_runs/jaw_centre.yaml): the next one is shifted by it.
   4. let go, then Enter -> arm B backs out; arm A: camera above the engine, seat picture (matched in the background),
      then arm B holds the plate next to the engine, bottom face to arm A, and arm A fits the D outline until 3
      measurements agree: centre, round end, depth, tilt. The place planner puts THAT centre over the seat's centre and
@@ -31,7 +33,8 @@ Every arm part is also kept --frame-margin (3 cm) below the overhead frame beams
 NOT checked against the table, engine or a person. Hold the E-stop.
 
   python -u -m tasks.handover --execute --hand          # cover in your hand -> engine
-  python -u -m tasks.handover --execute --grab-only     # practice the grab only, again and again (no engine, no arm A)
+  python -u -m tasks.handover --execute --grab-only     # practice the grab only, again and again (no engine, no arm A);
+                                                        # the very first time: one plate by hand, to find the jaw's middle
   python -u -m tasks.handover --execute --give          # you put it into the gripper, the rest as usual
   python -u -m tasks.handover --execute                 # cover on the table or, if it is not there, in your hand
   python -u -m tasks.handover                           # read only: checks and plans; no motion
@@ -68,7 +71,7 @@ from control.two_arms import ArmBoxes, DualController, arm_a_controller, set_sta
 from motion_planning.motion_limits import MotionLimits
 from motion_planning.robot_kinematics import RobotKinematics
 from motion_planning.trajectory_planner import TrajectoryPlanner
-from perception import plate_geometry as pg
+from perception import jaw_centre, plate_geometry as pg
 from tasks.full_place import PREFIX, gate, pose_to_T, stage_curve
 from tasks.hand_take import HandTake, paced
 from tasks.pick_and_place import JAW_B, SCENE, chain, open_jaw_now
@@ -80,6 +83,7 @@ CAM_OPT = 'arm_b_wrist_camera_left_camera_frame_optical'
 CAM = 'arm_b_wrist_camera_left_camera_frame'          # frame of /grasp/object_cloud
 CAM_A_OPT = 'arm_a_wrist_camera_left_camera_frame_optical'
 RAW_A = '/arm_a_wrist_camera/zed_node/point_cloud/cloud_registered'
+RAW_B = RAW_A.replace('arm_a', 'arm_b')
 CAL = 'calibration/camera_calibration.yaml'
 # the overview's cover top this high above the table or less = lying on the table (seen 16-31 mm on 12/18;
 # a hand-held cover is held >= 10 cm up; pick_and_place itself refuses a grasp > 50 mm above the table)
@@ -347,12 +351,15 @@ class Handover(HandTake):
         self.a, self.link, self.model, self.planner, self.limits = a, link, model, planner, limits
         self.quick = TrajectoryPlanner(model.quick(), a.velocity, a.acceleration)  # IK that gives up early: servo loop, pose searches
         _, self.poly, tpl = pg.plate_model(3.0)
+        self.outline = pg.outline_points(self.poly)
         self.T_bw = link.lookup('arm_b_base', 'world')
         self.T_wb = np.linalg.inv(self.T_bw)
         self.T_tool0_tcp = urdf_chain(a.urdf, 'arm_b_tool0', 'arm_b_tcp')
         T_tool0_opt = link.lookup('arm_b_tool0', CAM_OPT)
         self.T_c_tcp = np.linalg.inv(T_tool0_opt) @ self.T_tool0_tcp
         self.T_tool0_cam = link.lookup('arm_b_tool0', CAM)
+        self.jaw_off, self.jaw_n = jaw_centre.read() if a.jaw_offset_mm is None else (a.jaw_offset_mm / 1000, 0)
+        self.missed = False  # the jaw closed next to the plate since jaw_off was last measured
         self.c = None
         self.box = np.array(a.box, float)
         self.last_print = 0.0
@@ -967,6 +974,21 @@ class Handover(HandTake):
             if 'missed the plate' in str(e):
                 raise MissedPlate('closed next to the plate; the jaw is open again')
             raise RuntimeError('grasp failed; the jaw is open again. Nothing was taken.')
+
+    def watch_jaw(self):
+        """Keep the last pictures of arm B's wrist camera while the program waits for you to let go (the arms stand still)."""
+        self.raw = collections.deque(maxlen=4)
+        self.raw_sub = self.link.node.create_subscription(PointCloud2, RAW_B, self.raw.append, qos_profile_sensor_data)
+
+    def jaw_views(self):
+        """Those pictures as points in the tool0 frame."""
+        from perception.plate_tracker import xyz_of
+        self.link.node.destroy_subscription(self.raw_sub)
+        out = []
+        for m in self.raw:
+            T = self.link.lookup('arm_b_tool0', m.header.frame_id)
+            out.append(xyz_of(m) @ T[:3, :3].T + T[:3, 3])
+        return out
 
     # ------------------------------------------------------------------ overview camera
     def overview_frames(self, n=1, timeout=8.):
@@ -1707,12 +1729,14 @@ def take(ho, a, link, ask, auto):
         res, _ = steady_on(ho, ho.follow)
         if res == 'ready':
             res, G, d = steady_on(ho, ho.go_in)
+            ho.missed |= 'the plate moved' in res  # perhaps a fingertip pushed it
             if res == 'in':
                 try:
                     say(f'Closed on the plate (jaw {ho.close():.3f}).')
                     return d, G
                 except MissedPlate:
                     misses += 1
+                    ho.missed = True
                     res = 'closed next to the plate'
                 except RuntimeError as e:
                     if 'the jaw is open again' not in str(e):
@@ -2035,7 +2059,7 @@ def hand_demo(ho, a, node, link, planner, limits, engine_xy, out_dir, py):
         gate(node, '')
 
     old = []
-    if link.msg is not None and link.msg.get('v', 1) < 3:
+    if link.msg is not None and link.msg.get('v', 1) < 4:
         old.append('the plate tracker')
     if node.count_publishers('/place/features') == 0 and not a.grab_only:
         old.append('the place planner')
@@ -2055,6 +2079,8 @@ def hand_demo(ho, a, node, link, planner, limits, engine_xy, out_dir, py):
         return
     ho.alive()  # from here the place planner treats the cover as handed over (no table views, nothing learned)
     early = not (a.grab_only or a.skip_seat or a.seat_later)
+    say('Middle of the jaw in arm B\'s camera: ' + (f'{ho.jaw_off * 1000:+.1f} mm' if ho.jaw_n or a.jaw_offset_mm is not None
+                                                   else 'not measured yet (it is, after the first plate in the gripper)'))
     say('\nREADY. Stand clear of both arms, hand on the E-stop. Enter = '
         + ('arm A goes above the engine for the seat picture, and ' if early else '') + 'arm B comes for the plate.')
     ask()
@@ -2065,14 +2091,21 @@ def hand_demo(ho, a, node, link, planner, limits, engine_xy, out_dir, py):
             say(f'  no seat picture yet ({e}): arm A takes it after the grab.')
             link.spin(1.)
     auto = not a.give
+    learn = auto and a.grab_only and a.jaw_offset_mm is None and not jaw_centre.PATH.exists()
     while True:
-        d, G = take(ho, a, link, ask, auto)
+        if learn:
+            say('\nFirst round: arm B\'s camera learns where the middle of the jaw is. From the second round on it takes the '
+                'plate from your hand.')
+        d, G = take(ho, a, link, ask, auto and not learn)
+        learn = False
         ho.holding = True
+        ho.watch_jaw()
         say('\nI have the plate. LET GO, take your hand away' + ('' if a.grab_only else ' and step back') + ', then press Enter.')
         if a.release_wait > 0:
             link.spin(a.release_wait)
         else:
             ask()
+        ho.learn_jaw_centre()
         link.start_clouds()  # SAM3 looks at the plate in the gripper while arm B backs out: no extra waiting
         try:
             if d is not None:
@@ -2236,6 +2269,8 @@ def main():
     p.add_argument('--abort-jaw-m', type=float, default=.004, help='while the fingertips pass the face: plate more '
                    'than this off across the jaw -> back out (the open jaw has only ~5 mm on each side)')
     p.add_argument('--grasp-offset', type=float, default=.015, help='grasp this far from the centre, away from the hand')
+    p.add_argument('--jaw-offset-mm', type=float, help='where arm B\'s camera sees the middle of the jaw (mm along the jaw). '
+                   'Default: measured after every grab (handover_runs/jaw_centre.yaml)')
     p.add_argument('--insertion', type=float, default=pg.GRASP_INSERTION,
                    help='TCP below the plate face, m (negative = it stays above; the fingertips reach 18.75 mm past the TCP). '
                         '-0.0058 = as deep as the table pick')

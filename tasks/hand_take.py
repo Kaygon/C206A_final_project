@@ -16,7 +16,7 @@ import time
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from perception import plate_geometry as pg
+from perception import jaw_centre, plate_geometry as pg
 
 LANE_POINTS = 12  # camera points in the jaw's way that are still noise (a finger there gives 80 and more)
 
@@ -70,6 +70,7 @@ class HandTake:
         out, why = [], ''
         for roll in (1, -1):
             G, width = pg.grasp_at(T, gx, R, self.poly, a.insertion, roll)
+            G[:3, 3] -= G[:3, 0] * self.jaw_off
             if any(G[:3, 0] @ x > 0 for _, x in self.no_way):
                 why = why or 'the arm cannot go straight in there: hold the plate lower or turn it a bit'
                 continue
@@ -249,6 +250,7 @@ class HandTake:
         T_p = d['T_avg']
         T0 = self.tcp_world(q0)
         G, width = pg.grasp_at(T_p, self.goal['gx'], T0[:3, :3], self.poly, a.insertion)
+        G[:3, 3] -= G[:3, 0] * self.jaw_off  # the middle of the jaw, not the TCP, over the middle of the plate
         side = (T0[:3, 3] - G[:3, 3]) - T_p[:3, 2] * ((T0[:3, 3] - G[:3, 3]) @ T_p[:3, 2])
         if width > a.max_opening:
             return f'plate {width * 1000:.0f} mm wide at the grasp: too wide for the jaw', None, None
@@ -326,8 +328,35 @@ class HandTake:
                 self.back_out(.03 - gap + .01)
             return res, None, None
         T = T_p.copy()
-        T[:3, 3] += T_p[:3, :3] @ st['slide']
+        T[:3, 3] += T_p[:3, :3] @ st['slide'] - G[:3, 0] * self.jaw_off
         return 'in', self.tcp_world(q), {**d, 'T': T}
+
+    # ------------------------------------------------------------------ the middle of the jaw (perception.jaw_centre)
+    def learn_jaw_centre(self):
+        """The closed jaw holds the plate in its middle: where arm B's camera sees it now is where it sees the middle of the
+        jaw, and the next grabs are shifted by that. The pictures came in while you let go: no extra waiting."""
+        try:
+            views = self.jaw_views()
+            if self.a.jaw_offset_mm is not None:
+                return
+            T, x = None, []
+            for P in views:
+                T, _ = pg.in_jaw(P, self.T_tool0_tcp[2, 3], self.poly, self.outline, None if T is None else [T])
+                if T is not None:
+                    x.append(jaw_centre.beside(T))
+            if len(x) < 2 or np.ptp(x) > .003 or abs(np.median(x)) > .012:
+                say(f'  (middle of the jaw not measured: the plate in the gripper was seen in {len(x)} of {len(views)} pictures)')
+                if not jaw_centre.PATH.exists():
+                    jaw_centre.add()  # practice does not ask for it again
+                return
+            x, before = float(np.median(x)), self.jaw_off
+            # it missed with the old value and the new one is different: the old one was wrong, do not average with it
+            self.jaw_off, self.jaw_n = jaw_centre.add(x * 1000, forget=self.missed and abs(x - before) > .0025)
+            self.missed = False
+            say(f'  middle of the jaw: arm B\'s camera sees the plate {x * 1000:+.1f} mm beside it. The next grabs are shifted '
+                f'by {self.jaw_off * 1000:+.1f} mm (this one {before * 1000:+.1f})')
+        except Exception as e:  # only a help for the next grab: never a reason to end this run
+            say(f'  (middle of the jaw not measured: {type(e).__name__} {e})')
 
     # ------------------------------------------------------------------ the sure way
     def b_start_pose(self):

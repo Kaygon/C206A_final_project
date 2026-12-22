@@ -35,12 +35,12 @@ from std_msgs.msg import String
 from tf2_ros import Buffer, TransformListener
 from visualization_msgs.msg import Marker
 
-from perception import plate_geometry as pg
+from perception import jaw_centre, plate_geometry as pg
 
 WORLD = 'world'
 TOOL = 'arm_b_tool0'
 TCP_Z = .1422  # arm_b_tcp in the tool0 frame (urdf/cell_robotiq.urdf: straight ahead, not turned)
-VERSION = 3  # 3: finds a plate with one end hidden by fingers, jaw lanes (tasks.handover refuses an older tracker)
+VERSION = 4  # 4: jaw lanes, knows where it sees the middle of the jaw (tasks.handover refuses an older tracker)
 RAW = '/arm_b_wrist_camera/zed_node/point_cloud/cloud_registered'
 
 
@@ -57,10 +57,10 @@ def xyz_of(msg, max_points=300_000):
     return P[np.all(np.isfinite(P), axis=1)]
 
 
-def own_gripper(Q):
+def own_gripper(Q, jaw_off=0.):
     """Which points (tool0 frame) are the open gripper itself? The wrist camera sees its two fingers: on the way in they
-    looked like a hand beside the plate."""
-    x, y, z = np.abs(Q[:, 0]), np.abs(Q[:, 1]), Q[:, 2] - TCP_Z
+    looked like a hand beside the plate. jaw_off: where it sees the middle of the jaw (perception.jaw_centre)."""
+    x, y, z = np.abs(Q[:, 0] - jaw_off), np.abs(Q[:, 1]), Q[:, 2] - TCP_Z
     fingers = (x > .0395) & (x < .085) & (y < .020) & (z < .024)  # open: inner sides 42.5 mm out, tips 18.75 mm past the TCP
     return fingers | ((x < .09) & (y < .05) & (z < -.05))
 
@@ -80,6 +80,7 @@ class PlateTracker(Node):
         self.tf_node = Node(a.name + '_tf')
         self.tfl = TransformListener(self.buf, self.tf_node, spin_thread=True)
         self.T_tool = {}          # tool0 <- camera frame (fixed), by frame name
+        self.jaw_x, self.jaw_read = 0., 0.
         _, self.poly, tpl = pg.plate_model(3.0)
         self.outline = pg.outline_points(self.poly)
         self.T = None             # world <- plate
@@ -143,6 +144,20 @@ class PlateTracker(Node):
                 self.get_logger().warn(f'no {TOOL} <- {frame} ({e}): cannot tell the gripper from a hand')
                 return None
         return self.T_tool[frame]
+
+    def jaw_off(self):
+        """Where the camera sees the middle of the jaw. tasks.handover measures it while this runs: look every 2 s."""
+        if abs(time.time() - self.jaw_read) > 2.:
+            self.jaw_x, self.jaw_read = jaw_centre.read()[0], time.time()
+        return self.jaw_x
+
+    def ahead(self, P, msg, T_wc):
+        """The points (world) the gripper's fingers still have to pass: behind the fingertips it is the fingers themselves."""
+        T_tool = self.tool_from(msg.header.frame_id)
+        if T_tool is None:
+            return P
+        z = (T_tool @ np.linalg.inv(T_wc))[2]
+        return P[P @ z[:3] + z[3] > TCP_Z + pg.TIP_PAST_TCP + .004]
 
     def pose_at(self, t):
         """Tracked pose nearest to time t (s), or None."""
@@ -247,7 +262,7 @@ class PlateTracker(Node):
         P = P[np.sum((P - c_cam[:3]) ** 2, axis=1) < self.a.gate_m ** 2]
         T_tool = self.tool_from(msg.header.frame_id)
         if T_tool is not None:
-            P = P[~own_gripper(P @ T_tool[:3, :3].T + T_tool[:3, 3])]
+            P = P[~own_gripper(P @ T_tool[:3, :3].T + T_tool[:3, 3], self.jaw_off())]
         return pg.voxel(P @ T_wc[:3, :3].T + T_wc[:3, 3], 0.0025)
 
     # ------------------------------------------------------------------ wrist cloud: where it is now
@@ -302,7 +317,7 @@ class PlateTracker(Node):
                     self.get_logger().info(f'D turned round: the round end is the other way ({-self.d_margin:.2f} better fit)')
                 self.d_checked = True
         side, counts = pg.hand_side(P, T_new, self.poly)
-        self.lanes.append(pg.jaw_lanes(P, T_new, self.poly))
+        self.lanes.append(pg.jaw_lanes(self.ahead(P, msg, T_wc), T_new, self.poly))
         self.sides.append(side)
         votes = collections.Counter(self.sides).most_common(1)[0]
         # once it is known at which end the hand is, 'cannot tell' does not change that: with the gripper around the plate

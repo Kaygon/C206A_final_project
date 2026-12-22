@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 import sys
+import tempfile
 import unittest
 from types import SimpleNamespace as Obj
 from unittest.mock import Mock, patch
@@ -60,6 +61,30 @@ class WholeRun(unittest.TestCase):
         s = Sim(plate_pose((1.1, .15, .30), 10, 0, 0), argv=['--wait-plate', '5']).go()  # nowhere near the camera
         self.assertIn('does not see the plate', s.text)
         self.check(s, prompts=4)
+
+    def test_learns_the_middle_of_the_jaw(self):
+        """Arm B's camera sees everything 6 mm beside where it is, the fingers have 4.7 mm of room: they land on the plate, you
+        put it in by hand, and from then on arm B takes it at the first try."""
+        with tempfile.TemporaryDirectory() as d:
+            f = os.path.join(d, 'jaw_centre.yaml')
+            s = Sim(camera_off=.006, jaw_file=f).go()
+            self.check(s, prompts=4)
+            self.assertTrue(s.by_hand and s.hits, s.text)
+            self.assertAlmostEqual(s.learned[0], .006, delta=.0015)
+            for seed in (1, 2):
+                s = Sim(camera_off=.006, jaw_file=f, seed=seed).go()
+                self.check(s)
+                self.assertFalse(s.by_hand or s.hits, s.text)
+        s = Sim(camera_off=.006, argv=['--jaw-offset-mm', '6']).go()
+        self.check(s)
+        self.assertFalse(s.by_hand or s.hits, s.text)
+
+    def test_practice(self):
+        """--grab-only: the first round measures the middle of the jaw with the plate put in by hand, then arm B takes it."""
+        s = Sim(camera_off=-.006, argv=['--grab-only']).go()  # goes on until the simulation gives up
+        self.assertIn('First round', s.text)
+        self.assertGreaterEqual(s.text.count('Grab worked'), 4, s.text)
+        self.assertEqual((s.text.count('sure way'), s.hits), (1, 0), s.text)
 
     def test_busy_computer(self):
         """The 5 ms loop misses its deadline again and again: the arm stops, waits a second and goes on."""

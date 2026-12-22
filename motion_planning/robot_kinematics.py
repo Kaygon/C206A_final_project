@@ -121,7 +121,7 @@ class RobotKinematics:
     def solve(self,target,seed):
         """Return solver code, q (rad), independent FK errors (m, rad)."""
         # The rotation must be exactly orthonormal: with a pose rounded to 5 decimals (as the plate tracker sends it) the
-        # solver never gets to its 1e-6 and runs off to the joint limits ('no IK' for 23 % of reachable plate poses).
+        # solver may never get to its 1e-6 and runs off to the joint limits ('no IK' for 45 of 600 reachable plate grasps).
         target=np.array(target,float); U,_,Vt=np.linalg.svd(target[:3,:3]); target[:3,:3]=U@Vt
         out=kdl.JntArray(6)
         rc=self.ik_solver.CartToJnt(jarray(seed),frame_from_matrix(target),out)
