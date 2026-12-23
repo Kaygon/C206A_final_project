@@ -383,6 +383,7 @@ class Handover(HandTake):
         self.ca, self.qa_park = None, None
         # arm A works over the engine (seat picture, grip check, check picture) while arm B works on your side
         self.seat_xy, self.a_zone, self.seat_job = None, False, None
+        self.expected, self.hollow = None, False
         self.goal, self.give_at, self.qb_start, self.holding = None, np.inf, None, False
         self.no_way, self.why = [], ''  # tasks.hand_take
         self.a_trail = []               # joint poses arm A stopped at since it left its start pose
@@ -406,7 +407,9 @@ class Handover(HandTake):
     def watch_q(self, c, q_seed):
         """Lock-on goal: arm B's wrist camera aimed at the plate centre c (world, m), --watch-dist from it, from the
         direction it already looks from (so a moving or turning plate gives small, smooth joint changes and the
-        camera roll stays as it is). Any plate tilt. Returns (q, '') or (None, why)."""
+        camera roll stays as it is). Any plate tilt. If that is a big move, only a part of the way: ask again from there
+        (robot, 12/22: plate 50 cm off, "needs a 92 deg joint turn", so the arm stood still).
+        Returns (q, '' or 'part') or (None, why)."""
         a = self.a
         T_wc0 = self.tcp_world(q_seed) @ np.linalg.inv(self.T_c_tcp)
         u = T_wc0[:3, 3] - c
@@ -420,20 +423,30 @@ class Handover(HandTake):
             x = np.cross([0., 0, 1], z)
         x /= np.linalg.norm(x)
         T_wc = pg.make_T(np.column_stack([x, np.cross(z, x), z]), c + u * a.watch_dist)
-        G = T_wc @ self.T_c_tcp
+        turn = Rotation.from_matrix(T_wc0[:3, :3].T @ T_wc[:3, :3]).as_rotvec()
         lo, hi = self.box[[0, 2, 4]], self.box[[1, 3, 5]]
-        G[:3, 3] = np.clip(G[:3, 3], lo, hi)
-        top = self.wrist_top(G)
-        if top > a.max_wrist_z:  # lower the whole camera; the plate is then a bit off-centre, still in view
-            if top - a.max_wrist_z > a.follow_drop:
-                return None, f'plate too high to watch: lower it {(top - a.max_wrist_z) * 100:.0f} cm'
-            G[2, 3] -= top - a.max_wrist_z + .005
-        try:
-            q = self.ik_world(G, q_seed)
-        except ValueError as e:
-            return None, f'no IK to watch ({e})'
-        if np.max(np.abs(q - q_seed)) > a.max_jump:
-            return None, f'watching there needs a {np.degrees(np.max(np.abs(q - q_seed))):.0f} deg joint turn'
+        why = None
+        for part in (1., .6, .35, .2, .1, .05):
+            G = pg.make_T(T_wc0[:3, :3] @ Rotation.from_rotvec(part * turn).as_matrix(),
+                          T_wc0[:3, 3] + part * (T_wc[:3, 3] - T_wc0[:3, 3])) @ self.T_c_tcp
+            G[:3, 3] = np.clip(G[:3, 3], lo, hi)
+            top = self.wrist_top(G)
+            if top > a.max_wrist_z:  # lower the whole camera; the plate is then a bit off-centre, still in view
+                if top - a.max_wrist_z > a.follow_drop:
+                    why = why or f'plate too high to watch: lower it {(top - a.max_wrist_z) * 100:.0f} cm'
+                    continue
+                G[2, 3] -= top - a.max_wrist_z + .005
+            try:
+                q = self.ik_world(G, q_seed)
+            except ValueError as e:
+                why = why or f'no IK to watch ({e})'
+                continue
+            if np.max(np.abs(q - q_seed)) > a.max_jump:
+                why = why or f'watching there needs a {np.degrees(np.max(np.abs(q - q_seed))):.0f} deg joint turn'
+                continue
+            break
+        else:
+            return None, why
         st = self.state()
         st.update({f'{PREFIX}arm_b_joint{i}': float(v) for i, v in enumerate(q)})
         own = self.boxes.self_problem([q_seed, q], 'arm_b', st)
@@ -443,7 +456,7 @@ class Handover(HandTake):
             return None, f'arm B would come within {a.arm_gap * 100:.0f} cm of arm A there'
         if self.a_zone and self.b_in_zone(st):
             return None, 'over the engine, where arm A is: move the plate away from the engine'
-        return q, ''
+        return q, '' if part == 1. else 'part'
 
     # ------------------------------------------------------------------ controller
     def controller(self, cfg):
@@ -1821,6 +1834,9 @@ def take(ho, a, link, ask, auto):
 def grip_from_arm_a(ho, a, link, hand, out_dir, ask):
     """Arm A: seat picture (once), then where the plate sits in the gripper. Returns the grip to place with; raises
     RuntimeError('... not placing') if the plate has to be put in again."""
+    if ho.hollow:
+        raise RuntimeError('the UNDERSIDE of the plate (hollow, only a rim) looks at arm B: it would lie upside down on the '
+                           'engine. Next time the smooth TOP face to the camera: not placing')
     if ho.seat_job is None and not a.skip_seat:
         for go in range(3):
             try:
@@ -1951,10 +1967,14 @@ def plan_carry(ho, planner, q0, targets, wait):
     if that is clear; else over one point in between, the quickest that does not dip more than 5 cm, stays under the
     frame and clears arm A at its joints `wait`. Raises RuntimeError if there is none."""
     st, m = ho.state(), planner.model
-    T0, why, ends = m.fk(q0), '', []
-    for seed in (q0, ho.qb_start):
+    why, ends = '', []
+    # HOME has wrist 3 at 336 deg, near its limit: from there only the elbow-up way to the seat was found, and that one runs
+    # into the overhead frame (robot, 12/22). The same pose one turn back finds the others.
+    seeds = [q0] + ([] if ho.qb_start is None else [ho.qb_start])
+    seeds += [q + [0, 0, 0, 0, 0, t] for q in seeds for t in (-2 * np.pi, 2 * np.pi) if m.lower[5] < q[5] + t < m.upper[5]]
+    for seed in seeds:
         try:
-            q1 = planner.ik(targets[0], q0 if seed is None else seed, multi=True)
+            q1 = planner.ik(targets[0], seed, multi=True)
             if all(np.max(np.abs(q1 - e[0])) > .05 for e in ends):
                 low = planner.plan_cartesian_trajectory(q1, targets[1], 1)
                 ends.append((q1, low, planner.plan_cartesian_trajectory(low.q[-1], targets[2], 2)))
@@ -1962,30 +1982,49 @@ def plan_carry(ho, planner, q0, targets, wait):
             why = why or str(e)
 
     def points(q1):
-        """Joint poses to go over, simplest first."""
-        yield None
+        """Joint poses to go over (lists), simplest first. If wrist 3 has far to turn, also: turn it first, in place."""
+        for over in between(q0, q1):
+            yield over
+        if best is None and abs(q1[5] - q0[5]) > np.radians(100):
+            qw = np.r_[q0[:5], q1[5]]
+            for over in between(qw, q1):
+                yield [qw] + over
+
+    def between(q0, q1):
+        T0 = m.fk(q0)
+        yield []
         for share, up in ((1., .08), (1., .15), (1., .25), (.5, 0.), (.5, .08), (.5, .15)):
             V = targets[0].copy()
             V[:2, 3] = (1 - share) * T0[:2, 3] + share * V[:2, 3]
             V[2, 3] = (V[2, 3] if share == 1. else max(T0[2, 3], V[2, 3])) + up
-            try:
-                yield planner.ik(V, q0, multi=True)
-            except ValueError:
-                pass
+            for seed in (q0, q0 + [0, 0, 0, 0, 0, 2 * np.pi * round((q1[5] - q0[5]) / (2 * np.pi))], q1):
+                try:
+                    yield [planner.ik(V, seed, multi=True)]
+                except ValueError:
+                    pass
         # shoulder (joint 1) before the elbow (joint 2): the forearm of a folded arm that opens its elbow first swings
         # up into the overhead beam (as in tasks.home_pose, the other way round)
         for shoulder, elbow in ((.5, 0.), (1., 0.), (1., .5), (.75, .25), (.5, .25), (0., .5)):
             for rest in (.5, 0., 1.):
-                yield q0 + np.array([rest, shoulder, elbow, rest, rest, rest]) * (q1 - q0)
+                yield [q0 + np.array([rest, shoulder, elbow, rest, rest, rest]) * (q1 - q0)]
         if ho.qb_start is not None:
-            yield ho.qb_start
+            yield [ho.qb_start]
 
     best = None
     for q1, low, away in ends:
+        ways = 0
         for over in points(q1):
+            if ways == 3:  # quick enough: the quickest of the first three
+                break
             try:
-                legs = [planner.plan_joint_trajectory(p0, p1) for p0, p1 in
-                        ([(q0, q1)] if over is None else [(q0, over), (over, q1)])]
+                stops = [q0, *over, q1]
+                # planning a way takes 30x longer than this look at it, and most run into the frame
+                rough = np.vstack([p0 + np.linspace(0, 1, 9)[:, None] * (p1 - p0) for p0, p1 in zip(stops, stops[1:])])
+                problem = ho.boxes.ceiling_problem(rough, 'arm_b', st, ho.a.frame_margin, every=1)
+                if problem:
+                    why = why or problem
+                    continue
+                legs = [planner.plan_joint_trajectory(p0, p1) for p0, p1 in zip(stops, stops[1:])]
             except ValueError:
                 continue
             z = np.concatenate([leg.tcp[:, 2, 3] for leg in legs])
@@ -2000,14 +2039,29 @@ def plan_carry(ho, planner, q0, targets, wait):
             if problem:
                 why = why or problem
                 continue
+            ways += 1
             t = sum(leg.time[-1] for leg in legs)
             if best is None or t < best[0]:
                 best = (t, legs, low, away)
-            if over is None:
+            if not over:
                 break
     if best is None:
         raise RuntimeError(f'no way for arm B to carry it to the seat ({why})')
     return best[1:]
+
+
+def no_way(ho, planner, place):
+    """Why arm B cannot carry the plate to the seat as it sits in the gripper, or None if it can (planned, nothing moves).
+    From where it is, or from its start pose: the same ways carry_and_place takes."""
+    targets, why = [pose_to_T(x) for x in place.poses], None
+    for q0 in (ho.look('arm_b')[0], ho.qb_start):
+        for wait in arm_a_waits(ho):
+            try:
+                plan_carry(ho, planner, q0, targets, wait)
+                return None
+            except RuntimeError as e:
+                why = why or str(e)
+    return why
 
 
 def carry_and_place(ho, a, planner, limits, place, hand, seat):
@@ -2097,7 +2151,7 @@ def hand_demo(ho, a, node, link, planner, limits, engine_xy, out_dir, py):
         gate(node, '')
 
     old = []
-    if link.msg is not None and link.msg.get('v', 1) < 6:
+    if link.msg is not None and link.msg.get('v', 1) < 7:
         old.append('the plate tracker')
     if node.count_publishers('/place/features') == 0 and not a.grab_only:
         old.append('the place planner')
@@ -2143,6 +2197,8 @@ def hand_demo(ho, a, node, link, planner, limits, engine_xy, out_dir, py):
             link.spin(a.release_wait)
         else:
             ask()
+        # where the tracker says it sits in the gripper (None: put in by hand)
+        ho.expected = None if d is None else ho.T_tool0_tcp @ np.linalg.inv(G) @ d['T']
         ho.learn_jaw_centre()
         link.start_clouds()  # SAM3 looks at the plate in the gripper while arm B backs out: no extra waiting
         try:
@@ -2172,10 +2228,23 @@ def hand_demo(ho, a, node, link, planner, limits, engine_xy, out_dir, py):
             steady_on(ho, let_go, ho, a)
             auto = False
             continue
-        break
-    seat = matched_seat(ho, a, link, engine_xy, out_dir, ask)
-    say(f'  using: {hand["info"]}')
-    place = planned_place(ho, a, node, link, hand, seat, out_dir)
+        seat = matched_seat(ho, a, link, engine_xy, out_dir, ask)
+        say(f'  using: {hand["info"]}')
+        place = planned_place(ho, a, node, link, hand, seat, out_dir)
+        why = no_way(ho, planner, place)
+        if why is None:
+            break
+        say(f'\nArm B cannot carry it there with the plate this way round ({why}).\n'
+            'TURN THE PLATE ROUND: hold the plate now, Enter = the jaw opens. Then take it by its OTHER end (the round and '
+            'the straight end swapped) and put it in again. Nothing is lost: the seat is known.')
+        ask()
+        arm_a_away(ho)
+        try:
+            steady_on(ho, ho.b_start_pose)
+        except RuntimeError as e:
+            say(f'  {e}')
+        steady_on(ho, let_go, ho, a)
+        auto = False
     say('Next: arm B places it there. Step back from the robot.')
     ask()
     if not a.together:
@@ -2280,6 +2349,8 @@ def main():
     p.add_argument('--standoff', type=float, default=.18, help='TCP to the plate face while following (m); closer by '
                    'itself (down to 0.10) where the overhead beam leaves no room')
     p.add_argument('--still-s', type=float, default=1.0, help='hold still this long and it comes to take it')
+    p.add_argument('--come-closer', type=float, default=.42, help='camera further than this from the plate (m): come to it '
+                   'before lining up with it')
     p.add_argument('--watch-dist', type=float, default=.30,
                    help='lock-on: camera this far from the plate centre while the plate is too tilted to grasp (m)')
     p.add_argument('--watch-smooth', type=float, default=.5,

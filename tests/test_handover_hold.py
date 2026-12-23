@@ -44,6 +44,7 @@ class WholeRun(unittest.TestCase):
         print(f'{len(runs)} runs: {", ".join(f"{s.t - 100:.0f}" for s in runs)} s, worst place '
               f'{max(s.miss_mm() for s in runs):.1f} mm off, slowest tick {max(s.slowest_tick for s in runs) * 1000:.0f} ms')
 
+    @patch.object(sim, 'QB', QB - [0, 0, 0, 0, 0, 2 * np.pi])  # tuned with this start pose (random numbers)
     def test_the_hand_moves_on(self):
         """It comes from the side, stops, and jumps 7 cm away just when arm B goes in: arm B comes again."""
         s = Sim(moves=lambda t: np.array([.2, .1, .05]) * max(0., 1 - t / 7) + np.array([.07, 0, 0]) * np.clip(t - 13., 0, 1)).go()
@@ -66,6 +67,38 @@ class WholeRun(unittest.TestCase):
         self.assertIn('does not see the plate', s.text)
         self.check(s, prompts=4)
 
+    def test_overhead_frame(self):
+        """Robot, 12/22: from HOME (wrist 3 at 336 deg) every way to this seat ran into the overhead frame. Now there is one."""
+        from handover_sim import seat_pose
+        s = Sim(engine_mm=(796., 1222.), seat=seat_pose(.8708, 1.1358, 120.), argv=['--give'])
+
+        def put_in():
+            x = np.array([0., -1., 0.])
+            return pg.make_T(np.column_stack([x, np.cross([0, 0, -1.], x), [0, 0, -1.]]), np.array([0., -.0067, .0008]))
+        s.put_in = put_in
+        self.check(s.go(), prompts=4)
+
+    def test_only_the_rim_is_seen(self):
+        """The smooth white face has no texture: the camera often sees only a broken ring (12/22)."""
+        rng = np.random.default_rng(0)
+        d = np.linalg.norm(POLY - np.roll(POLY, 1, 0), axis=1)
+        for k in range(8):
+            T = pg.make_T(Rotation.from_euler('zx', [40 * k, 10], degrees=True).as_matrix(), np.array([.8, .4, .4]))
+            n = 900
+            i = rng.choice(len(POLY), n, p=d / d.sum())
+            edge = np.roll(POLY, 1, 0)[i] + rng.random((n, 1)) * (POLY - np.roll(POLY, 1, 0))[i]
+            ring = edge * (1 - rng.uniform(0, .008, (n, 1)) / .045)
+            gone = np.arctan2(ring[:, 1], ring[:, 0])
+            ring = ring[np.abs(gone - rng.uniform(-2, 2)) > .25]  # a gap
+            P = np.column_stack([ring, rng.normal(0, .0012, len(ring))]) @ T[:3, :3].T + T[:3, 3]
+            start = T @ pg.make_T(Rotation.from_euler('z', rng.uniform(-8, 8), degrees=True).as_matrix(), rng.uniform(-.006, .006, 3))
+            got, q = pg.track(P, start, '?', POLY)
+            self.assertIsNotNone(got, q)
+            dist, ang = pg.pose_delta(got, T)
+            self.assertLess(dist, .004)
+            self.assertLess(np.degrees(ang), 4.)
+
+    @patch.object(sim, 'QB', QB - [0, 0, 0, 0, 0, 2 * np.pi])  # tuned with this start pose (random numbers)
     def test_learns_the_middle_of_the_jaw(self):
         """Arm B's camera sees everything 6 mm beside where it is, the fingers have 4.7 mm of room: they land on the plate, you
         put it in by hand, and from then on arm B takes it at the first try."""
@@ -146,6 +179,7 @@ class WholeRun(unittest.TestCase):
         self.assertEqual(s.text.count('sure way'), 1, s.text)
         self.assertLessEqual(s.hits, 1, s.text)  # 4+ grabs; the hand's sway differs with this computer's speed
 
+    @patch.object(sim, 'QB', QB - [0, 0, 0, 0, 0, 2 * np.pi])  # tuned with this start pose (random numbers)
     def test_busy_computer(self):
         """The 5 ms loop misses its deadline again and again: the arm stops, waits a second and goes on."""
         stops = 0

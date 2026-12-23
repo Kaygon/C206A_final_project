@@ -41,7 +41,7 @@ from perception import jaw_centre, plate_geometry as pg
 WORLD = 'world'
 TOOL = 'arm_b_tool0'
 TCP_Z = .1422  # arm_b_tcp in the tool0 frame (urdf/cell_robotiq.urdf: straight ahead, not turned)
-VERSION = 6  # 6: says where SAM3 sees it; 5: no walking centre; 4: jaw lanes, knows where it sees the middle of the jaw (tasks.handover refuses an older tracker)
+VERSION = 7  # 7: finds the plate when only its rim is seen; 6: says where SAM3 sees it; 5: no walking centre; 4: jaw lanes, knows where it sees the middle of the jaw (tasks.handover refuses an older tracker)
 RAW = '/arm_b_wrist_camera/zed_node/point_cloud/cloud_registered'
 
 
@@ -209,6 +209,11 @@ class PlateTracker(Node):
         if isinstance(guesses, str):
             self.sam3_miss += 1
             self.last_reason = 'SAM3 points: ' + guesses
+            c = np.median(P, axis=0)  # far away or with part of the hand in it: good enough to bring the camera closer
+            if self.held_there(c, T_wc) is None and c[2] > self.a.table_z + self.a.min_height and \
+                    np.max(np.ptp(np.percentile(P, [10, 90], axis=0), axis=0)) < .14:
+                self.sight, self.sight_t = c, time.time()
+                self.keep(P, T_wc, stamp)
             return
         self.sam3_miss, self.sam3_seen = 0, time.time()
         face = float(np.median([T[2, 3] for T, _ in guesses]))
@@ -218,11 +223,9 @@ class PlateTracker(Node):
                 self.lose(self.last_reason)
             return
         c = np.mean([T[:3, 3] for T, _ in guesses], axis=0)
-        far = float(np.linalg.norm(c - T_wc[:3, 3]))
-        x0, x1, y0, y1 = self.a.area
-        if self.a.camera == 'arm_b' and not (far < self.a.max_dist and x0 < c[0] < x1 and y0 < c[1] < y1 and c[2] < self.a.max_z):
-            self.last_reason = f'SAM3 sees something at x {c[0] * 1000:.0f} y {c[1] * 1000:.0f} z {c[2] * 1000:.0f} mm, ' \
-                               f'{far * 100:.0f} cm away: not where you hold it'
+        why = self.held_there(c, T_wc)
+        if why:
+            self.last_reason = why
             return
         self.sight, self.sight_t = c, time.time()  # a real detection, even if the outline does not fit
         self.keep(P, T_wc, stamp)
@@ -249,6 +252,15 @@ class PlateTracker(Node):
             if self.T is None:
                 break
             self.update(m, time.time())
+
+    def held_there(self, c, T_wc):
+        """None if a person can hold the plate at c (world), else what is wrong with that."""
+        far = float(np.linalg.norm(c - T_wc[:3, 3]))
+        x0, x1, y0, y1 = self.a.area
+        if self.a.camera != 'arm_b' or (far < self.a.max_dist and x0 < c[0] < x1 and y0 < c[1] < y1 and c[2] < self.a.max_z):
+            return None
+        return f'SAM3 sees something at x {c[0] * 1000:.0f} y {c[1] * 1000:.0f} z {c[2] * 1000:.0f} mm, {far * 100:.0f} cm away: ' \
+               'not where you hold it'
 
     @staticmethod
     def stamp_of(msg):

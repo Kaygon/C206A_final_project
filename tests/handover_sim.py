@@ -140,6 +140,7 @@ def local_urdf():
 URDF = local_urdf()
 HOME = yaml.safe_load(open('calibration/home_pose.yaml'))
 QA, QB = (np.array(HOME[arm]['joints_rad']) for arm in ('arm_a', 'arm_b'))
+QB = np.r_[QB[:5], np.radians(336.4)]  # the robot stands one turn further than the saved pose says (12/22): near its limit
 BOXES = M.ArmBoxes(URDF, .05)
 F0 = BOXES.ch.transforms(joints(QA, QB))
 GOAL = PP.dict_to_T(yaml.safe_load(open('calibration/place_goal.yaml'))['T_fixture_obj'])
@@ -195,7 +196,7 @@ class TooManyPrompts(Exception):
 
 class Sim:
     def __init__(self, plate=None, engine_mm=(880., 1010.), seat=None, argv=(), seed=0, side='+x', sway=.0015, noise=.001,
-                 noise_deg=1., moves=None, hiccups=0., arm_a_blind=False, stale_offset=0., tracker=6, features=1,
+                 noise_deg=1., moves=None, hiccups=0., arm_a_blind=False, stale_offset=0., tracker=7, features=1,
                  match_s=8., hidden=(), camera_off=0., jaw_file=None,
                  record=False, echo=False):
         """plate: how it is held (4x4, world). moves(t): where the hand moves it to, t s after the first Enter. hiccups:
@@ -233,6 +234,7 @@ class Sim:
                 T[:3, :3] = Rotation.from_rotvec(self.w).as_matrix() @ T[:3, :3]
                 self.true = T
                 self.track(T)
+        self.heard = real_time.thread_time()  # drawing the camera picture is not the robot's computing time
         if self.record and self.t >= self.next_record:
             self.next_record += 1 / 15
             self.frames.append(Obj(t=self.t - 100., qa=self.q['arm_a'].copy(), qb=self.q['arm_b'].copy(), jaw=self.jaw,

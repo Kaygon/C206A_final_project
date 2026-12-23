@@ -299,6 +299,24 @@ def kabsch2(A, B):
     return R, cb - R @ ca
 
 
+def ring_hull(occ, res, join=.012):
+    """Filled convex hull of the pieces of a broken ring: everything within `join` m of each other belongs together (the
+    biggest such group), single pixels do not count."""
+    from scipy import ndimage
+    from scipy.spatial import ConvexHull
+    n = max(1, int(round(join / res / 2)))
+    solid = occ & (ndimage.uniform_filter(occ.astype(float), 5) > 3.5 / 25)
+    lab, nl = ndimage.label(ndimage.binary_dilation(solid, np.ones((3, 3)), iterations=n))
+    if nl == 0:
+        return None
+    ij = np.argwhere(solid & (lab == 1 + int(np.argmax(ndimage.sum(solid, lab, range(1, nl + 1))))))
+    if len(ij) < 40 or np.min(np.ptp(ij, axis=0)) < 10:
+        return None
+    eq = ConvexHull(ij).equations
+    g = np.indices(occ.shape).reshape(2, -1).T
+    return np.all(g @ eq[:, :2].T + eq[:, 2] <= 1e-6, axis=1).reshape(occ.shape)
+
+
 def track(scene, T_pred, side, poly, outline=None, passes=2, **kw):
     """track_once, repeated from its own result (the crop and the hand cut follow the plate)."""
     T, q_good = T_pred, None
@@ -312,6 +330,19 @@ def track(scene, T_pred, side, poly, outline=None, passes=2, **kw):
 
 
 def track_once(scene, T_pred, side, poly, outline=None, res=0.002, cut=0.028, hide=None):
+    """_track_once on the face as seen, and on its convex hull: the smooth white face has no texture, so the stereo camera
+    often sees nothing but its rim and the holes, a broken ring (real pictures of the plate in a hand, 12/22); the D has no
+    hollows. The one that fits more of the outline."""
+    A = _track_once(scene, T_pred, side, poly, outline, res, cut, hide, False)
+    if A[0] is not None and A[1]['fit'] >= .8:
+        return A
+    B = _track_once(scene, T_pred, side, poly, outline, res, cut, hide, True)
+    if A[0] is None or B[0] is None:
+        return B if B[0] is not None else A
+    return B if B[1]['fit'] * B[1]['model_points'] > A[1]['fit'] * A[1]['model_points'] + 2 else A
+
+
+def _track_once(scene, T_pred, side, poly, outline=None, res=0.002, cut=0.028, hide=None, hull=False):
     """One tracking update from raw camera points (world) around the predicted plate pose.
       1. plane of the face (points near the predicted face, hand end left out)
       2. 2D outline of the face in that plane (occupancy image, holes filled, boundary pixels)
@@ -356,12 +387,17 @@ def track_once(scene, T_pred, side, poly, outline=None, res=0.002, cut=0.028, hi
     ok = (ij[:, 0] >= 0) & (ij[:, 0] < shape[0]) & (ij[:, 1] >= 0) & (ij[:, 1] < shape[1])
     occ = np.zeros(shape, bool)
     occ[ij[ok, 0], ij[ok, 1]] = True
-    occ = ndimage.binary_fill_holes(ndimage.binary_closing(occ, np.ones((3, 3)), iterations=2))
-    occ = ndimage.binary_opening(occ, np.ones((3, 3)))
-    lab, nl = ndimage.label(occ)
-    if nl == 0:
-        return None, 'no face blob'
-    occ = lab == (1 + int(np.argmax(ndimage.sum(occ, lab, range(1, nl + 1)))))
+    if hull:
+        occ = ring_hull(occ, res)
+        if occ is None:
+            return None, 'no face blob'
+    else:
+        occ = ndimage.binary_fill_holes(ndimage.binary_closing(occ, np.ones((3, 3)), iterations=2))
+        occ = ndimage.binary_opening(occ, np.ones((3, 3)))
+        lab, nl = ndimage.label(occ)
+        if nl == 0:
+            return None, 'no face blob'
+        occ = lab == (1 + int(np.argmax(ndimage.sum(occ, lab, range(1, nl + 1)))))
     if s:  # fingers can reach further over the face than `cut`: leave out as much as they hide (at most half of it)
         cols = np.flatnonzero(occ.sum(axis=1) > 0.5 * np.median(occ.sum(axis=1)[occ.any(axis=1)]))
         if len(cols):
@@ -629,6 +665,16 @@ def face_height(P, tcp_z, reach=.045):
     return f - tcp_z if np.mean(np.abs(Q[:, 2] - f) < .008) > .6 else None
 
 
+def face_filled(P, tcp_z):
+    """Share of the middle of a gripped plate where the wrist camera (points P, tool0 frame) sees its face. The top face was
+    >= 0.86 full in 277 real pictures; only a ring there means that the hollow underside looks at the camera. None: no plate."""
+    f = face_height(P, tcp_z)
+    if f is None:
+        return None
+    Q = P[(np.abs(P[:, 0]) < .024) & (P[:, 1] > -.030) & (P[:, 1] < .010) & (np.abs(P[:, 2] - tcp_z - f) < .012)]
+    return len(np.unique(np.floor(Q[:, :2] / .004), axis=0)) / 120.
+
+
 def in_jaw(P, tcp_z, poly, outline=None, poses=None):
     """The plate between the closed fingers, from the wrist camera's points P in the tool0 frame (x along the jaw, z the
     way it goes in). The long sides lie on the finger pads, so only the place along them and the D's direction are open.
@@ -645,10 +691,17 @@ def in_jaw(P, tcp_z, poly, outline=None, poses=None):
             T, q = T0, None
             for _ in range(3):
                 x = float(-T[:2, 3] @ T[:2, 0])  # the TCP along the plate: no edge is visible beside the fingers there
-                T, q = track_once(P, T, side, poly, outline, hide=(x - 0.022, x + 0.022))
+                T, q = _track_once(P, T, side, poly, outline, hide=(x - 0.022, x + 0.022))
                 if T is None:
                     break
-            if T is None or q['fit'] < 0.7 or abs(T[0, 0]) > np.sin(np.radians(8)):
+            if T is None or q['fit'] < (0.5 if side == '?' else 0.7) or abs(T[0, 0]) > np.sin(np.radians(8)):
+                continue
+            # the long sides alone let it slide along the plate (17 mm off in 1 of 30 real pictures). The end towards -y is
+            # always in view (the other one can be outside the picture): it has to be where the face really ends
+            f = (P - T[:3, 3]) @ T[:3, :3]
+            f = P[(np.abs(f[:, 2]) < .004) & (np.abs(f[:, 1]) < .020)]
+            edge = (np.column_stack([poly, np.zeros(len(poly))]) @ T[:3, :3].T + T[:3, 3])[np.abs(poly[:, 1]) < .020, 1]
+            if len(f) < 50 or abs(np.percentile(f[:, 1], 1) - edge.min()) > .006:
                 continue
             if q['fit'] * q['model_points'] > best[1]:
                 best = (T, q['fit'] * q['model_points'])

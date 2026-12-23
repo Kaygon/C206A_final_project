@@ -208,14 +208,17 @@ class HandTake:
                 return st['q']  # still aimed at it: do not move for noise
             w = self.watch_q(st['c'], q)
             if w[0] is not None:
-                st['q'], st['watched'] = w[0], st['c'].copy()
+                st['q'], st['watched'] = w[0], None if w[1] == 'part' else st['c'].copy()
+            elif w[1]:
+                st['why'] = why + '; ' + w[1]
             return st['q']
 
         def goal_fn(q, t):
             d = link.plate(coarse=True)
             c = link.sight() if d is None else None
             if c is not None:  # SAM3 sees it, the outline does not fit yet: keep the camera on it, 30 cm away
-                if st['c'] is None or np.linalg.norm(c - st['c']) > .005:
+                on_the_way = st['watched'] is None and st['q'] is not None and np.max(np.abs(st['q'] - q)) < .05
+                if st['c'] is None or np.linalg.norm(c - st['c']) > .005 or on_the_way:
                     st.update(c=c, R=None, lock=None, there=False)
                     watch(q, 'SAM3 sees it, its outline does not fit yet: top face to the camera, fingers only on one narrow end')
                 return st['q']
@@ -230,6 +233,16 @@ class HandTake:
                 return st['q']
             if st['lock'] is not None and not same_place(d):
                 st.update(lock=None, there=False)
+            if st['lock'] is None and d.get('cam_dist_m', 0.) > a.come_closer and not st.get('no_closer'):
+                # from 50 cm the outline is off by up to 90 deg (real pictures, 12/22): first come to it, then line up
+                c = d['T'][:3, 3]
+                if st['c'] is None or np.linalg.norm(c - st['c']) > .01 or \
+                        st['q'] is None or (st['watched'] is None and np.max(np.abs(st['q'] - q)) < .05):
+                    st.update(c=c.copy(), R=None)
+                    before = st['q']
+                    watch(q, 'coming closer')
+                    st['no_closer'] = st['q'] is before and st['watched'] is None  # it cannot: line up from here
+                return st['q']
             if st['lock'] is None:
                 c = d['T'][:3, 3]
                 if st['c'] is None or st['R'] is None or np.linalg.norm(c - st['c']) > .15:  # first sight, or a jump: take it as it is
@@ -437,6 +450,8 @@ class HandTake:
         measure_grip returns it) if the pictures agree: that alone is enough to place it. Returns the poses (tool0)."""
         z, ways = self.T_tool0_tcp[2, 3], {}
         heights = [pg.face_height(P, z) for P in views]  # a plate pushed far in is > 10 mm from where the fit used to start
+        full = [x for x in (pg.face_filled(P, z) for P in views) if x is not None]
+        self.hollow = len(full) >= 2 and float(np.median(full)) < .4
         for e in (1., -1.):
             R = np.array([[0., e, 0.], [e, 0., 0.], [0., 0., -1.]])
             got = [pg.in_jaw(P, z, self.poly, self.outline, [pg.make_T(R, np.array([0., y, z + (.003 if f is None else f)]))
@@ -460,6 +475,10 @@ class HandTake:
         spread = float(np.max(np.linalg.norm(C - C[k], axis=1)))
         say(f'  plate in the gripper, seen by arm B: {T[1, 3] * 1000:+.1f} mm along it, face '
             f'{(T[2, 3] - z) * 1000:+.1f} mm from the TCP, {len(fits)} pictures within {spread * 1000:.1f} mm, round end margin {margin:.2f}')
+        if self.expected is not None and abs(T[1, 3] - self.expected[1, 3]) > .010:
+            say(f'  ... but the tracker had it {self.expected[1, 3] * 1000:+.1f} mm along the gripper: one of them is wrong, '
+                'measuring again')
+            return fits
         if spread < .006 and margin >= .2:
             T[0, 3] -= jaw_centre.beside(T)  # the closed jaw holds it in its middle, whatever the camera says
             a_t, c_t, dz, tilt = pg.tool_plate(T, self.T_tool0_tcp)
